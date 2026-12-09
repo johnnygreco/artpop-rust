@@ -33,7 +33,7 @@ const MAX_INLINE_PREVIEW_BYTES: usize = 512 * 1024;
 
 /// Tool surface advertised by `tools/list`.
 /// - `Full` exposes every registered operation (default).
-/// - `Core` exposes a curated ~19-tool subset for lean agent context windows;
+/// - `Core` exposes a curated 21-tool subset for lean agent context windows;
 ///   any operation can still be called directly if referenced by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum McpProfile {
@@ -323,22 +323,11 @@ impl ServerHandler for ArtpopMcp {
                 match direct {
                     Some(b) if b.len() <= MAX_INLINE_PREVIEW_BYTES => Some(b),
                     Some(_) => {
-                        // Full PNG remains stored in the artifact; re-render a compact inline copy so agents always see it.
+                        // Full PNG remains stored in the artifact; render a compact inline copy in memory
+                        // without writing orphan preview artifacts to disk.
                         let mut compact = None;
                         for sz in [640usize, 512, 384, 256] {
-                            let mut small_req = args.clone();
-                            if let Value::Object(ref mut m) = small_req {
-                                m.insert("max_size".into(), json!(sz));
-                            }
-                            let small_env = svc.execute(id, small_req);
-                            if small_env.status == "completed"
-                                && let Some(bytes) = small_env
-                                    .result
-                                    .as_ref()
-                                    .and_then(|r| r.get("preview_artifact_id"))
-                                    .and_then(Value::as_str)
-                                    .and_then(|pid| svc.store.load(pid, "/result/preview_artifact_id", &["preview"]).ok())
-                                    .and_then(|l| l.bytes("png").ok())
+                            if let Ok(bytes) = artpop_service::ops::image::render_inline_png_ephemeral(&svc, id, &args, sz)
                                 && bytes.len() <= MAX_INLINE_PREVIEW_BYTES
                             {
                                 compact = Some(bytes);

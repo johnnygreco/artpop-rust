@@ -7,27 +7,52 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.2.0); defaults to current ref name'
-        required: false
-        default: ''
+        description: 'Existing release tag to build & publish (e.g. v0.2.0)'
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.value }}
+    steps:
+      - name: Resolve and validate tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            echo "error: release tag '$TAG' must match vMAJOR.MINOR.PATCH (e.g. v0.2.0)" >&2
+            exit 1
+          fi
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.target }})
+    needs: validate
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
           - os: macos-15
             target: aarch64-apple-darwin
@@ -36,17 +61,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Determine release tag
-        id: tag
-        shell: bash
-        run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -79,13 +95,17 @@ jobs:
         run: |
           BIN="target/${{ matrix.target }}/release/artpop-rust"
           "$BIN" --version
-          "$BIN" operations | head -n 5
+          TMP_OPS="$(mktemp)"
+          "$BIN" operations > "$TMP_OPS"
+          head -n 5 "$TMP_OPS"
+          rm -f "$TMP_OPS"
 
       - name: Package tarball and SHA-256 checksum
         shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
-          TAG="${{ steps.tag.outputs.value }}"
-          TARGET="${{ matrix.target }}"
           ARCHIVE="artpop-rust-${TAG}-${TARGET}.tar.gz"
           STAGE="dist/artpop-rust-${TAG}-${TARGET}"
           mkdir -p "$STAGE"
@@ -115,20 +135,14 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [validate, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Determine release tag
-        id: tag
-        run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
 
       - name: Download all release archives
         uses: actions/download-artifact@v4
@@ -147,19 +161,20 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="${{ steps.tag.outputs.value }}"
           NOTES=$(cat <<EOF
           ## Install \`artpop-rust\` ${TAG}
 
           \`\`\`sh
-          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh
           \`\`\`
 
           Or pin this exact release (with bundled Agent Skills):
 
           \`\`\`sh
-          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh -s -- --version ${TAG} --with-skills
+          curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh -s -- --version ${TAG} --with-skills
           \`\`\`
 
           ### MCP Setup (Cursor, Claude Desktop, Codex, T3 Code)
@@ -176,6 +191,8 @@ jobs:
             gh release upload "${TAG}" release-artifacts/* --clobber
           else
             gh release create "${TAG}" release-artifacts/* \
+              --target "$(git rev-parse HEAD)" \
+              --verify-tag \
               --title "artpop-rust ${TAG}" \
               --notes "${NOTES}" \
               --generate-notes

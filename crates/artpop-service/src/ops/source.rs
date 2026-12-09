@@ -700,6 +700,9 @@ fn inline_stars_source(ctx: &Ctx, inl: &InlineStarsInput, req: &BuildRequest) ->
             }
             s.mags[k].push(m);
         }
+        if let Some(extra) = star.mags.keys().find(|k| !bands.contains(k)) {
+            return Err(Error::invalid(&format!("/inline_stars/stars/{r}/mags/{extra}"), format!("Star {r} has extra band '{extra}' not present on star 0; every inline star must share the same band keys.")));
+        }
         s.x.push(x);
         s.y.push(y);
         s.inside.push(ins);

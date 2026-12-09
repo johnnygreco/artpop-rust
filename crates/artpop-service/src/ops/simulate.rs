@@ -54,11 +54,24 @@ pub struct SourceSpec {
 }
 
 /// An inline analytic PSF build request OR an existing imported PSF artifact.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+/// Custom `Deserialize` branches on `artifact_id` so invalid fields keep exact JSON paths.
+#[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PsfSpec {
     Artifact(ArtifactInput),
     Build(PsfRequest),
+}
+
+impl<'de> Deserialize<'de> for PsfSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let v = Value::deserialize(deserializer)?;
+        let is_artifact = v.as_object().is_some_and(|m| m.contains_key("artifact_id"));
+        if is_artifact {
+            ArtifactInput::deserialize(v).map(PsfSpec::Artifact).map_err(serde::de::Error::custom)
+        } else {
+            PsfRequest::deserialize(v).map(PsfSpec::Build).map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -161,6 +174,19 @@ fn resolve_psf_spec(
     match spec {
         PsfSpec::Artifact(a) => {
             let (k, meta) = load_psf(ctx, &a.artifact_id, &format!("{pointer}/artifact_id"))?;
+            if let (Some(psf_ps), Some(geom_ps)) = (meta.get("pixel_scale_arcsec").and_then(Value::as_f64), default_pixel_scale)
+                && psf_ps > 0.0
+                && geom_ps > 0.0
+                && ((psf_ps - geom_ps).abs() / geom_ps) > 0.02
+            {
+                ctx.warn(
+                    "PSF_PIXEL_SCALE_MISMATCH",
+                    format!(
+                        "PSF {} pixel scale ({psf_ps:.5}\"/px) differs from source geometry ({geom_ps:.5}\"/px); use psf.transform (bin_factor) if this is an oversampled kernel.",
+                        a.artifact_id
+                    ),
+                );
+            }
             let stage = json!({ "psf_artifact_id": a.artifact_id, "width": k.width, "height": k.height, "kind": meta.get("kind") });
             Ok(((a.artifact_id, k, meta), stage))
         }

@@ -297,7 +297,7 @@ pub fn center_crop(img: &Image, width: usize, height: usize) -> Result<Image> {
     Ok(Image { width, height, data })
 }
 
-/// Measure effective Gaussian-fit FWHM in pixels around the PSF peak (weighted
+/// Measure effective Gaussian-fit FWHM in pixels around the PSF peak (unweighted
 /// nonlinear 1D fit of `A * exp(-r^2 / (2 sigma^2))` on pixels > 15% of peak).
 pub fn measure_gaussian_fwhm_pix(img: &Image) -> f64 {
     let (w, h) = (img.width, img.height);

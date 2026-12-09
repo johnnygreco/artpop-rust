@@ -177,7 +177,7 @@ pub struct PopulationHeader {
 
 impl PopulationHeader {
     pub fn filter_index(&self, band: &str, pointer: &str) -> Result<usize> {
-        self.filters.iter().position(|f| f == band).ok_or_else(|| Error::unknown_filter(pointer, band, &self.filters))
+        artpop_core::filters::find_band(&self.filters, band).ok_or_else(|| Error::unknown_filter(pointer, band, &self.filters))
     }
 }
 
@@ -377,7 +377,7 @@ pub struct SourceData {
 
 impl SourceData {
     pub fn band_index(&self, band: &str) -> Result<usize> {
-        self.bands.iter().position(|b| b == band).ok_or_else(|| Error::unknown_filter("/bandpass", band, &self.bands))
+        artpop_core::filters::find_band(&self.bands, band).ok_or_else(|| Error::unknown_filter("/bandpass", band, &self.bands))
     }
 
     pub fn len(&self) -> usize {
@@ -484,7 +484,7 @@ pub fn load_source_with(ctx: &Ctx, id: &str, pointer: &str, load: &SourceLoad) -
     let n: usize = l.meta("num_stars")?;
     // Unknown requested bands are simply not loaded; handlers report them at
     // their own request pointer.
-    let wanted: Vec<bool> = bands.iter().map(|b| load.bands.as_ref().is_none_or(|w| w.contains(b))).collect();
+    let wanted: Vec<bool> = bands.iter().map(|b| load.bands.as_ref().is_none_or(|w| w.iter().any(|q| artpop_core::filters::bands_match(b, q)))).collect();
     let mut names = vec!["x".to_string(), "y".to_string()];
     names.extend(bands.iter().zip(&wanted).filter(|(_, w)| **w).map(|(b, _)| format!("mag:{b}")));
     let mut cols = l.f64s_many(&names)?.into_iter();

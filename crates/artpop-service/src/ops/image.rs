@@ -237,7 +237,12 @@ pub fn render_smooth_components(smooth: &[crate::codec::SmoothComponent], geomet
         if components.is_some_and(|ids| !ids.contains(&c.component_id)) {
             continue;
         }
-        let Some(Some(m)) = c.apparent_mag.get(band).copied() else {
+        let Some(Some(m)) = c
+            .apparent_mag
+            .get(band)
+            .or_else(|| c.apparent_mag.iter().find(|(k, _)| artpop_core::filters::bands_match(k, band)).map(|(_, v)| v))
+            .copied()
+        else {
             diag.push(json!({ "component_id": c.component_id, "status": "no_flux_in_band" }));
             continue;
         };
@@ -621,6 +626,9 @@ pub fn rgb(ctx: &Ctx, req: RgbRequest) -> Result<OpOutput> {
         desaturate_cores: req.desaturate_cores,
     };
     let (png, info) = artpop_io::preview::render_rgb_advanced([&r.image, &g.image, &b.image], req.scales, req.q, req.stretch, req.minimum, req.origin, req.max_size.clamp(16, 8192), &adv)?;
+    if req.white_balance.is_some() && info.vmax == 0.0 {
+        ctx.warn("WHITE_BALANCE_SKIPPED", "white_balance could not find positive reference flux in all three channels; fell back to explicit scales.");
+    }
     let meta = json!({
         "channels": [req.red, req.green, req.blue],
         "scales": req.scales,
@@ -633,6 +641,59 @@ pub fn rgb(ctx: &Ctx, req: RgbRequest) -> Result<OpOutput> {
     });
     let a = ctx.put("preview", meta, vec![Member::file("png", png, "image/png")], vec![req.red.artifact_id.clone(), req.green.artifact_id.clone(), req.blue.artifact_id.clone()])?;
     Ok(OpOutput::new(json!({ "preview_artifact_id": a.artifact_id, "width": info.width, "height": info.height })).with(a))
+}
+
+/// Render a compact PNG directly in memory (without writing any artifact to disk)
+/// for MCP inline preview fallback when the full-resolution preview exceeds the inline byte cap.
+pub fn render_inline_png_ephemeral(svc: &crate::Service, op_id: &str, args: &Value, max_size: usize) -> Result<Vec<u8>> {
+    let mut obj = match args {
+        Value::Object(m) => m.clone(),
+        _ => return Err(Error::invalid("", "Expected object request.")),
+    };
+    obj.remove("schema_version");
+    obj.remove("execution");
+    let ctx = crate::Ctx {
+        svc,
+        exec: crate::Execution {
+            algorithm_profile: artpop_core::ALGORITHM_PROFILE.into(),
+            seed: None,
+            max_stars: svc.config.limits.max_stars,
+            max_grid_pixels: svc.config.limits.max_grid_pixels,
+            max_memory_bytes: svc.config.limits.max_memory_bytes,
+            idempotency_key: None,
+        },
+        operation: if op_id == "image.rgb" { "image.rgb" } else { "image.preview" },
+        warnings: std::cell::RefCell::new(Vec::new()),
+        seed_used: std::cell::RefCell::new(false),
+        data_ids: std::cell::RefCell::new(Vec::new()),
+    };
+    if op_id == "image.rgb" {
+        let req: RgbRequest = crate::parse_request(Value::Object(obj), "")?;
+        let r = load_image_ref(&ctx, &req.red, "/red")?;
+        let g = load_image_ref(&ctx, &req.green, "/green")?;
+        let b = load_image_ref(&ctx, &req.blue, "/blue")?;
+        let adv = artpop_io::preview::RgbAdvancedOptions {
+            white_balance: req.white_balance,
+            hdr_highlight_rolloff: req.hdr_highlight_rolloff,
+            chroma_sigma: req.chroma_sigma,
+            saturation: req.saturation,
+            neutral_shadows: req.neutral_shadows,
+            desaturate_cores: req.desaturate_cores,
+        };
+        Ok(artpop_io::preview::render_rgb_advanced([&r.image, &g.image, &b.image], req.scales, req.q, req.stretch, req.minimum, req.origin, max_size, &adv)?.0)
+    } else {
+        let req: PreviewRequest = crate::parse_request(Value::Object(obj), "")?;
+        let im = load_image_ref(&ctx, &req.image, "/image")?;
+        let opts = DisplayOptions {
+            percentile_low: req.percentile_low,
+            percentile_high: req.percentile_high,
+            stretch: req.stretch,
+            colormap: req.colormap,
+            origin: req.origin,
+            max_size,
+        };
+        Ok(artpop_io::preview::render_png(&im.image, &opts)?.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

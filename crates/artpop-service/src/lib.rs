@@ -57,9 +57,9 @@ pub struct Ctx<'a> {
     pub svc: &'a Service,
     pub exec: Execution,
     pub operation: &'static str,
-    warnings: RefCell<Vec<Warning>>,
-    seed_used: RefCell<bool>,
-    data_ids: RefCell<Vec<String>>,
+    pub(crate) warnings: RefCell<Vec<Warning>>,
+    pub(crate) seed_used: RefCell<bool>,
+    pub(crate) data_ids: RefCell<Vec<String>>,
 }
 
 #[derive(Default)]

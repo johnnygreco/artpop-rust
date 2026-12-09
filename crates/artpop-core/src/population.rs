@@ -423,7 +423,7 @@ impl BandSums {
 
 impl Population {
     pub fn filter_index(&self, band: &str) -> Result<usize> {
-        self.filters.iter().position(|f| f == band).ok_or_else(|| Error::unknown_filter("/bands", band, &self.filters))
+        crate::filters::find_band(&self.filters, band).ok_or_else(|| Error::unknown_filter("/bands", band, &self.filters))
     }
 
     pub fn num_stars(&self) -> usize {

@@ -106,9 +106,22 @@ impl InstrumentSpec {
             InstrumentSpec::FilterCurves { catalog: c, diameter, efficiency, read_noise_electrons, magnitude_system } => {
                 let l = ctx.store().load(&c.artifact_id, &format!("{pointer}/catalog/artifact_id"), &["filters"])?;
                 let entries: Vec<serde_json::Value> = l.meta("filters")?;
+                let with_zp = entries.iter().filter(|e| e.get("ab_zero_point").and_then(|v| v.as_f64()).is_some()).count();
+                if with_zp > 0 && with_zp < entries.len() {
+                    return Err(Error::invalid(
+                        &format!("{pointer}/catalog"),
+                        "Filter catalog mixes effective_area_m2 and dimensionless throughput curves; import them in separate catalogs.",
+                    ));
+                }
                 // If every curve was imported as an effective area in m^2, use its exact integrated
                 // AB zero point directly (matches synphot/Pandeia without top-hat peak approximations).
-                if !entries.is_empty() && entries.iter().all(|e| e.get("ab_zero_point").and_then(|v| v.as_f64()).is_some()) {
+                if with_zp > 0 {
+                    if !magnitude_system.eq_ignore_ascii_case("AB") {
+                        return Err(Error::invalid(
+                            &format!("{pointer}/magnitude_system"),
+                            "Effective-area filter curves yield AB zero points and require magnitude_system = \"AB\" (convert Vega/ST magnitudes first).",
+                        ));
+                    }
                     artpop_core::error::require_positive(*efficiency, &format!("{pointer}/efficiency"), "Efficiency")?;
                     let eff_off = 2.5 * efficiency.log10();
                     let zero_points = entries

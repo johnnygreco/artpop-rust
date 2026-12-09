@@ -712,7 +712,18 @@ fn main() {
                     args.push(d.display().to_string());
                 }
                 let paths = if allow_path.is_empty() {
-                    std::env::current_dir().map(|cwd| vec![cwd]).unwrap_or_default()
+                    let home = std::env::var_os("HOME").map(|h| artpop_service::config::normalize(&PathBuf::from(h)));
+                    match std::env::current_dir().map(|cwd| artpop_service::config::normalize(&cwd)) {
+                        Ok(cwd) if cwd != std::path::Path::new("/") && home.as_ref().is_none_or(|h| *h != cwd) => {
+                            eprintln!("note: defaulting --allow-path to current directory {}; pass --allow-path explicitly to narrow or widen file access.", cwd.display());
+                            vec![cwd]
+                        }
+                        Ok(cwd) => {
+                            eprintln!("note: skipping broad default --allow-path for {}; pass --allow-path <DIR> explicitly.", cwd.display());
+                            Vec::new()
+                        }
+                        Err(_) => Vec::new(),
+                    }
                 } else {
                     allow_path
                 };

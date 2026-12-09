@@ -97,6 +97,24 @@ const ROMAN_FILTER_ALIASES: &[(&str, &str)] = &[
     ("F184", "F184"),
 ];
 
+/// Return true if `a` and `b` name the same band directly or through a
+/// canonical Roman WFI ↔ MIST v1.2 WFIRST alias pair (e.g. `F062` ↔ `R062`).
+pub fn bands_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    ROMAN_FILTER_ALIASES.iter().any(|&(roman, wfirst)| {
+        (a.eq_ignore_ascii_case(roman) && b.eq_ignore_ascii_case(wfirst))
+            || (a.eq_ignore_ascii_case(wfirst) && b.eq_ignore_ascii_case(roman))
+    })
+}
+
+/// Find a band's index in `bands`, preferring an exact match and falling back
+/// to canonical Roman WFI ↔ MIST v1.2 WFIRST aliases.
+pub fn find_band(bands: &[String], query: &str) -> Option<usize> {
+    bands.iter().position(|b| b == query).or_else(|| bands.iter().position(|b| bands_match(b, query)))
+}
+
 impl Catalog {
     fn resolve_filter_alias<'a>(&self, name: &'a str) -> &'a str {
         if self.by_name.contains_key(name) {

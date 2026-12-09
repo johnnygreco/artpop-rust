@@ -119,11 +119,19 @@ impl Extinction {
             Extinction::Uniform(a) => vec![*a; filters.len()],
             Extinction::PerBand(m) => {
                 for k in m.keys() {
-                    if !filters.contains(k) {
+                    if artpop_core::filters::find_band(filters, k).is_none() {
                         return Err(Error::unknown_filter(pointer, k, filters));
                     }
                 }
-                filters.iter().map(|f| m.get(f).copied().unwrap_or(0.0)).collect()
+                filters
+                    .iter()
+                    .map(|f| {
+                        m.get(f)
+                            .or_else(|| m.iter().find(|(k, _)| artpop_core::filters::bands_match(k, f)).map(|(_, v)| v))
+                            .copied()
+                            .unwrap_or(0.0)
+                    })
+                    .collect()
             }
         };
         if v.iter().any(|a| !a.is_finite()) {

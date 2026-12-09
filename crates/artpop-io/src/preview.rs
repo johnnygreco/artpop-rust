@@ -350,8 +350,36 @@ pub fn render_rgb_advanced(
     let (d2, _) = downsample(planes[2], max_size);
     let (dw, dh) = (d0.width, d0.height);
 
+    // Validate advanced options strictly rather than silently clamping invalid values.
+    if let Some(sig) = adv.chroma_sigma
+        && (!sig.is_finite() || sig < 0.0)
+    {
+        return Err(Error::invalid("/chroma_sigma", "chroma_sigma must be finite and nonnegative."));
+    }
+    if let Some(sat) = adv.saturation
+        && (!sat.is_finite() || sat < 0.0)
+    {
+        return Err(Error::invalid("/saturation", "saturation must be finite and nonnegative."));
+    }
+    if let Some(knee) = adv.hdr_highlight_rolloff
+        && !(knee.is_finite() && 0.0 < knee && knee < 1.0)
+    {
+        return Err(Error::invalid("/hdr_highlight_rolloff", "hdr_highlight_rolloff must lie strictly inside (0, 1)."));
+    }
+    if let Some(sh) = adv.neutral_shadows
+        && !(sh.is_finite() && 0.0 < sh && sh < 1.0)
+    {
+        return Err(Error::invalid("/neutral_shadows", "neutral_shadows must lie strictly inside (0, 1)."));
+    }
+    if let Some(dt) = adv.desaturate_cores
+        && !(dt.is_finite() && 0.0 < dt && dt < 1.0)
+    {
+        return Err(Error::invalid("/desaturate_cores", "desaturate_cores must lie strictly inside (0, 1)."));
+    }
+
     // Optional automatic white balancing (multiplies caller-supplied `scales`).
     let mut eff_scales = scales;
+    let mut wb_applied = true;
     if let Some(wb) = &adv.white_balance {
         let ds = [d0.as_ref(), d1.as_ref(), d2.as_ref()];
         let mut meds = [0.0f64; 3];
@@ -400,6 +428,8 @@ pub fn render_rgb_advanced(
             for ch in 0..3 {
                 eff_scales[ch] *= mean / meds[ch];
             }
+        } else {
+            wb_applied = false;
         }
     }
 
@@ -435,7 +465,7 @@ pub fn render_rgb_advanced(
                 out_row[o + 2] = ((p2 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         });
-        return Ok((encode_png(dw, dh, &rgb)?, PreviewInfo { width: dw, height: dh, block_factor: f, vmin: minimum, vmax: f64::NAN }));
+        return Ok((encode_png(dw, dh, &rgb)?, PreviewInfo { width: dw, height: dh, block_factor: f, vmin: minimum, vmax: if wb_applied { f64::NAN } else { 0.0 } }));
     }
 
     // Advanced HDR / chroma-smoothed RGB pipeline.
@@ -505,7 +535,7 @@ pub fn render_rgb_advanced(
             out_row[o + 2] = ((p2 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     });
-    Ok((encode_png(dw, dh, &rgb)?, PreviewInfo { width: dw, height: dh, block_factor: f, vmin: minimum, vmax: f64::NAN }))
+    Ok((encode_png(dw, dh, &rgb)?, PreviewInfo { width: dw, height: dh, block_factor: f, vmin: minimum, vmax: if wb_applied { f64::NAN } else { 0.0 } }))
 }
 
 pub struct Series<'a> {

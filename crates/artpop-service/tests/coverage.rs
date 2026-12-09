@@ -256,4 +256,89 @@ fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb(
         }),
     );
     assert_eq!(rgb["result"]["width"], 101);
+
+    // 6. Guardrails from code review:
+    // - Effective-area FilterCurves reject Vega magnitude_system (H2) and mixed catalogs.
+    let vega_err = e.err("imager.inspect", json!({ "instrument": { "kind": "filter_curves", "catalog": { "artifact_id": fcat_id }, "magnitude_system": "Vega" } }));
+    assert_eq!(vega_err["code"], "INVALID_PARAMETER");
+    let mixed = e.ok(
+        "filters.import",
+        json!({
+            "magnitude_system": "AB",
+            "curves": [
+                { "name": "A", "wavelength": [0.4, 0.5, 0.6], "transmission": [0.0, 2.0, 0.0], "wavelength_unit": "um", "transmission_kind": "effective_area_m2" },
+                { "name": "B", "wavelength": [0.5, 0.6, 0.7], "transmission": [0.0, 0.5, 0.0], "wavelength_unit": "um", "transmission_kind": "throughput" }
+            ]
+        }),
+    );
+    assert_eq!(e.err("imager.inspect", json!({ "instrument": { "kind": "filter_curves", "catalog": { "artifact_id": id(&mixed, "catalog_artifact_id") } } }))["code"], "INVALID_PARAMETER");
+
+    // - Roman/WFIRST band aliases work across sources & instruments (M1): source has R062, instrument & observation use F062!
+    let rsrc = e.ok(
+        "source.build",
+        json!({
+            "inline_stars": { "stars": [{ "x": 10.0, "y": 10.0, "mags": { "R062": 20.0 } }] },
+            "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.11 }
+        }),
+    );
+    let robs = e.ok(
+        "observe.artificial",
+        json!({
+            "source": { "artifact_id": id(&rsrc, "source_artifact_id") },
+            "instrument": { "kind": "instrumental", "magnitude_system": "AB", "zero_points": { "F062": 26.6 } },
+            "bandpass": "F062",
+            "exposure_s": 100.0,
+            "execution": { "seed": 7 }
+        }),
+    );
+    assert!(robs["result"]["expected_source_counts"].as_f64().unwrap() > 0.0);
+
+    // - Custom PsfSpec Deserialize preserves specific error details instead of opaque untagged enum error (M4).
+    let bad_psf = e.err(
+        "simulate.run",
+        json!({
+            "population": { "isochrone": { "artifact_id": iso }, "normalization": { "kind": "count", "value": 10 } },
+            "source": { "spatial_model": { "kind": "uniform" }, "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 } },
+            "psf": { "kind": "moffat", "fwhm": { "value": 0.6, "unit": "arcsec" }, "bogus_field": 1 },
+            "observations": [{ "bandpass": "LSST_i" }],
+            "render": { "kind": "ideal" },
+            "execution": { "seed": 1 }
+        }),
+    );
+    assert!(bad_psf["message"].as_str().unwrap().contains("bogus_field"), "{bad_psf}");
+
+    // - psf.transform emits TARGET_UNREACHABLE when target FWHM <= native FWHM.
+    let unreach = e.ok("psf.transform", json!({ "psf": { "artifact_id": p_blue_id }, "target_fwhm_pixels": 0.5 }));
+    assert!(unreach["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "TARGET_UNREACHABLE"));
+
+    // - PSF pixel-scale mismatch emits PSF_PIXEL_SCALE_MISMATCH warning (M5).
+    let psf_os = id(&e.ok("psf.build", json!({ "kind": "gaussian", "fwhm": { "value": 0.055, "unit": "arcsec" }, "pixel_scale_arcsec": 0.01375, "width": 15, "height": 15 })), "psf_artifact_id");
+    let mm = e.ok(
+        "observe.ideal",
+        json!({ "source": { "artifact_id": id(&rsrc, "source_artifact_id") }, "bandpass": "F062", "psf": { "artifact_id": psf_os } }),
+    );
+    assert!(mm["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "PSF_PIXEL_SCALE_MISMATCH"));
+
+    // - inline_stars rejects extra bands on later stars & image.rgb rejects negative chroma_sigma.
+    let extra_band = e.err(
+        "source.build",
+        json!({
+            "inline_stars": { "stars": [
+                { "x": 1.0, "y": 1.0, "mags": { "g": 20.0 } },
+                { "x": 2.0, "y": 2.0, "mags": { "g": 20.0, "extra": 19.0 } }
+            ] },
+            "geometry": { "width": 11, "height": 11 }
+        }),
+    );
+    assert_eq!(extra_band["code"], "INVALID_PARAMETER");
+    let bad_rgb = e.err(
+        "image.rgb",
+        json!({
+            "red": { "artifact_id": obs[2]["observation_artifact_id"] },
+            "green": { "artifact_id": obs[1]["observation_artifact_id"] },
+            "blue": { "artifact_id": obs[0]["observation_artifact_id"] },
+            "chroma_sigma": -1.0
+        }),
+    );
+    assert_eq!(bad_rgb["code"], "INVALID_PARAMETER");
 }

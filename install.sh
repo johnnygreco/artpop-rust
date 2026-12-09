@@ -106,9 +106,16 @@ detect_target() {
 }
 
 resolve_latest_version() {
-    api_url="https://api.github.com/repos/${REPO}/releases/latest"
-    json="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$api_url" 2>/dev/null || true)"
-    tag="$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    # Follow the HTML redirect from /releases/latest rather than hitting the rate-limited REST API.
+    final_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+    case "$final_url" in
+        */releases/tag/*)
+            tag="${final_url##*/releases/tag/}"
+            ;;
+        *)
+            tag=""
+            ;;
+    esac
     if [ -z "$tag" ]; then
         echo "error: no published GitHub Release found for ${REPO}." >&2
         echo "Install from source instead:" >&2
@@ -125,9 +132,11 @@ verify_sha256() {
         actual="$(sha256sum "$file" | awk '{print $1}')"
     elif command -v shasum >/dev/null 2>&1; then
         actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+    elif command -v openssl >/dev/null 2>&1; then
+        actual="$(openssl dgst -sha256 "$file" | awk '{print $NF}')"
     else
-        echo "warning: neither sha256sum nor shasum found; skipping checksum verification." >&2
-        return 0
+        echo "error: no SHA-256 tool found (need sha256sum, shasum, or openssl); refusing unverified install." >&2
+        exit 1
     fi
     if [ "$actual" != "$expected" ]; then
         echo "error: SHA-256 mismatch for $(basename "$file")" >&2
@@ -140,6 +149,11 @@ verify_sha256() {
 TARGET="$(detect_target)"
 if [ -z "$VERSION" ]; then
     VERSION="$(resolve_latest_version)"
+else
+    case "$VERSION" in
+        v*) ;;
+        *)  VERSION="v${VERSION}" ;;
+    esac
 fi
 
 ARCHIVE="artpop-rust-${VERSION}-${TARGET}.tar.gz"

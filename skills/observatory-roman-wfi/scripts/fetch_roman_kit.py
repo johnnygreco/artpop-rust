@@ -68,7 +68,9 @@ def extract_effarea_csvs(ecsv_path: str, out_dir: str) -> dict[str, str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fetch & import official NASA Roman WFI filters and PSFs for artpop-rust.")
-    ap.add_argument("--out", default="./roman-kit", help="Output directory for downloaded assets and artifacts.")
+    ap.add_argument("--out", default="./roman-kit", help="Output directory for downloaded NASA assets and manifest.")
+    ap.add_argument("--artifact-dir", default=None, help="artpop-rust artifact store directory (default: <out>/artifacts; match your MCP --artifact-dir).")
+    ap.add_argument("--data-dir", default=None, help="artpop-rust MIST data directory (default: <out>/models; match your MCP --data-dir).")
     ap.add_argument("--artpop-bin", default="artpop-rust", help="Path to artpop-rust binary.")
     ap.add_argument("--sca", type=int, default=2, choices=[2, 9, 18], help="SCA in basic GSFC PSF pack (2=center, 9/18=corners).")
     ap.add_argument("--fetch-mist", action="store_true", help="Also run `artpop-rust data fetch` for MIST v1.2 WFIRST.")
@@ -78,8 +80,8 @@ def main() -> None:
     out = os.path.abspath(args.out)
     filt_dir = os.path.join(out, "filters")
     psf_dir = os.path.join(out, "psf")
-    art_dir = os.path.join(out, "artifacts")
-    data_dir = os.path.join(out, "models")
+    art_dir = os.path.abspath(args.artifact_dir) if args.artifact_dir else os.path.join(out, "artifacts")
+    data_dir = os.path.abspath(args.data_dir) if args.data_dir else os.path.join(out, "models")
     os.makedirs(filt_dir, exist_ok=True)
     os.makedirs(psf_dir, exist_ok=True)
 
@@ -105,7 +107,7 @@ def main() -> None:
                     dst.write(src.read())
             psf_fits[flt] = dest
 
-    summary = {"out_dir": out, "sca": sca_tag, "effective_area_ecsv": eff_ecsv, "zeropoints_ecsv": zp_ecsv, "psf_fits": psf_fits}
+    summary = {"out_dir": out, "artifact_dir": art_dir, "data_dir": data_dir, "sca": sca_tag, "effective_area_ecsv": eff_ecsv, "zeropoints_ecsv": zp_ecsv, "psf_fits": psf_fits}
 
     if not args.skip_import:
         import_req = {
