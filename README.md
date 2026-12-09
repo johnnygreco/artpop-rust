@@ -54,7 +54,15 @@ $B data fetch --set photometric_system=WFIRST --data-dir ./models             # 
 
 ### Bundled Agent Skills
 
-Ready-to-install skills for Cursor / Claude / Codex live in [`skills/`](skills/):
+Ready-to-install skills for Cursor, Claude Code, Codex, and other Agent Skills clients live in top-level [`skills/`](skills/) and can be installed directly via the open Skills CLI (`npx skills`) or `install.sh --with-skills`:
+
+```bash
+# Install all artpop-rust skills (interactive or add `-g -y` for global non-interactive install)
+npx skills add johnnygreco/artpop-rust
+
+# Or install an individual skill
+npx skills add johnnygreco/artpop-rust@observatory-roman-wfi
+```
 
 - [`skills/artpop-operator`](skills/artpop-operator/SKILL.md) — driving `artpop-rust` cleanly over MCP or CLI (`simulate.run`, `batch --ephemeral`, `MJy/sr` calibration, artifact reuse).
 - [`skills/observatory-roman-wfi`](skills/observatory-roman-wfi/SKILL.md) — official NASA GSFC PSFs, `RomanSpaceTelescope/roman-technical-information` effective areas & zero points, coadd PSF broadening (`psf.transform`), and a 1-command kit fetcher ([`fetch_roman_kit.py`](skills/observatory-roman-wfi/scripts/fetch_roman_kit.py)).
