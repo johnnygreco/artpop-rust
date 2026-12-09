@@ -370,8 +370,7 @@ impl RecipePopulation {
 
         // Collect the page's `(star_id, component_id, initial_mass)` triples and total selected count.
         let mut page_stars: Vec<(usize, usize, f64)> = Vec::with_capacity(limit);
-        let selected_total: usize;
-        if matches!(selection, Selection::All | Selection::Components { .. }) && mask.is_none() {
+        let selected_total: usize = if matches!(selection, Selection::All | Selection::Components { .. }) && mask.is_none() {
             let comp_filter = match selection {
                 Selection::Components { ids } => Some(ids.as_slice()),
                 _ => None,
@@ -397,7 +396,7 @@ impl RecipePopulation {
                 }
                 global_star_id += cn;
             }
-            selected_total = total_sel;
+            total_sel
         } else {
             let mut total_sel = 0usize;
             let mut global_idx = 0usize;
@@ -415,8 +414,8 @@ impl RecipePopulation {
                 }
                 Ok(())
             })?;
-            selected_total = total_sel;
-        }
+            total_sel
+        };
 
         // Evaluate only the columns needed for the <= 1,000 rows in `page_stars`.
         let mut rows = Vec::with_capacity(page_stars.len());
