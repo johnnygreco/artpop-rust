@@ -165,21 +165,55 @@ pub fn sample(ctx: &Ctx, req: SampleRequest) -> Result<OpOutput> {
     }
     let seed = ctx.seed()?;
     let n = req.count as usize;
-    let (positions, meta, inputs) = match (&req.grid, &req.distribution) {
+    let offset = (req.offset_pixels[0], req.offset_pixels[1]);
+    // Build a compact self-contained PositionsRecipe for Uniform, Plummer,
+    // Sersic, and Grid distributions (validating outside policy & computing
+    // exact retained/outside counts in O(1) RAM without writing 160+ MB to disk).
+    let (recipe_opt, grid_opt, meta, inputs): (Option<crate::recipe::PositionsRecipe>, Option<WeightGrid>, Value, Vec<String>) = match (&req.grid, &req.distribution) {
         (Some(g), None) => {
             let (grid, gmeta) = load_grid(ctx, &g.artifact_id, "/grid/artifact_id")?;
             let method = req.sampler.unwrap_or_else(|| serde_json::from_value(gmeta["sampler"].clone()).unwrap_or(CategoricalMethod::Cdf));
-            let keys = [g.artifact_id.as_str()];
-            let p = spatial::sample_grid(&grid, method, n, (req.geometry.width, req.geometry.height), (req.offset_pixels[0], req.offset_pixels[1]), req.geometry.coordinates, req.outside, spatial::Draws { seed, stage: "spatial.sample", keys: &keys })?;
-            (p, json!({ "kind": "grid", "grid_artifact_id": g.artifact_id, "sampler": method, "grid_shape": [grid.width, grid.height] }), vec![g.artifact_id.clone()])
+            let rec = crate::recipe::PositionsRecipe::Grid {
+                seed_hex: seed.to_hex(),
+                stage: "spatial.sample".into(),
+                keys: vec![g.artifact_id.clone()],
+                count: n,
+                grid_width: grid.width,
+                grid_height: grid.height,
+                sampler: method,
+                offset: req.offset_pixels,
+                outside: req.outside,
+            };
+            let m = json!({ "kind": "grid", "grid_artifact_id": g.artifact_id, "sampler": method, "grid_shape": [grid.width, grid.height] });
+            (Some(rec), Some(grid), m, vec![g.artifact_id.clone()])
         }
         (None, Some(d)) => {
             let dist = req.distance.as_ref().map(|q| crate::units::length_pc(q, "/distance")).transpose()?;
-            let (p, _, _, m) = sample_spatial(ctx, d, n, &req.geometry, (req.offset_pixels[0], req.offset_pixels[1]), req.outside, dist, Some(spatial::Draws { seed, stage: "spatial.sample", keys: &["distribution"] }))?;
-            (p, m, vec![])
+            let (rec, grid_w, _, _, m) = crate::ops::source::build_spatial_recipe(ctx, d, n, &req.geometry, offset, req.outside, dist, seed, "spatial.sample", &["distribution"])?;
+            (rec, grid_w, m, vec![])
         }
         _ => return Err(Error::invalid("/grid", "Give exactly one of grid or distribution.")),
     };
+
+    if let Some(recipe) = recipe_opt {
+        let prep = recipe.prepare(grid_opt.as_ref(), ctx.exec.max_grid_pixels)?;
+        let (inside, outside) = recipe.count_and_validate(&prep, &req.geometry)?;
+        let retained = if req.outside == OutsidePolicy::Drop { inside } else { n };
+        if outside > 0 && req.outside != OutsidePolicy::Error {
+            ctx.warn("STARS_OUTSIDE_FRAME", format!("{outside} of {n} positions fall outside the frame (policy {:?}).", req.outside));
+        }
+        let mut m = meta.clone();
+        m["outside_policy"] = json!(req.outside);
+        m["offset_pixels"] = json!(req.offset_pixels);
+        let (bm, members) = crate::recipe::positions_recipe_bundle(&recipe, &req.geometry, n as u64, retained, outside as u64, m, grid_opt.as_ref());
+        let r = ctx.put("positions", bm, members, inputs)?;
+        return Ok(OpOutput::new(json!({ "positions_artifact_id": r.artifact_id, "generated": n, "retained": retained, "outside": outside, "sampling": meta })).with(r));
+    }
+
+    // Fallback (e.g. SpatialModelSpec::Positions referenced inside distribution).
+    let d = req.distribution.as_ref().unwrap();
+    let dist = req.distance.as_ref().map(|q| crate::units::length_pc(q, "/distance")).transpose()?;
+    let (positions, _, _, meta) = sample_spatial(ctx, d, n, &req.geometry, offset, req.outside, dist, Some(spatial::Draws { seed, stage: "spatial.sample", keys: &["distribution"] }))?;
     if positions.outside_count() > 0 && req.outside != OutsidePolicy::Error {
         ctx.warn("STARS_OUTSIDE_FRAME", format!("{} of {} positions fall outside the frame (policy {:?}).", positions.outside_count(), positions.generated, req.outside));
     }

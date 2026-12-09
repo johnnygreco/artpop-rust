@@ -33,17 +33,63 @@ pub enum Origin {
     Upper,
 }
 
-/// numpy `nanpercentile` with linear interpolation.
+/// numpy `nanpercentile` with linear interpolation, computed in O(N) via introselect.
 pub fn nanpercentile(values: &[f64], q: f64) -> Option<f64> {
     let mut v: Vec<f64> = values.iter().copied().filter(|x| x.is_finite()).collect();
     if v.is_empty() {
         return None;
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    Some(select_percentile(&mut v, q))
+}
+
+/// Compute two percentiles `(q_lo, q_hi)` (`q_lo <= q_hi`) in O(N) using a
+/// single filtered buffer and `select_nth_unstable_by` (no full sort).
+fn nanpercentiles_pair(values: &[f64], q_lo: f64, q_hi: f64) -> Option<(f64, f64)> {
+    let mut v: Vec<f64> = values.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return None;
+    }
+    let n = v.len();
+    let p_hi = q_hi / 100.0 * (n - 1) as f64;
+    let hi_lo = p_hi.floor() as usize;
+    let hi_hi = p_hi.ceil() as usize;
+    let (_, hi_a, hi_right) = v.select_nth_unstable_by(hi_lo, f64::total_cmp);
+    let hi_a = *hi_a;
+    let hi_val = if hi_hi == hi_lo {
+        hi_a
+    } else {
+        let hi_b = hi_right.iter().copied().min_by(f64::total_cmp).unwrap_or(hi_a);
+        hi_a + (hi_b - hi_a) * (p_hi - hi_lo as f64)
+    };
+    // Every element in `v[..=hi_lo]` is `<= hi_a`; `q_lo <= q_hi` so the lower
+    // percentile indices lie inside `0..=hi_lo`.
+    let p_lo = q_lo / 100.0 * (n - 1) as f64;
+    let lo_lo = p_lo.floor() as usize;
+    let lo_hi = p_lo.ceil() as usize;
+    let prefix = &mut v[..=hi_lo];
+    let (_, lo_a, lo_right) = prefix.select_nth_unstable_by(lo_lo, f64::total_cmp);
+    let lo_a = *lo_a;
+    let lo_val = if lo_hi == lo_lo {
+        lo_a
+    } else {
+        let lo_b = lo_right.iter().copied().min_by(f64::total_cmp).unwrap_or(hi_a);
+        lo_a + (lo_b - lo_a) * (p_lo - lo_lo as f64)
+    };
+    Some((lo_val, hi_val))
+}
+
+fn select_percentile(v: &mut [f64], q: f64) -> f64 {
     let pos = q / 100.0 * (v.len() - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
-    Some(v[lo] + (v[hi] - v[lo]) * (pos - lo as f64))
+    let (_, a, right) = v.select_nth_unstable_by(lo, f64::total_cmp);
+    let a = *a;
+    if hi == lo {
+        a
+    } else {
+        let b = right.iter().copied().min_by(f64::total_cmp).unwrap_or(a);
+        a + (b - a) * (pos - lo as f64)
+    }
 }
 
 fn stretch(t: f64, s: Stretch) -> f64 {
@@ -127,37 +173,43 @@ impl Default for DisplayOptions {
 }
 
 /// Block-average to fit within `max_size` (non-finite values ignored).
-fn downsample(img: &Image, max_size: usize) -> (Image, usize) {
+fn downsample(img: &Image, max_size: usize) -> (std::borrow::Cow<'_, Image>, usize) {
+    use rayon::prelude::*;
     let f = img.width.max(img.height).div_ceil(max_size.max(1)).max(1);
     if f == 1 {
-        return (img.clone(), 1);
+        return (std::borrow::Cow::Borrowed(img), 1);
     }
     let (w, h) = (img.width.div_ceil(f), img.height.div_ceil(f));
     let mut out = Image::zeros(w, h);
-    for y in 0..h {
-        for x in 0..w {
+    out.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let y0 = y * f;
+        let y1 = (y0 + f).min(img.height);
+        for (x, dst) in row.iter_mut().enumerate() {
+            let x0 = x * f;
+            let x1 = (x0 + f).min(img.width);
             let (mut s, mut n) = (0.0, 0);
-            for yy in y * f..((y + 1) * f).min(img.height) {
-                for xx in x * f..((x + 1) * f).min(img.width) {
-                    let v = img.get(xx, yy);
+            for yy in y0..y1 {
+                let src = &img.data[yy * img.width + x0..yy * img.width + x1];
+                for &v in src {
                     if v.is_finite() {
                         s += v;
                         n += 1;
                     }
                 }
             }
-            out.data[y * w + x] = if n > 0 { s / n as f64 } else { f64::NAN };
+            *dst = if n > 0 { s / n as f64 } else { f64::NAN };
         }
-    }
-    (out, f)
+    });
+    (std::borrow::Cow::Owned(out), f)
 }
 
 fn encode_png(width: usize, height: usize, rgb: &[u8]) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(width * height);
     {
         let mut enc = png::Encoder::new(&mut buf, width as u32, height as u32);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
         let mut w = enc.write_header().map_err(|e| Error::new(ErrorCode::IoError, format!("PNG encoding failed: {e}")))?;
         w.write_image_data(rgb).map_err(|e| Error::new(ErrorCode::IoError, format!("PNG encoding failed: {e}")))?;
     }
@@ -174,56 +226,109 @@ pub struct PreviewInfo {
 }
 
 pub fn render_png(img: &Image, opts: &DisplayOptions) -> Result<(Vec<u8>, PreviewInfo)> {
+    render_png_affine(img.width, img.height, &img.data, 0.0, 1.0, opts)
+}
+
+pub fn render_png_slice(width: usize, height: usize, data: &[f64], opts: &DisplayOptions) -> Result<(Vec<u8>, PreviewInfo)> {
+    render_png_affine(width, height, data, 0.0, 1.0, opts)
+}
+
+/// Render a PNG preview applying `(v + add) * mul` on the fly during
+/// downsampling/coloring (zero full-plane clone for calibrated raw counts).
+pub fn render_png_affine(width: usize, height: usize, data: &[f64], add: f64, mul: f64, opts: &DisplayOptions) -> Result<(Vec<u8>, PreviewInfo)> {
+    use rayon::prelude::*;
     if !(0.0..=100.0).contains(&opts.percentile_low) || !(0.0..=100.0).contains(&opts.percentile_high) || opts.percentile_low >= opts.percentile_high {
         return Err(Error::invalid("/percentiles", "Percentiles must satisfy 0 <= low < high <= 100."));
     }
-    let (d, f) = downsample(img, opts.max_size);
-    let vmin = nanpercentile(&d.data, opts.percentile_low).unwrap_or(0.0);
-    let vmax = nanpercentile(&d.data, opts.percentile_high).unwrap_or(1.0);
-    let span = if vmax > vmin { vmax - vmin } else { 1.0 };
-    let mut rgb = vec![0u8; d.width * d.height * 3];
-    for row in 0..d.height {
+    let f = width.max(height).div_ceil(opts.max_size.max(1)).max(1);
+    let (dw, dh, downsampled): (usize, usize, Option<Vec<f64>>) = if f == 1 {
+        (width, height, None)
+    } else {
+        let (w, h) = (width.div_ceil(f), height.div_ceil(f));
+        let mut out = artpop_core::mem::zeroed_f64(w * h);
+        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let y0 = y * f;
+            let y1 = (y0 + f).min(height);
+            for (x, dst) in row.iter_mut().enumerate() {
+                let x0 = x * f;
+                let x1 = (x0 + f).min(width);
+                let (mut s, mut n) = (0.0, 0);
+                for yy in y0..y1 {
+                    let src = &data[yy * width + x0..yy * width + x1];
+                    for &v in src {
+                        if v.is_finite() {
+                            s += (v + add) * mul;
+                            n += 1;
+                        }
+                    }
+                }
+                *dst = if n > 0 { s / n as f64 } else { f64::NAN };
+            }
+        });
+        (w, h, Some(out))
+    };
+    let (vmin, vmax) = if let Some(ref ds) = downsampled {
+        nanpercentiles_pair(ds, opts.percentile_low, opts.percentile_high).unwrap_or((0.0, 1.0))
+    } else {
+        let (lo_raw, hi_raw) = nanpercentiles_pair(data, opts.percentile_low, opts.percentile_high).unwrap_or((0.0, 1.0));
+        if mul >= 0.0 { ((lo_raw + add) * mul, (hi_raw + add) * mul) } else { ((hi_raw + add) * mul, (lo_raw + add) * mul) }
+    };
+    let inv_span = if vmax > vmin { 1.0 / (vmax - vmin) } else { 1.0 };
+    let mut rgb = vec![0u8; dw * dh * 3];
+    let src_slice = downsampled.as_deref().unwrap_or(data);
+    let need_affine = downsampled.is_none() && (add != 0.0 || mul != 1.0);
+    rgb.par_chunks_mut(dw * 3).enumerate().for_each(|(row, out_row)| {
         let y = match opts.origin {
-            Origin::Lower => d.height - 1 - row,
+            Origin::Lower => dh - 1 - row,
             Origin::Upper => row,
         };
-        for x in 0..d.width {
-            let v = d.get(x, y);
-            let c = if v.is_finite() { colormap(stretch((v - vmin) / span, opts.stretch), opts.colormap) } else { [255, 0, 255] };
-            let o = (row * d.width + x) * 3;
-            rgb[o..o + 3].copy_from_slice(&c);
+        let src = &src_slice[y * dw..(y + 1) * dw];
+        for (x, &raw_v) in src.iter().enumerate() {
+            let v = if need_affine { (raw_v + add) * mul } else { raw_v };
+            let c = if v.is_finite() { colormap(stretch((v - vmin) * inv_span, opts.stretch), opts.colormap) } else { [255, 0, 255] };
+            let o = x * 3;
+            out_row[o..o + 3].copy_from_slice(&c);
         }
-    }
-    Ok((encode_png(d.width, d.height, &rgb)?, PreviewInfo { width: d.width, height: d.height, block_factor: f, vmin, vmax }))
+    });
+    Ok((encode_png(dw, dh, &rgb)?, PreviewInfo { width: dw, height: dh, block_factor: f, vmin, vmax }))
 }
 
 /// Lupton-style RGB composite: per-channel scaling, then a shared asinh
 /// stretch of the summed intensity.
 pub fn render_rgb(planes: [&Image; 3], scales: [f64; 3], q: f64, stretch_value: f64, minimum: f64, origin: Origin, max_size: usize) -> Result<(Vec<u8>, PreviewInfo)> {
+    use rayon::prelude::*;
     let (w, h) = (planes[0].width, planes[0].height);
     if planes.iter().any(|p| p.width != w || p.height != h) {
         return Err(Error::new(ErrorCode::ShapeMismatch, "RGB planes must have identical shapes."));
     }
-    let ds: Vec<(Image, usize)> = planes.iter().map(|p| downsample(p, max_size)).collect();
-    let (dw, dh, f) = (ds[0].0.width, ds[0].0.height, ds[0].1);
+    let (d0, f) = downsample(planes[0], max_size);
+    let (d1, _) = downsample(planes[1], max_size);
+    let (d2, _) = downsample(planes[2], max_size);
+    let (dw, dh) = (d0.width, d0.height);
     let mut rgb = vec![0u8; dw * dh * 3];
-    for row in 0..dh {
+    let q_over_s = q / stretch_value;
+    let inv_q = 1.0 / q;
+    rgb.par_chunks_mut(dw * 3).enumerate().for_each(|(row, out_row)| {
         let y = if origin == Origin::Lower { dh - 1 - row } else { row };
+        let r0 = &d0.data[y * dw..(y + 1) * dw];
+        let r1 = &d1.data[y * dw..(y + 1) * dw];
+        let r2 = &d2.data[y * dw..(y + 1) * dw];
         for x in 0..dw {
-            let v: Vec<f64> = (0..3).map(|c| ((ds[c].0.get(x, y) * scales[c]) - minimum).max(0.0)).collect();
-            let i = (v[0] + v[1] + v[2]) / 3.0;
-            let fac = if i > 0.0 { (q * i / stretch_value).asinh() / q / i } else { 0.0 };
-            let mut px: Vec<f64> = v.iter().map(|c| c * fac).collect();
-            let m = px.iter().cloned().fold(1.0, f64::max);
-            for p in &mut px {
-                *p /= m;
-            }
-            let o = (row * dw + x) * 3;
-            for c in 0..3 {
-                rgb[o + c] = (px[c].clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
+            let v0 = (r0[x] * scales[0] - minimum).max(0.0);
+            let v1 = (r1[x] * scales[1] - minimum).max(0.0);
+            let v2 = (r2[x] * scales[2] - minimum).max(0.0);
+            let i = (v0 + v1 + v2) * (1.0 / 3.0);
+            let fac = if i > 0.0 { (i * q_over_s).asinh() * inv_q / i } else { 0.0 };
+            let p0 = v0 * fac;
+            let p1 = v1 * fac;
+            let p2 = v2 * fac;
+            let inv_m = 1.0 / p0.max(p1).max(p2).max(1.0);
+            let o = x * 3;
+            out_row[o] = ((p0 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out_row[o + 1] = ((p1 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out_row[o + 2] = ((p2 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
         }
-    }
+    });
     Ok((encode_png(dw, dh, &rgb)?, PreviewInfo { width: dw, height: dh, block_factor: f, vmin: minimum, vmax: f64::NAN }))
 }
 

@@ -44,6 +44,10 @@ pub struct ServiceConfig {
     pub file_policy: FilePolicy,
     /// Whether `data.fetch` may use the network.
     pub allow_network: bool,
+    /// Bounded in-process artifact cache budget in bytes (0 disables caching).
+    pub cache_bytes: usize,
+    /// Keep artifacts in memory only (no disk persistence until `artifact.export`).
+    pub ephemeral: bool,
 }
 
 impl ServiceConfig {
@@ -54,6 +58,8 @@ impl ServiceConfig {
             limits: Limits::default(),
             file_policy: FilePolicy::Unrestricted,
             allow_network: true,
+            cache_bytes: 256 << 20, // 256 MiB bounded LRU cache
+            ephemeral: false,
         }
     }
 

@@ -50,6 +50,124 @@ pub fn resolve_method(method: Method, image: (usize, usize), kernel: (usize, usi
     }
 }
 
+/// Detect if a 2D kernel is rank-1 separable (`k[j, i] == ky[j] * kx[i]`
+/// within `1e-13 * max(|k|)`), as all Gaussian PSFs are.
+fn try_separable(k: &Image) -> Option<(Vec<f64>, Vec<f64>)> {
+    if k.width < 3 || k.height < 3 {
+        return None;
+    }
+    let (mut best_idx, mut best_abs) = (0usize, 0.0f64);
+    for (i, &v) in k.data.iter().enumerate() {
+        let a = v.abs();
+        if a > best_abs {
+            best_abs = a;
+            best_idx = i;
+        }
+    }
+    if !(best_abs > 0.0) {
+        return None;
+    }
+    let (px, py) = (best_idx % k.width, best_idx / k.width);
+    let pivot = k.get(px, py);
+    let kx: Vec<f64> = (0..k.width).map(|i| k.get(i, py)).collect();
+    let ky: Vec<f64> = (0..k.height).map(|j| k.get(px, j) / pivot).collect();
+    let tol = 1e-13 * best_abs;
+    for (j, &yv) in ky.iter().enumerate() {
+        let row = &k.data[j * k.width..(j + 1) * k.width];
+        for (rv, &xv) in row.iter().zip(&kx) {
+            if (rv - yv * xv).abs() > tol {
+                return None;
+            }
+        }
+    }
+    Some((kx, ky))
+}
+
+/// Separable 2D convolution (horizontal 1D pass then vertical 1D pass) in
+/// O(W * H * (kw + kh)); handles `Fill`, and `Wrap` when `kw <= W && kh <= H`.
+fn convolve_separable(image: &Image, kx: &[f64], ky: &[f64], boundary: Boundary) -> Image {
+    use rayon::prelude::*;
+    let (w, h) = (image.width, image.height);
+    let (kw, kh) = (kx.len(), ky.len());
+    let (kcx, kcy) = (kw / 2, kh / 2);
+    // Reversed kernels for correlation-style inner products (`sum_t k_rev[t] * src[x + t - (kw-1-kcx)]`).
+    let kx_rev: Vec<f64> = kx.iter().rev().copied().collect();
+    let ky_rev: Vec<f64> = ky.iter().rev().copied().collect();
+    let x_shift = kw - 1 - kcx; // src_x = x + t - x_shift
+    let y_shift = kh - 1 - kcy;
+
+    // Pass 1: horizontal 1D convolution (`image -> tmp`), tracking non-zero rows.
+    let mut tmp = crate::mem::zeroed_f64(w * h);
+    let tmp_nonzero: Vec<bool> = tmp
+        .par_chunks_mut(w)
+        .zip(image.data.par_chunks(w))
+        .map(|(dst, src)| {
+            if src.iter().all(|&v| v == 0.0) {
+                return false;
+            }
+            let left_end = x_shift.min(w);
+            let right_start = w.saturating_sub(kcx).max(left_end);
+            for x in left_end..right_start {
+                let s = &src[x - x_shift..x - x_shift + kw];
+                let mut acc = 0.0;
+                for (a, b) in s.iter().zip(&kx_rev) {
+                    acc = a.mul_add(*b, acc);
+                }
+                dst[x] = acc;
+            }
+            for x in (0..left_end).chain(right_start..w) {
+                let mut acc = 0.0;
+                match boundary {
+                    Boundary::Fill => {
+                        for (t, &kv) in kx_rev.iter().enumerate() {
+                            let sx = x as isize + t as isize - x_shift as isize;
+                            if sx >= 0 && (sx as usize) < w {
+                                acc = src[sx as usize].mul_add(kv, acc);
+                            }
+                        }
+                    }
+                    Boundary::Wrap => {
+                        for (t, &kv) in kx_rev.iter().enumerate() {
+                            let sx = (x as isize + t as isize - x_shift as isize).rem_euclid(w as isize) as usize;
+                            acc = src[sx].mul_add(kv, acc);
+                        }
+                    }
+                }
+                dst[x] = acc;
+            }
+            true
+        })
+        .collect();
+
+    // Pass 2: vertical 1D convolution (`tmp -> out`), skipping all-zero rows.
+    let mut out = Image::zeros(w, h);
+    out.data.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+        for (t, &kv) in ky_rev.iter().enumerate() {
+            if kv == 0.0 {
+                continue;
+            }
+            let sy = y as isize + t as isize - y_shift as isize;
+            let row_idx = match boundary {
+                Boundary::Fill => {
+                    if sy < 0 || (sy as usize) >= h {
+                        continue;
+                    }
+                    sy as usize
+                }
+                Boundary::Wrap => sy.rem_euclid(h as isize) as usize,
+            };
+            if !tmp_nonzero[row_idx] {
+                continue;
+            }
+            let src_row = &tmp[row_idx * w..(row_idx + 1) * w];
+            for (d, &s) in dst.iter_mut().zip(src_row) {
+                *d = s.mul_add(kv, *d);
+            }
+        }
+    });
+    out
+}
+
 pub fn convolve(image: &Image, kernel: &Image, boundary: Boundary, method: Method, normalize_kernel: bool) -> Result<(Image, ConvolveInfo)> {
     crate::error::require_finite_par(&image.data, "/image", "image")?;
     crate::error::require_finite(&kernel.data, "/psf", "kernel")?;
@@ -64,17 +182,24 @@ pub fn convolve(image: &Image, kernel: &Image, boundary: Boundary, method: Metho
         kernel.data.clone()
     };
     let k = Image { width: kernel.width, height: kernel.height, data: kdata };
-    let method = resolve_method(method, (image.width, image.height), (k.width, k.height));
-    let (out, domain) = match (boundary, method) {
-        (Boundary::Wrap, Method::Direct) => direct_wrap(image, &k),
-        (Boundary::Fill, Method::Direct) => (direct_fill(image, &k), [image.width, image.height]),
-        (b, _) if k.width <= MAX_TILED_KERNEL && k.height <= MAX_TILED_KERNEL && (b == Boundary::Fill || (k.width <= image.width && k.height <= image.height)) => {
-            (fft_tiled(image, &k, b), [image.width, image.height])
+    let resolved = resolve_method(method, (image.width, image.height), (k.width, k.height));
+    let can_separable = method == Method::Auto
+        && (boundary == Boundary::Fill || (k.width <= image.width && k.height <= image.height))
+        && k.width + k.height <= 96;
+    let (out, domain) = if can_separable && let Some((kx, ky)) = try_separable(&k) {
+        (convolve_separable(image, &kx, &ky, boundary), [image.width, image.height])
+    } else {
+        match (boundary, resolved) {
+            (Boundary::Wrap, Method::Direct) => direct_wrap(image, &k),
+            (Boundary::Fill, Method::Direct) => (direct_fill(image, &k), [image.width, image.height]),
+            (b, _) if k.width <= MAX_TILED_KERNEL && k.height <= MAX_TILED_KERNEL && (b == Boundary::Fill || (k.width <= image.width && k.height <= image.height)) => {
+                (fft_tiled(image, &k, b), [image.width, image.height])
+            }
+            (b, _) => fft_convolve(image, &k, b)?,
         }
-        (b, _) => fft_convolve(image, &k, b)?,
     };
     let info = ConvolveInfo {
-        method,
+        method: resolved,
         boundary,
         domain,
         kernel_sum_before_normalization: ksum,
@@ -179,24 +304,97 @@ fn fft_tiled(image: &Image, k: &Image, boundary: Boundary) -> Image {
     let fwd = planner.plan_fft_forward(n);
     let inv = planner.plan_fft_inverse(n);
     let scratch_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
-    // Kernel spectrum with the kernel at the origin.
-    let mut kspec = vec![Complex::new(0.0, 0.0); n * n];
+    let scale = 1.0 / (n * n) as f64;
+    // Kernel spectrum with the kernel at the origin, pre-scaled by 1/(n*n) so
+    // the output write loop does zero extra multiplications.
+    let mut kbuf = vec![Complex::new(0.0, 0.0); n * n];
     for j in 0..k.height {
         for i in 0..k.width {
-            kspec[j * n + i] = Complex::new(k.get(i, j), 0.0);
+            kbuf[j * n + i] = Complex::new(k.get(i, j) * scale, 0.0);
         }
     }
+    let mut kspec = vec![Complex::new(0.0, 0.0); n * n];
     {
-        let mut t = vec![Complex::new(0.0, 0.0); n * n];
         let mut scratch = vec![Complex::new(0.0, 0.0); scratch_len];
-        block_fft(&mut kspec, &mut t, &mut scratch, &fwd, n);
+        block_fft_into(&mut kbuf, &mut kspec, &mut scratch, &fwd, n);
     }
-    let tiles_y = (image.height).div_ceil(ty);
-    let tiles_x = (image.width).div_ceil(tx);
-    let tiles: Vec<(usize, usize)> = (0..tiles_y).flat_map(|a| (0..tiles_x).map(move |b| (a, b))).collect();
-    let scale = 1.0 / (n * n) as f64;
+    let tiles_y = image.height.div_ceil(ty);
+    let tiles_x = image.width.div_ceil(tx);
+
+    // Fast sparsity check: record the [min_x, max_x] non-zero span of every
+    // image row in parallel, then skip any tile whose input block is 100% zero
+    // (exact mathematical identity: 0 * kernel == 0).
+    let row_spans: Vec<(usize, usize)> = image
+        .data
+        .par_chunks(image.width)
+        .map(|row| {
+            let Some(lo) = row.iter().position(|&v| v != 0.0) else { return (usize::MAX, 0) };
+            let hi = row.iter().rposition(|&v| v != 0.0).unwrap_or(lo);
+            (lo, hi)
+        })
+        .collect();
+    let tile_active = |a: usize, b: usize| -> bool {
+        let oy = (a * ty) as i64 - sy;
+        let ox = (b * tx) as i64 - sx;
+        for j in 0..n {
+            let yy = oy + j as i64;
+            let row_idx = match boundary {
+                Boundary::Wrap => yy.rem_euclid(h) as usize,
+                Boundary::Fill => {
+                    if yy < 0 || yy >= h {
+                        continue;
+                    }
+                    yy as usize
+                }
+            };
+            let (rlo, rhi) = row_spans[row_idx];
+            if rlo == usize::MAX {
+                continue;
+            }
+            match boundary {
+                Boundary::Fill => {
+                    let xlo = ox.max(0) as usize;
+                    let xhi = (ox + n as i64).min(w);
+                    if xhi > xlo as i64 && rlo < xhi as usize && rhi >= xlo {
+                        return true;
+                    }
+                }
+                Boundary::Wrap => {
+                    if n >= image.width {
+                        return true;
+                    }
+                    let x0 = ox.rem_euclid(w) as usize;
+                    let end = x0 + n;
+                    if end <= image.width {
+                        if rlo < end && rhi >= x0 {
+                            return true;
+                        }
+                    } else if rhi >= x0 || rlo < (end - image.width) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    let mut tiles: Vec<(usize, usize)> = Vec::with_capacity(tiles_y * tiles_x);
+    for a in 0..tiles_y {
+        for b in 0..tiles_x {
+            if tile_active(a, b) {
+                tiles.push((a, b));
+            }
+        }
+    }
+    let mut out = Image::zeros(image.width, image.height);
+    if tiles.is_empty() {
+        return out;
+    }
+    crate::mem::prefault(&mut out.data);
+
     // Copy block row `j` of the tile at (oy, ox) into the real or imaginary
-    // parts of `dst` (length n). `dst` holds zeros on entry.
+    // parts of `dst` (length n). When `zero_outside` is true, out-of-bounds
+    // positions in `dst` are explicitly zeroed so callers never need a full
+    // `buf.fill(0)` pass.
     let gather_row = |oy: i64, ox: i64, j: usize, dst: &mut [Complex<f64>], imag: bool| {
         let yy = oy - sy + j as i64;
         let x0 = ox - sx;
@@ -208,6 +406,17 @@ fn fft_tiled(image: &Image, k: &Image, boundary: Boundary) -> Image {
             } else {
                 for (d, s) in dst.iter_mut().zip(src) {
                     d.re = *s;
+                }
+            }
+        };
+        let zero = |dst: &mut [Complex<f64>]| {
+            if imag {
+                for d in dst.iter_mut() {
+                    d.im = 0.0;
+                }
+            } else {
+                for d in dst.iter_mut() {
+                    d.re = 0.0;
                 }
             }
         };
@@ -224,19 +433,27 @@ fn fft_tiled(image: &Image, k: &Image, boundary: Boundary) -> Image {
             }
             Boundary::Fill => {
                 if yy < 0 || yy >= h {
+                    zero(dst);
                     return;
                 }
                 let row = &image.data[(yy * w) as usize..][..w as usize];
                 let (lo, hi) = (x0.max(0), (x0 + n as i64).min(w));
-                if hi > lo {
-                    put(&mut dst[(lo - x0) as usize..(hi - x0) as usize], &row[lo as usize..hi as usize]);
+                if hi <= lo {
+                    zero(dst);
+                    return;
+                }
+                let dl = (lo - x0) as usize;
+                let dr = (hi - x0) as usize;
+                if dl > 0 {
+                    zero(&mut dst[..dl]);
+                }
+                put(&mut dst[dl..dr], &row[lo as usize..hi as usize]);
+                if dr < n {
+                    zero(&mut dst[dr..]);
                 }
             }
         }
     };
-    let mut out = Image::zeros(image.width, image.height);
-    // Adjacent tiles share huge pages and are written concurrently.
-    crate::mem::prefault(&mut out.data);
     let out_ptr = OutPtr(out.data.as_mut_ptr());
     let kspec = &kspec;
     tiles
@@ -244,29 +461,46 @@ fn fft_tiled(image: &Image, k: &Image, boundary: Boundary) -> Image {
         .for_each_init(
             || (vec![Complex::new(0.0, 0.0); n * n], vec![Complex::new(0.0, 0.0); n * n], vec![Complex::new(0.0, 0.0); scratch_len]),
             |(buf, t, scratch), pair| {
-                buf.fill(Complex::new(0.0, 0.0));
-                for (which, &(a, b)) in pair.iter().enumerate() {
-                    let (oy, ox) = ((a * ty) as i64, (b * tx) as i64);
+                // Gather tile 0 into `.re` and tile 1 (or zeros if odd pair) into `.im`.
+                let (a0, b0) = pair[0];
+                let (oy0, ox0) = ((a0 * ty) as i64, (b0 * tx) as i64);
+                for j in 0..n {
+                    gather_row(oy0, ox0, j, &mut buf[j * n..(j + 1) * n], false);
+                }
+                if pair.len() == 2 {
+                    let (a1, b1) = pair[1];
+                    let (oy1, ox1) = ((a1 * ty) as i64, (b1 * tx) as i64);
                     for j in 0..n {
-                        gather_row(oy, ox, j, &mut buf[j * n..(j + 1) * n], which == 1);
+                        gather_row(oy1, ox1, j, &mut buf[j * n..(j + 1) * n], true);
+                    }
+                } else {
+                    for c in buf.iter_mut() {
+                        c.im = 0.0;
                     }
                 }
-                block_fft(buf, t, scratch, &fwd, n);
-                for (v, kv) in buf.iter_mut().zip(kspec.iter()) {
+                // Zero-copy ping-pong: forward FFT writes transposed spectrum
+                // directly into `t`, multiply in-place on `t`, inverse FFT
+                // writes row-major spatial result back into `buf`.
+                block_fft_into(buf, t, scratch, &fwd, n);
+                for (v, kv) in t.iter_mut().zip(kspec.iter()) {
                     *v *= kv;
                 }
-                // Inverse of the transposed spectrum returns to row-major order.
-                block_fft(buf, t, scratch, &inv, n);
+                block_fft_into(t, buf, scratch, &inv, n);
                 for (which, &(a, b)) in pair.iter().enumerate() {
                     let (oy, ox) = (a * ty, b * tx);
                     let (th, tw) = (ty.min(image.height - oy), tx.min(image.width - ox));
                     for r in 0..th {
                         let src = &buf[(r + k.height - 1) * n + (k.width - 1)..][..tw];
                         let base = (oy + r) * image.width + ox;
-                        for (u, c) in src.iter().enumerate() {
-                            // SAFETY: tiles cover disjoint output rectangles, so no
-                            // two tasks write the same pixel.
-                            unsafe { out_ptr.write(base + u, if which == 0 { c.re } else { c.im } * scale) };
+                        if which == 0 {
+                            for (u, c) in src.iter().enumerate() {
+                                // SAFETY: tiles cover disjoint output rectangles.
+                                unsafe { out_ptr.write(base + u, c.re) };
+                            }
+                        } else {
+                            for (u, c) in src.iter().enumerate() {
+                                unsafe { out_ptr.write(base + u, c.im) };
+                            }
                         }
                     }
                 }
@@ -290,18 +524,17 @@ impl OutPtr {
     }
 }
 
-/// In-place 2D FFT of an `n x n` block: rows, then (transposed) columns. The
-/// spectrum is left transposed; applying the same routine with the inverse
-/// plan transposes back, so forward/multiply/inverse stays consistent.
-fn block_fft(buf: &mut [Complex<f64>], t: &mut [Complex<f64>], scratch: &mut [Complex<f64>], f: &std::sync::Arc<dyn rustfft::Fft<f64>>, n: usize) {
-    for r in buf.chunks_exact_mut(n) {
+/// 2D FFT of an `n x n` block: rows in-place in `src`, blocked transpose into
+/// `dst`, columns in-place in `dst` (zero final copy!). Applying forward
+/// `src -> dst` and inverse `dst -> src` returns to row-major order.
+fn block_fft_into(src: &mut [Complex<f64>], dst: &mut [Complex<f64>], scratch: &mut [Complex<f64>], f: &std::sync::Arc<dyn rustfft::Fft<f64>>, n: usize) {
+    for r in src.chunks_exact_mut(n) {
         f.process_with_scratch(r, scratch);
     }
-    transpose_square(buf, t, n);
-    for c in t.chunks_exact_mut(n) {
+    transpose_square(src, dst, n);
+    for c in dst.chunks_exact_mut(n) {
         f.process_with_scratch(c, scratch);
     }
-    buf.copy_from_slice(t);
 }
 
 /// `dst[x * n + y] = src[y * n + x]` in cache-friendly 16x16 blocks.
@@ -487,6 +720,32 @@ mod tests {
         }
         for (x, y, v) in fill_expected {
             assert!((f.get(x, y) - v).abs() < 1e-9, "fill {x},{y}: {}", f.get(x, y));
+        }
+    }
+
+    #[test]
+    fn separable_gaussian_and_sparse_tiles_match_direct() {
+        let mut st = crate::rng::Seed(19).stream("sep", &[]);
+        // Sparse 301x301 image with only a central 40x40 cluster populated.
+        let mut img = Image::zeros(301, 301);
+        for y in 130..170 {
+            for x in 130..170 {
+                img.data[y * 301 + x] = st.uniform() * 50.0;
+            }
+        }
+        let g = crate::psf::kernel(&crate::psf::Profile::gaussian_from_fwhm(3.0), 21, 21, &Default::default()).unwrap().0;
+        let m = crate::psf::kernel(&crate::psf::Profile::moffat_from_fwhm(3.0, 4.765), 21, 21, &Default::default()).unwrap().0;
+        assert!(try_separable(&g).is_some(), "Gaussian kernel must be detected as separable");
+        assert!(try_separable(&m).is_none(), "Moffat kernel is not rank-1 separable");
+        for k in [&g, &m] {
+            for b in [Boundary::Wrap, Boundary::Fill] {
+                let (d, _) = convolve(&img, k, b, Method::Direct, true).unwrap();
+                let (a, _) = convolve(&img, k, b, Method::Auto, true).unwrap();
+                let scale = d.data.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+                for (u, v) in d.data.iter().zip(&a.data) {
+                    assert!((u - v).abs() <= 1e-12 * scale, "{b:?}: {u} vs {v}");
+                }
+            }
         }
     }
 }

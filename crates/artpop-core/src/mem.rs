@@ -52,36 +52,29 @@ pub fn advise_huge<T>(v: &mut Vec<T>) {
 /// prefaulted here. Zeroed buffers stay zero; uninitialized capacity stays
 /// uninitialized from the program's point of view.
 pub fn prefault<T>(v: &mut Vec<T>) {
-    let bytes = v.capacity() * std::mem::size_of::<T>();
-    if bytes < HUGE_PAGE_ADVICE_MIN_BYTES {
-        return;
-    }
-    let page = 4096usize;
-    let start = v.as_mut_ptr() as usize;
-    let aligned = (start + page - 1) & !(page - 1);
-    let end = (start + bytes) & !(page - 1);
-    if end <= aligned {
-        return;
-    }
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: the range lies inside the live allocation owned by `v`;
-        // MADV_POPULATE_WRITE only pre-faults pages (contents unchanged).
-        let rc = unsafe { libc::madvise(aligned as *mut libc::c_void, end - aligned, libc::MADV_POPULATE_WRITE) };
-        if rc == 0 {
+        let bytes = v.capacity() * std::mem::size_of::<T>();
+        if bytes < HUGE_PAGE_ADVICE_MIN_BYTES {
             return;
         }
-    }
-    // Portable fallback: one volatile read-modify-write of a byte per page
-    // (writing back the same value keeps the contents unchanged).
-    let mut addr = aligned;
-    while addr < end {
-        // SAFETY: `addr` is inside the allocation; the byte is rewritten unchanged.
-        unsafe {
-            let p = addr as *mut u8;
-            std::ptr::write_volatile(p, std::ptr::read_volatile(p));
+        let page = 4096usize;
+        let start = v.as_mut_ptr() as usize;
+        let aligned = (start + page - 1) & !(page - 1);
+        let end = (start + bytes) & !(page - 1);
+        if end > aligned {
+            // SAFETY: the range lies inside the live allocation owned by `v`;
+            // MADV_POPULATE_WRITE only pre-faults pages (contents unchanged).
+            unsafe {
+                libc::madvise(aligned as *mut libc::c_void, end - aligned, libc::MADV_POPULATE_WRITE);
+            }
         }
-        addr += page;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Parallel first-touch in the consuming threads is much faster than a
+        // single-threaded page-by-page volatile touch on macOS / non-Linux.
+        let _ = v;
     }
 }
 

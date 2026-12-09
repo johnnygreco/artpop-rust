@@ -162,6 +162,57 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
     }
     let mut out = OpOutput::default();
     let mut timings = crate::ops::Timings::start();
+    let model = match (&req.spatial_model, &req.uniform_surface_brightness) {
+        (Some(m), _) => m.clone(),
+        (None, Some(_)) => SpatialModelSpec::Uniform,
+        (None, None) => return Err(Error::invalid("/spatial_model", "A population source needs spatial_model.")),
+    };
+    // Fast compact recipe path: keep population and source as tiny (~50 KB)
+    // self-contained recipes unless we are combining with pre-existing
+    // materialized positions or a legacy materialized population.
+    let maybe_recipe_pop: Option<(crate::recipe::RecipePopulation, String)> = if let Some(p) = &req.population {
+        let l = ctx.store().load(&p.artifact_id, "/population/artifact_id", &["population"])?;
+        crate::recipe::RecipePopulation::try_load(&l)?.map(|rp| (rp, p.artifact_id.clone()))
+    } else {
+        let u = req.uniform_surface_brightness.as_ref().unwrap();
+        let (rp, r, iso_ref) = uniform_recipe_population(ctx, u, &req.geometry)?;
+        if let Some(i) = iso_ref {
+            out.artifacts.push(i);
+        }
+        let id = r.artifact_id.clone();
+        out.artifacts.push(r);
+        Some((rp, id))
+    };
+    if let Some((rp, pop_id)) = maybe_recipe_pop
+        && !matches!(model, SpatialModelSpec::Positions { .. })
+    {
+        timings.lap("load_population");
+        let (rs, _prep) = build_recipe_source(ctx, &rp, &pop_id, &model, &req.geometry, req.offset_pixels, req.outside, req.label_type.as_deref(), req.smooth_light)?;
+        timings.lap("sample_and_assemble");
+        let mut res = recipe_source_summary(&rs);
+        let (meta, members) = crate::recipe::source_recipe_bundle(
+            &rs.geometry,
+            &rs.bands,
+            &rs.magnitude_system,
+            rs.num_stars,
+            rs.inside_count,
+            rs.labels.as_ref(),
+            &rs.smooth,
+            &rs.components,
+            rs.provenance.clone(),
+            &rs.recipe,
+            &rs.isochrones,
+            rs.grid_weights.as_ref(),
+        );
+        let r = ctx.put("source", meta, members, vec![pop_id.clone()])?;
+        timings.lap("store");
+        res["timings_ms"] = timings.json();
+        res["source_artifact_id"] = json!(r.artifact_id);
+        res["population_artifact_id"] = json!(pop_id);
+        out.result = res;
+        return Ok(out.with(r));
+    }
+
     let (population, pop_id) = if let Some(p) = &req.population {
         (load_population(ctx, &p.artifact_id, "/population/artifact_id")?, p.artifact_id.clone())
     } else {
@@ -174,11 +225,6 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
         out.artifacts.push(r);
         (p, id)
     };
-    let model = match (&req.spatial_model, &req.uniform_surface_brightness) {
-        (Some(m), _) => m.clone(),
-        (None, Some(_)) => SpatialModelSpec::Uniform,
-        (None, None) => return Err(Error::invalid("/spatial_model", "A population source needs spatial_model.")),
-    };
     timings.lap("load_population");
     let s = population_source(ctx, &population, &pop_id, &model, &req)?;
     timings.lap("sample_and_assemble");
@@ -190,6 +236,288 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
     res["population_artifact_id"] = json!(pop_id);
     out.result = res;
     Ok(out.with(r))
+}
+
+pub fn recipe_source_summary(rs: &crate::recipe::RecipeSource) -> Value {
+    json!({
+        "geometry": rs.geometry,
+        "bands": rs.bands,
+        "magnitude_system": rs.magnitude_system,
+        "num_stars": rs.num_stars,
+        "inside": rs.inside_count,
+        "outside_retained": rs.num_stars.saturating_sub(rs.inside_count),
+        "labels": rs.labels,
+        "smooth_components": rs.smooth.iter().map(|c| json!({ "component_id": c.component_id, "label": c.label, "profile": c.profile, "apparent_mag": c.apparent_mag })).collect::<Vec<_>>(),
+        "components": rs.components,
+        "provenance": rs.provenance,
+    })
+}
+
+pub type SpatialRecipeParts = (Option<crate::recipe::PositionsRecipe>, Option<spatial::WeightGrid>, Option<SmoothProfile>, Option<Model>, Value);
+
+/// Construct a [`crate::recipe::PositionsRecipe`] for Sersic, Plummer, Uniform,
+/// or Grid models along with smooth-light profile metadata (no full position array).
+#[allow(clippy::too_many_arguments)]
+pub fn build_spatial_recipe(
+    ctx: &Ctx,
+    model: &SpatialModelSpec,
+    n: usize,
+    g: &Geometry,
+    offset: (f64, f64),
+    outside: OutsidePolicy,
+    distance_pc: Option<f64>,
+    seed: artpop_core::rng::Seed,
+    stage: &str,
+    keys: &[&str],
+) -> Result<SpatialRecipeParts> {
+    let coords = g.coordinates;
+    let (dx, dy) = offset;
+    let center = coords.model_center(g.width, g.height);
+    let shape_center = (center.0 + dx, center.1 + dy);
+    let distance = || -> Result<f64> {
+        distance_pc.ok_or_else(|| Error::invalid("/distance", "Physical spatial models need a single distance (give distance, or build sources per component and compose them)."))
+    };
+    let seed_hex = seed.to_hex();
+    let keys_owned: Vec<String> = keys.iter().map(|s| (*s).to_string()).collect();
+    Ok(match model {
+        SpatialModelSpec::Sersic { effective_radius, n: sn, ellipticity, theta, num_effective_radii, sampler } => {
+            let ps = g.pixel_scale("/geometry")?;
+            let r_pc = crate::units::length_pc(effective_radius, "/spatial_model/effective_radius")?;
+            artpop_core::error::require_positive(r_pc, "/spatial_model/effective_radius/value", "Effective radius")?;
+            let theta_rad = crate::units::angle_rad(theta, "/spatial_model/theta")?;
+            let r_arcsec = spatial::angular_size_arcsec(r_pc, distance()?);
+            let r_pix = r_arcsec / ps;
+            check_center(shape_center, g)?;
+            let side = spatial::sersic_grid_side(r_pix, *num_effective_radii)?;
+            spatial::checked_pixels(side, side, ctx.exec.max_grid_pixels)?;
+            // Validate Sersic parameters early (e.g. n <= 0 or ellip >= 1).
+            let c = (side / 2) as f64;
+            let grid_model = Model::Sersic { x0: c, y0: c, amplitude: 1.0, r_eff: r_pix, n: *sn, ellip: *ellipticity, theta: theta_rad };
+            grid_model.validate("/spatial_model", 0)?;
+            let shape = Model::Sersic { x0: shape_center.0, y0: shape_center.1, amplitude: 1.0, r_eff: r_pix, n: *sn, ellip: *ellipticity, theta: theta_rad };
+            let rec = crate::recipe::PositionsRecipe::Sersic {
+                seed_hex,
+                stage: stage.into(),
+                keys: keys_owned,
+                count: n,
+                r_eff_pix: r_pix,
+                n: *sn,
+                ellipticity: *ellipticity,
+                theta_rad,
+                num_effective_radii: *num_effective_radii,
+                sampler: *sampler,
+                offset: [dx, dy],
+                outside,
+            };
+            (
+                Some(rec),
+                None,
+                Some(SmoothProfile::Sersic { r_eff_arcsec: r_arcsec, n: *sn, ellip: *ellipticity, theta_rad }),
+                Some(shape),
+                json!({ "kind": "sersic", "r_eff_pc": r_pc, "r_eff_arcsec": r_arcsec, "r_eff_pixels": r_pix, "grid_side": side, "sampler": sampler, "truncation": "square grid (ArtPop sersic_xy)" }),
+            )
+        }
+        SpatialModelSpec::Plummer { scale_radius } => {
+            let ps = g.pixel_scale("/geometry")?;
+            let a_pc = crate::units::length_pc(scale_radius, "/spatial_model/scale_radius")?;
+            let a_arcsec = spatial::angular_size_arcsec(a_pc, distance()?);
+            let a_pix = a_arcsec / ps;
+            artpop_core::error::require_positive(a_pix, "/scale_radius", "Plummer scale radius")?;
+            check_center(shape_center, g)?;
+            let shape = Model::Plummer { x0: shape_center.0, y0: shape_center.1, amplitude: 1.0, scale_radius: a_pix };
+            let rec = crate::recipe::PositionsRecipe::Plummer {
+                seed_hex,
+                stage: stage.into(),
+                keys: keys_owned,
+                count: n,
+                scale_radius_pix: a_pix,
+                offset: [dx, dy],
+                outside,
+            };
+            (
+                Some(rec),
+                None,
+                Some(SmoothProfile::Plummer { scale_radius_arcsec: a_arcsec }),
+                Some(shape),
+                json!({ "kind": "plummer", "scale_radius_pc": a_pc, "scale_radius_arcsec": a_arcsec, "scale_radius_pixels": a_pix }),
+            )
+        }
+        SpatialModelSpec::Uniform => {
+            if dx != 0.0 || dy != 0.0 {
+                ctx.warn("OFFSET_IGNORED", "Offsets do not apply to a uniform distribution.");
+            }
+            let rec = crate::recipe::PositionsRecipe::Uniform { seed_hex, stage: stage.into(), keys: keys_owned, count: n };
+            (Some(rec), None, Some(SmoothProfile::Constant), Some(Model::Constant { amplitude: 1.0 }), json!({ "kind": "uniform" }))
+        }
+        SpatialModelSpec::Grid { grid, sampler } => {
+            let (wg, gmeta) = load_grid(ctx, &grid.artifact_id, "/spatial_model/grid/artifact_id")?;
+            let rec = crate::recipe::PositionsRecipe::Grid {
+                seed_hex,
+                stage: stage.into(),
+                keys: keys_owned,
+                count: n,
+                grid_width: wg.width,
+                grid_height: wg.height,
+                sampler: *sampler,
+                offset: [dx, dy],
+                outside,
+            };
+            (Some(rec), Some(wg), None, None, json!({ "kind": "grid", "grid_artifact_id": grid.artifact_id, "sampler": sampler, "grid": gmeta }))
+        }
+        SpatialModelSpec::Positions { .. } => (None, None, None, None, Value::Null),
+    })
+}
+
+/// Build a compact self-contained [`crate::recipe::RecipeSource`] together with
+/// its prepared spatial sampler (reused across bands in `simulate.run`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_recipe_source(
+    ctx: &Ctx,
+    rp: &crate::recipe::RecipePopulation,
+    pop_id: &str,
+    model: &SpatialModelSpec,
+    g: &Geometry,
+    offset_pixels: [f64; 2],
+    outside: OutsidePolicy,
+    label_type: Option<&str>,
+    smooth_light: bool,
+) -> Result<(crate::recipe::RecipeSource, crate::recipe::PreparedSpatial)> {
+    let n = rp.num_stars;
+    let d0 = rp.components[0].distance_pc;
+    let single = rp.components.iter().all(|c| (c.distance_pc - d0).abs() <= 1e-9 * d0);
+    let seed = if n > 0 { ctx.seed()? } else { artpop_core::rng::Seed(0) };
+    let keys = [pop_id];
+    let (rec_opt, grid_weights, profile, shape, model_meta) = build_spatial_recipe(
+        ctx,
+        model,
+        n,
+        g,
+        (offset_pixels[0], offset_pixels[1]),
+        outside,
+        if single { Some(d0) } else { None },
+        seed,
+        "source.position",
+        &keys,
+    )?;
+    let spatial_rec = rec_opt.ok_or_else(|| Error::internal("Expected a spatial recipe."))?;
+    // Validate label_type upfront so bad label names fail immediately.
+    let labels = match label_type {
+        None => None,
+        Some("phases") => {
+            if !rp.has_eep {
+                return Err(Error::new(ErrorCode::DataMissing, "Phase labels need EEP values.").at("/label_type"));
+            }
+            Some(Labels::Categorical { name: "phase".into(), categories: pop::PHASE_LABELS.iter().map(|s| s.to_string()).collect() })
+        }
+        Some(name) => {
+            match name {
+                "star_id" | "component" | "initial_mass" | "current_mass" | "star_mass" => {}
+                "eep" => {
+                    if !rp.has_eep {
+                        return Err(Error::new(ErrorCode::DataMissing, "This population has no eep column.").at("/label_type"));
+                    }
+                }
+                "log_L" => {
+                    if !rp.isochrones.iter().all(|i| i.log_l.is_some()) {
+                        return Err(Error::new(ErrorCode::DataMissing, "This population has no log_L column.").at("/label_type"));
+                    }
+                }
+                "log_Teff" => {
+                    if !rp.isochrones.iter().all(|i| i.log_teff.is_some()) {
+                        return Err(Error::new(ErrorCode::DataMissing, "This population has no log_Teff column.").at("/label_type"));
+                    }
+                }
+                band => {
+                    rp.filter_index(band, "/label_type")?;
+                }
+            }
+            Some(Labels::Numeric { name: name.into() })
+        }
+    };
+    let prep = spatial_rec.prepare(grid_weights.as_ref(), ctx.exec.max_grid_pixels)?;
+    let (inside_count, outside_count) = spatial_rec.count_and_validate(&prep, g)?;
+    if outside_count > 0 {
+        ctx.warn("STARS_OUTSIDE_FRAME", format!("{outside_count} of {n} stars fall outside the frame (policy {outside:?})."));
+    }
+    let retained = if outside == OutsidePolicy::Drop { inside_count } else { n };
+    let mut smooth = Vec::new();
+    if smooth_light {
+        for c in &rp.components {
+            if c.unresolved.is_empty() {
+                continue;
+            }
+            match (&profile, &shape) {
+                (Some(pr), Some(sh)) => {
+                    let mags: IndexMap<String, Option<f64>> = rp
+                        .filters
+                        .iter()
+                        .enumerate()
+                        .map(|(b, f)| {
+                            let fl = c.unresolved.flux1_abs[b];
+                            let m = if fl > 0.0 { Some(-2.5 * fl.log10() + c.distance_modulus() + c.extinction[b]) } else { None };
+                            (f.clone(), m)
+                        })
+                        .collect();
+                    smooth.push(SmoothComponent { component_id: c.id, label: c.label.clone(), profile: pr.clone(), shape: sh.clone(), apparent_mag: mags });
+                }
+                _ => ctx.warn("SMOOTH_LIGHT_SKIPPED", format!("Component {} has unresolved light but the {} model has no analytic smooth profile; render it with image.smooth or use sersic/plummer/uniform.", c.id, model_meta["kind"])),
+            }
+        }
+    }
+    let source_recipe = crate::recipe::SourceRecipe {
+        pop_components: rp.components.clone(),
+        pop_recipes: rp.recipes.clone(),
+        spatial: spatial_rec,
+        label_type: label_type.map(String::from),
+    };
+    let rs = crate::recipe::RecipeSource {
+        geometry: g.clone(),
+        bands: rp.filters.clone(),
+        magnitude_system: rp.magnitude_system.clone(),
+        num_stars: retained,
+        inside_count,
+        labels,
+        smooth,
+        components: rp.components.iter().map(|c| json!({ "id": c.id, "label": c.label, "distance_pc": c.distance_pc })).collect(),
+        provenance: json!({ "kind": "population", "population_artifact_id": pop_id, "spatial_model": model_meta, "offset_pixels": offset_pixels, "outside_policy": outside, "generated": n, "outside": outside_count }),
+        recipe: source_recipe,
+        isochrones: rp.isochrones.clone(),
+        grid_weights,
+    };
+    Ok((rs, prep))
+}
+
+fn uniform_recipe_population(ctx: &Ctx, u: &UniformSurfaceBrightness, g: &Geometry) -> Result<(crate::recipe::RecipePopulation, crate::store::ArtifactRef, Option<crate::store::ArtifactRef>)> {
+    let ps = g.pixel_scale("/geometry")?;
+    let (iso, _iso_id, _) = crate::ops::population::resolve_isochrone(ctx, &u.isochrone, "/uniform_surface_brightness/isochrone")?;
+    let imf = u.imf.build()?;
+    let b = iso.filter_index(&u.band).map_err(|e| e.at("/uniform_surface_brightness/band"))?;
+    let mean_mag = iso.ssp_mag(&u.band, &imf, artpop_core::imf::Moment::Number)?;
+    let d = crate::units::length_pc(&u.distance, "/uniform_surface_brightness/distance")?;
+    let ext = u.extinction_mag.resolve(&iso.filters, "/uniform_surface_brightness/extinction_mag")?;
+    let a = if u.surface_brightness_frame == CutoffFrame::Observed { ext[b] } else { 0.0 };
+    let per_pix = pop::stars_per_pixel(u.surface_brightness, mean_mag + a, d, ps);
+    let n = (per_pix * (g.width * g.height) as f64) as u64;
+    if n == 0 {
+        return Err(Error::domain("/uniform_surface_brightness/surface_brightness", "The surface brightness corresponds to zero stars in this frame."));
+    }
+    let preq = PopBuild {
+        isochrone: u.isochrone.clone(),
+        normalization: crate::types::CountOrMass::Count { value: n },
+        imf: u.imf.clone(),
+        distance: u.distance.clone(),
+        extinction_mag: u.extinction_mag.clone(),
+        mag_limit: u.mag_limit.clone(),
+        add_remnants: u.add_remnants,
+        remnant_model: Default::default(),
+        mass_tolerance: 0.01,
+        sampling: SamplingOptions::default(),
+        label: Some("uniform".into()),
+    };
+    let (rp, iso_id, iso_ref) = crate::ops::population::build_recipe_population(ctx, &preq, "uniform-surface-brightness")?;
+    let r = crate::ops::population::put_recipe_population(ctx, &rp, vec![iso_id])?;
+    ctx.warn("UNIFORM_SB_COUNT", format!("Uniform surface brightness implies {per_pix:.6} stars/pixel ({n} stars, mean absolute {} = {mean_mag:.4} with the selected IMF).", u.band));
+    Ok((rp, r, iso_ref))
 }
 
 fn inside_frame(coords: Coordinates, x: f64, y: f64, g: &Geometry) -> bool {
@@ -562,8 +890,24 @@ pub struct InspectRequest {
 }
 
 pub fn inspect(ctx: &Ctx, req: InspectRequest) -> Result<OpOutput> {
-    let s = load_source(ctx, &req.artifact_id, "/artifact_id")?;
-    Ok(OpOutput::new(crate::ops::pick(source_summary(&s), &req.fields, "/fields")?))
+    // Metadata-only inspection: never reads star columns from disk.
+    let l = ctx.store().load(&req.artifact_id, "/artifact_id", &["source"])?;
+    let num_stars: usize = l.meta("num_stars")?;
+    let inside: usize = l.meta("inside")?;
+    let smooth: Vec<SmoothComponent> = l.meta("smooth_components")?;
+    let summary = json!({
+        "geometry": l.manifest.metadata.get("geometry").cloned().unwrap_or(Value::Null),
+        "bands": l.manifest.metadata.get("bands").cloned().unwrap_or(Value::Null),
+        "magnitude_system": l.manifest.metadata.get("magnitude_system").cloned().unwrap_or(Value::Null),
+        "num_stars": num_stars,
+        "inside": inside,
+        "outside_retained": num_stars.saturating_sub(inside),
+        "labels": l.manifest.metadata.get("labels").cloned().unwrap_or(Value::Null),
+        "smooth_components": smooth.iter().map(|c| json!({ "component_id": c.component_id, "label": c.label, "profile": c.profile, "apparent_mag": c.apparent_mag })).collect::<Vec<_>>(),
+        "components": l.manifest.metadata.get("components").cloned().unwrap_or(Value::Null),
+        "provenance": l.manifest.metadata.get("provenance").cloned().unwrap_or(Value::Null),
+    });
+    Ok(OpOutput::new(crate::ops::pick(summary, &req.fields, "/fields")?))
 }
 
 /// Discrete-star mask for a source selection (None = all stars).

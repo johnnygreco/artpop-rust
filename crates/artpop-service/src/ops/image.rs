@@ -107,6 +107,49 @@ pub fn histogram(ctx: &Ctx, req: HistogramRequest) -> Result<OpOutput> {
     if given != 1 {
         return Err(Error::invalid("", "Give exactly one of catalog, source, or positions."));
     }
+    // Streaming fast path for recipe-backed `positions` (e.g. 10M uniform positions).
+    if let Some(p) = &req.positions {
+        let l = ctx.store().load(&p.artifact_id, "/positions/artifact_id", &["positions"])?;
+        if let Some((recipe, g, grid)) = crate::recipe::try_load_positions_recipe(&l)? {
+            if !matches!(req.weights, WeightSpec::Unit) {
+                return Err(Error::invalid("/weights", "Positions carry no magnitudes; use unit weights."));
+            }
+            let geometry = req.geometry.clone().unwrap_or(g.clone());
+            geometry.validate("/geometry", ctx.config().limits.max_image_pixels)?;
+            let conv = req.convention.unwrap_or(geometry.coordinates);
+            let prep = recipe.prepare(grid.as_ref(), ctx.exec.max_grid_pixels)?;
+            let (img, st, excluded) = recipe.deposit_unit(&prep, &g, conv, geometry.width, geometry.height, req.invalid)?;
+            let mut diagnostics = stats_json(&st);
+            diagnostics["excluded_by_mask"] = json!(excluded);
+            let sum = img.sum();
+            let meta = json!({ "width": geometry.width, "height": geometry.height, "unit": "count", "convention": conv, "geometry": geometry, "diagnostics": diagnostics, "sum": sum });
+            let r = ctx.put("image", meta, vec![image_member_owned("image", img, "count")], vec![p.artifact_id.clone()])?;
+            return Ok(OpOutput::new(json!({ "image_artifact_id": r.artifact_id, "width": geometry.width, "height": geometry.height, "unit": "count", "convention": conv, "diagnostics": diagnostics, "sum": sum })).with(r));
+        }
+    }
+    // Streaming fast path for recipe-backed `source` with Selection::All.
+    if let Some(src) = &req.source
+        && req.selection.is_all()
+    {
+        let l = ctx.store().load(&src.artifact_id, "/source/artifact_id", &["source"])?;
+        if let Some(rs) = crate::recipe::RecipeSource::try_load(&l)? {
+            let (band_idx, weight_scale, unit) = match &req.weights {
+                WeightSpec::Unit => (None, None, "count".to_string()),
+                WeightSpec::MagnitudeFlux { band, zpt } => (Some(rs.band_index(band, "/weights/band")?), Some(10f64.powf(0.4 * zpt)), format!("flux (zpt={zpt})")),
+                WeightSpec::Column { .. } => return Err(Error::invalid("/weights", "Column weights apply to catalogs; use magnitude_flux for sources.")),
+            };
+            let geometry = req.geometry.clone().unwrap_or_else(|| rs.geometry.clone());
+            geometry.validate("/geometry", ctx.config().limits.max_image_pixels)?;
+            let conv = req.convention.unwrap_or(geometry.coordinates);
+            let (img, st, excluded) = rs.deposit_streaming(band_idx, weight_scale, conv, geometry.width, geometry.height, None, ctx.exec.max_grid_pixels, req.invalid)?;
+            let mut diagnostics = stats_json(&st);
+            diagnostics["excluded_by_mask"] = json!(excluded);
+            let sum = img.sum();
+            let meta = json!({ "width": geometry.width, "height": geometry.height, "unit": unit, "convention": conv, "geometry": geometry, "diagnostics": diagnostics, "sum": sum });
+            let r = ctx.put("image", meta, vec![image_member_owned("image", img, &unit)], vec![src.artifact_id.clone()])?;
+            return Ok(OpOutput::new(json!({ "image_artifact_id": r.artifact_id, "width": geometry.width, "height": geometry.height, "unit": unit, "convention": conv, "diagnostics": diagnostics, "sum": sum })).with(r));
+        }
+    }
     let (xs, ys, weights, mask, geometry, unit, inputs): HistogramInputs;
     if let Some(cat) = &req.catalog {
         let g = req.geometry.clone().ok_or_else(|| Error::invalid("/geometry", "A catalog histogram needs geometry."))?;
@@ -178,13 +221,19 @@ pub enum SmoothUnits<'a> {
 
 /// Add a source's smooth components in `band` to `image`; returns diagnostics.
 pub fn render_smooth(s: &SourceData, band: &str, components: Option<&[u32]>, units: &SmoothUnits, image: &mut Image) -> Result<Vec<Value>> {
+    render_smooth_components(&s.smooth, &s.geometry, band, components, units, image)
+}
+
+/// Add explicit smooth components in `band` to `image` (shared by materialized
+/// and recipe-backed sources).
+pub fn render_smooth_components(smooth: &[crate::codec::SmoothComponent], geometry: &Geometry, band: &str, components: Option<&[u32]>, units: &SmoothUnits, image: &mut Image) -> Result<Vec<Value>> {
     let mut diag = Vec::new();
-    if s.smooth.is_empty() {
+    if smooth.is_empty() {
         return Ok(diag);
     }
-    let ps = s.geometry.pixel_scale("/source/geometry")?;
-    let frame = (s.geometry.width * s.geometry.height) as f64;
-    for c in &s.smooth {
+    let ps = geometry.pixel_scale("/source/geometry")?;
+    let frame = (geometry.width * geometry.height) as f64;
+    for c in smooth {
         if components.is_some_and(|ids| !ids.contains(&c.component_id)) {
             continue;
         }
@@ -199,15 +248,13 @@ pub fn render_smooth(s: &SourceData, band: &str, components: Option<&[u32]>, uni
         };
         let model = c.shape.scaled(amp);
         let prepared = model.prepare()?;
-        // Evaluate rows in parallel, then add in row-major order so the image
-        // and the captured total are bitwise those of a sequential loop.
+        // Evaluate rows in parallel via hoisted `eval_row`, then accumulate in
+        // row-major order so the image and captured total remain deterministic.
         let mut vals = artpop_core::mem::zeroed_f64(image.width * image.height);
         {
             use rayon::prelude::*;
             vals.par_chunks_mut(image.width).enumerate().for_each(|(y, row)| {
-                for (x, v) in row.iter_mut().enumerate() {
-                    *v = prepared.eval(x as f64, y as f64);
-                }
+                prepared.eval_row(y as f64, row);
             });
         }
         let mut captured = 0.0;
@@ -256,8 +303,9 @@ pub fn smooth(ctx: &Ctx, req: SmoothRequest) -> Result<OpOutput> {
         ctx.warn("NO_SMOOTH_LIGHT", "The source has no smooth components; the image is zero.");
     }
     let meta = json!({ "width": img.width, "height": img.height, "unit": unit, "bandpass": req.bandpass, "zpt": req.zpt, "smooth_components": diag, "geometry": s.geometry });
-    let r = ctx.put("image", meta, vec![image_member("image", &img, &unit)], vec![req.source.artifact_id.clone()])?;
-    Ok(OpOutput::new(json!({ "image_artifact_id": r.artifact_id, "unit": unit, "smooth_components": diag, "sum": img.sum() })).with(r))
+    let sum = img.sum();
+    let r = ctx.put("image", meta, vec![image_member_owned("image", img, &unit)], vec![req.source.artifact_id.clone()])?;
+    Ok(OpOutput::new(json!({ "image_artifact_id": r.artifact_id, "unit": unit, "smooth_components": diag, "sum": sum })).with(r))
 }
 
 fn wrap() -> Boundary {
@@ -302,7 +350,7 @@ pub fn convolve(ctx: &Ctx, req: ConvolveRequest) -> Result<OpOutput> {
         m.insert("width".into(), json!(out.width));
         m.insert("height".into(), json!(out.height));
     }
-    let r = ctx.put("image", meta, vec![image_member("image", &out, &unit)], vec![req.image.artifact_id.clone(), req.psf.artifact_id.clone()])?;
+    let r = ctx.put("image", meta, vec![image_member_owned("image", out, &unit)], vec![req.image.artifact_id.clone(), req.psf.artifact_id.clone()])?;
     Ok(OpOutput::new(json!({ "image_artifact_id": r.artifact_id, "convolution": info })).with(r))
 }
 

@@ -118,34 +118,60 @@ pub fn parse_header(text: &str) -> Result<Header> {
 }
 
 /// Parse the header, list every block age, and fully parse the block nearest
-/// to `log_age` (first minimum on ties, as ArtPop's `age_index`).
+/// to `log_age` (first minimum on ties, as ArtPop's `age_index`). Streams byte
+/// offsets without allocating a `Vec<&str>` of all lines in the file.
 pub fn read_nearest_block(text: &str, log_age: f64) -> Result<(Header, Vec<f64>, Block)> {
     let header = parse_header(text)?;
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 10;
-    let mut blocks: Vec<(f64, usize, usize, Vec<String>)> = Vec::new(); // (age, first data line, rows, columns)
-    while i < lines.len() {
-        let l = lines[i];
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    // Advance past the 10-line file header.
+    let mut pos = 0usize;
+    let mut line_no = 0usize;
+    // Helper closure over byte offsets: returns `(line_str, start_offset, line_index)`.
+    let step = |pos: &mut usize, line_no: &mut usize| -> Option<(&str, usize, usize)> {
+        if *pos >= len {
+            return None;
+        }
+        let start = *pos;
+        let idx = *line_no;
+        let rel_end = bytes[start..].iter().position(|&b| b == b'\n').map_or(len - start, |k| k);
+        let end = start + rel_end;
+        *pos = if end < len { end + 1 } else { len };
+        *line_no += 1;
+        let slice = if end > start && bytes[end - 1] == b'\r' { &text[start..end - 1] } else { &text[start..end] };
+        Some((slice, start, idx))
+    };
+    while line_no < 10 && step(&mut pos, &mut line_no).is_some() {}
+    // (age, data_start_offset, data_start_line_no, rows, columns)
+    let mut blocks: Vec<(f64, usize, usize, usize, Vec<String>)> = Vec::with_capacity(header.num_ages);
+    while let Some((l, _, idx)) = step(&mut pos, &mut line_no) {
         if l.starts_with("# number of EEPs") {
             let nums: Vec<usize> = l.split('=').nth(1).unwrap_or("").split_whitespace().filter_map(|v| v.parse().ok()).collect();
             if nums.len() != 2 {
-                return Err(corrupt(i, "Malformed '# number of EEPs, cols' line."));
+                return Err(corrupt(idx, "Malformed '# number of EEPs, cols' line."));
             }
             let (rows, cols) = (nums[0], nums[1]);
-            let hdr = lines.get(i + 2).ok_or_else(|| corrupt(i, "Truncated block header."))?;
+            // Skip blank/comment line i+1, read column header at i+2.
+            if step(&mut pos, &mut line_no).is_none() {
+                return Err(corrupt(idx, "Truncated block header."));
+            }
+            let (hdr, _, hdr_idx) = step(&mut pos, &mut line_no).ok_or_else(|| corrupt(idx, "Truncated block header."))?;
             let columns: Vec<String> = hdr.trim_start_matches('#').split_whitespace().map(String::from).collect();
             if columns.len() != cols {
-                return Err(corrupt(i + 2, format!("Header lists {} columns but the block declares {cols}.", columns.len())));
+                return Err(corrupt(hdr_idx, format!("Header lists {} columns but the block declares {cols}.", columns.len())));
             }
-            let first = i + 3;
-            if first + rows > lines.len() || rows == 0 {
-                return Err(corrupt(i, "Truncated age block."));
+            if rows == 0 {
+                return Err(corrupt(idx, "Truncated age block."));
             }
-            let age: f64 = lines[first].split_whitespace().nth(1).and_then(|v| v.parse().ok()).ok_or_else(|| corrupt(first, "Missing age column."))?;
-            blocks.push((age, first, rows, columns));
-            i = first + rows;
-        } else {
-            i += 1;
+            let (first_line, first_off, first_no) = step(&mut pos, &mut line_no).ok_or_else(|| corrupt(idx, "Truncated age block."))?;
+            let age: f64 = first_line.split_whitespace().nth(1).and_then(|v| v.parse().ok()).ok_or_else(|| corrupt(first_no, "Missing age column."))?;
+            // Skip remaining `rows - 1` data lines without parsing them.
+            for _ in 1..rows {
+                if step(&mut pos, &mut line_no).is_none() {
+                    return Err(corrupt(idx, "Truncated age block."));
+                }
+            }
+            blocks.push((age, first_off, first_no, rows, columns));
         }
     }
     if blocks.len() != header.num_ages {
@@ -158,20 +184,19 @@ pub fn read_nearest_block(text: &str, log_age: f64) -> Result<(Header, Vec<f64>,
             best = k;
         }
     }
-    let (age, first, rows, columns) = blocks.swap_remove(best);
+    let (age, first_off, first_no, rows, columns) = blocks.swap_remove(best);
     let mut data = vec![Vec::with_capacity(rows); columns.len()];
-    for r in 0..rows {
-        let line = lines[first + r];
+    for (r, line) in text[first_off..].lines().take(rows).enumerate() {
         let mut n = 0;
         for (c, tok) in line.split_whitespace().enumerate() {
             if c >= columns.len() {
-                return Err(corrupt(first + r, "Row has more values than columns."));
+                return Err(corrupt(first_no + r, "Row has more values than columns."));
             }
-            data[c].push(tok.parse::<f64>().map_err(|_| corrupt(first + r, format!("Invalid number '{tok}'.")))?);
+            data[c].push(tok.parse::<f64>().map_err(|_| corrupt(first_no + r, format!("Invalid number '{tok}'.")))?);
             n += 1;
         }
         if n != columns.len() {
-            return Err(corrupt(first + r, format!("Row has {n} values; expected {}.", columns.len())));
+            return Err(corrupt(first_no + r, format!("Row has {n} values; expected {}.", columns.len())));
         }
     }
     Ok((header, ages, Block { log_age: age, columns, data }))

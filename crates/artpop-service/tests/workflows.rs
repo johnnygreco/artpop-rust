@@ -212,3 +212,75 @@ fn parsec_import_selects_age_metallicity_and_filters() {
     assert_eq!(two["result"]["filters"], json!(["Bmag", "Vmag"]));
     assert_eq!(e.err("isochrone.import", json!({ "format": "parsec", "path": path, "log_age": 8.0, "magnitude_system": "Vega" }))["code"], "OUT_OF_DOMAIN");
 }
+
+#[test]
+fn compact_recipe_bundles_and_derived_planes_round_trip_identically() {
+    let e = Env::new("compact-rt");
+    let iso = e.fixture_isochrone();
+    let pop = id(&e.ok("population.build", json!({ "isochrone": { "artifact_id": iso }, "normalization": { "kind": "count", "value": 25000 }, "distance": { "value": 3, "unit": "Mpc" }, "execution": seed("0000000000000b01") })), "population_artifact_id");
+    let src = id(
+        &e.ok("source.build", json!({ "population": { "artifact_id": pop }, "spatial_model": { "kind": "sersic", "effective_radius": { "value": 60, "unit": "pc" }, "n": 1.0, "ellipticity": 0.2, "theta": { "value": 25, "unit": "deg" } }, "geometry": { "width": 101, "height": 101, "pixel_scale_arcsec": 0.2 }, "execution": seed("0000000000000b02") })),
+        "source_artifact_id",
+    );
+    let obs = e.ok(
+        "observe.artificial",
+        json!({ "source": { "artifact_id": src }, "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4.0 }, "bandpass": "LSST_i", "exposure_s": 900, "sky_sb_mag_arcsec2": 21.0, "output_zpt": 27.0, "execution": seed("0000000000000b03") }),
+    );
+    let oid = id(&obs, "observation_artifact_id");
+    let sky = obs["result"]["sky_counts"].as_f64().unwrap();
+    let cal = obs["result"]["calibration"].as_f64().unwrap();
+    let rn2 = 16.0;
+
+    // Export all 5 planes (2 stored + 3 derived) as FITS and verify bit-exact affine relationships.
+    let read_plane = |plane: &str| -> Vec<f64> {
+        let p = e.path(&format!("{plane}.fits"));
+        e.ok("artifact.export", json!({ "artifact_id": oid, "destination": p, "format": "fits", "plane": plane }));
+        artpop_io::fits::read_image(std::path::Path::new(&p), None, None).unwrap().image.data
+    };
+    let sc = read_plane("source_counts");
+    let rc = read_plane("raw_counts");
+    let im = read_plane("image");
+    let vc = read_plane("expected_variance_counts");
+    let vcal = read_plane("expected_variance_calibrated");
+    for i in 0..sc.len() {
+        assert_eq!(im[i].to_bits(), ((rc[i] - sky) * cal).to_bits());
+        assert_eq!(vc[i].to_bits(), ((sc[i] + sky) + rn2).to_bits());
+        assert_eq!(vcal[i].to_bits(), (((sc[i] + sky) + rn2) * (cal * cal)).to_bits());
+    }
+
+    // Export the recipe-backed population, source, and derived-plane observation as portable bundles
+    // and import them into a brand new empty store -> identical artifact IDs and usable offline!
+    let other = Env::new("compact-import");
+    let orig_phot = e.ok("population.photometry", json!({ "artifact_id": pop, "bands": ["LSST_g", "LSST_i"] }))["result"]["total_mag"].clone();
+    for (aid, name) in [(&pop, "pop-bundle"), (&src, "src-bundle"), (&oid, "obs-bundle")] {
+        let dest = e.path(name);
+        e.ok("artifact.export", json!({ "artifact_id": aid, "destination": dest, "format": "bundle" }));
+        let imp = other.ok("artifact.import", json!({ "format": "bundle", "path": dest }));
+        assert_eq!(imp["result"]["artifact_id"], aid.as_str(), "{name}");
+        assert_eq!(imp["result"]["declared_id_matches"], true, "{name}");
+    }
+    let imp_phot = other.ok("population.photometry", json!({ "artifact_id": pop, "bands": ["LSST_g", "LSST_i"] }))["result"]["total_mag"].clone();
+    assert_eq!(imp_phot, orig_phot);
+    let imp_obs_stats = other.ok("observation.inspect", json!({ "artifact_id": oid, "plane": "expected_variance_calibrated", "statistics": true }));
+    assert!(imp_obs_stats["result"]["statistics:expected_variance_calibrated"]["sum"].as_f64().unwrap() > 0.0);
+
+    // `simulate.run` with `retain: ["observations"]` skips persisting population/source while exporting FITS/PNG.
+    let out_dir = e.path("sim-obs-only");
+    let sim = e.ok(
+        "simulate.run",
+        json!({
+            "population": { "isochrone": { "artifact_id": iso }, "normalization": { "kind": "count", "value": 50000 }, "distance": { "value": 3, "unit": "Mpc" } },
+            "source": { "spatial_model": { "kind": "plummer", "scale_radius": { "value": 20, "unit": "pc" } }, "geometry": { "width": 81, "height": 81, "pixel_scale_arcsec": 0.2 } },
+            "psf": { "kind": "gaussian", "fwhm": { "value": 0.6, "unit": "arcsec" }, "width": 15, "height": 15 },
+            "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4 },
+            "observations": [{ "bandpass": "LSST_g", "exposure_s": 600, "sky_sb_mag_arcsec2": 22 }, { "bandpass": "LSST_i", "exposure_s": 600, "sky_sb_mag_arcsec2": 20 }],
+            "render": { "kind": "artificial" },
+            "outputs": { "directory": out_dir, "retain": ["observations"], "export_formats": ["fits", "png"] },
+            "execution": seed("0000000000000b04")
+        }),
+    );
+    assert!(sim["result"]["population_artifact_id"].is_null());
+    assert!(sim["result"]["source_artifact_id"].is_null());
+    assert!(std::path::Path::new(&out_dir).join("LSST_g_image.fits").is_file());
+    assert!(std::path::Path::new(&out_dir).join("LSST_i_preview.png").is_file());
+}

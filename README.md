@@ -7,34 +7,40 @@ A Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) 
 ## Quick start
 
 ```bash
-cargo build --release                      # needs Rust 1.99, a C/C++ compiler, CMake >= 3.5
+cargo build --release                      # needs Rust >= 1.88, a C/C++ compiler, CMake >= 3.5
 B=./target/release/artpop-rust
 
-$B operations                               # the 68 operations and their MCP tool names
-$B system schema --operation population.build --pretty
+$B operations                               # all 68 operations and their MCP tool names (filter by domain: `$B operations population`)
+$B population --help                        # list every operation in a domain
+$B population build --help                  # schema-driven fields, defaults, and runnable JSON example
+$B example simulate.run                     # print a ready-to-run JSON request for any operation
 
 # Import the bundled test isochrone, sample a population, place it, and observe it.
 ISO=$($B isochrone import --input examples/isochrone-import.json --get /result/isochrone_artifact_id)
 POP=$($B population build --input examples/population.json --set isochrone.artifact_id=$ISO \
-        --seed 000000000000002a --get /result/population_artifact_id)
+        --seed 42 --get /result/population_artifact_id)
 $B population photometry --set artifact_id=$POP --format text
 $B simulate run --input examples/simulate-artificial.json --set population.isochrone.artifact_id=$ISO \
         --set outputs.directory=out --format text          # FITS planes + PNG previews in ./out
 
 examples/run.sh                              # the same chain as a script
 
-# MCP over stdio (file access confined to the artifact/data directories and --allow-path roots)
+# Streaming batch session over one warm cached process (zero startup overhead; --ephemeral skips disk)
+$B --ephemeral batch --input -
+
+# MCP over stdio (auto-defaults schema_version, inline PNG previews, guided prompts, warm LRU cache)
 $B mcp serve --artifact-dir ./artifacts --data-dir ./models
+$B mcp config --artifact-dir ./artifacts --data-dir ./models   # ready-to-paste client JSON config
 
 # MIST grids are explicit data: fetch (verified, atomically published) or register a local copy.
 $B data fetch --set photometric_system=LSST --data-dir ./models
 ```
 
-Every command prints one JSON result envelope on stdout (`--format text` for a human summary). Diagnostics go to stderr. Exit codes are 0 for success, 2 for validation errors, 3 for missing data, 4 for resource limits, 5 for I/O or network errors, 6 for numerical failures, 7 for job conflicts, and 130 for cancellation. Producing operations return content-addressed artifact IDs (`sha256:…`) that later requests reference; files are written only by `artifact.export` and `simulate.run`. Stochastic operations require `execution.seed` (16 hex digits), and identical requests yield identical artifacts. MIST grids are never downloaded implicitly. Register one with `data import` or fetch it with `data fetch`; every read of a registered file is digest-verified. See [examples/](examples/) for complete requests.
+Every command prints one JSON result envelope on stdout (`--format text` for a human summary with elapsed time and peak RSS). Diagnostics go to stderr. Exit codes are 0 for success, 2 for validation errors, 3 for missing data, 4 for resource limits, 5 for I/O or network errors, 6 for numerical failures, 7 for job conflicts, and 130 for cancellation. Producing operations return content-addressed artifact IDs (`sha256:…`) that later requests reference; files are written only by `artifact.export` and `simulate.run`. Stochastic operations require `execution.seed` (16 hex digits in JSON; the CLI `--seed` flag also accepts integers like `--seed 42`, `0x` hex, or `--random-seed`), and identical requests yield identical artifacts. Use `--set KEY=JSON` to fill fields absent from `--input`, or `--override KEY=JSON` to explicitly replace template fields. MIST grids are never downloaded implicitly. Register one with `data import` or fetch it with `data fetch`; every read of a registered file is digest-verified. See [examples/](examples/) for complete requests.
 
 ## Verification
 
-- **Rust tests:** 97, covering unit, deviation-regression, workflow, coverage, CLI, and MCP-client tests (`cargo test --workspace`). Each of the 68 operations is exercised directly. Unit tests also pin the FITS encoder to CFITSIO's bytes and the parallel histogram, sums, samplers, and CSV parser to their sequential forms.
+- **Rust tests:** 107, covering unit, accuracy (`<= 2` ULP fastmath, bit-exact NEON ChaCha8, bit-exact fused detector noise, guide-table CDF/IMF, separable/sparse FFT, streaming populations), deviation-regression, workflow, bundle round-trip, coverage, CLI, and MCP-client tests (`cargo test --workspace`). Each of the 68 operations is exercised directly. Unit tests also pin the FITS encoder to CFITSIO's bytes and the parallel histogram, sums, samplers, and CSV parser to their sequential forms.
 - **Python reference comparisons:** 36 tests (`validation/`, run with `--require-rust`). These are the 5 original end-to-end workflows (histogram exactly equal, ideal image to 1.1e-15 relative L1, statistical noise, population, and grid checks), 4 comparator self-tests, and 27 extended checks: IMFs, isochrone integrals against a 50-digit oracle, magnitude limits and inversion, all SciPy interpolation kinds, all four PSF modes, wrap/fill convolution, smooth amplitudes, detector conversions, 164 filters and zero points, MIST selection bit-for-bit, and sampler statistics.
 - **MIST data:** a live `data.fetch` from mist.science reproduced the analysis grid byte for byte. MIST isochrones (on- and off-grid [Fe/H]) match ArtPop's `MISTIsochrone` exactly.
 - **Deliberate differences** from ArtPop (corrected defects, documented options) are listed with their regression tests in [IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md#deliberate-differences-from-artpop-012-rust-v1).

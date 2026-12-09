@@ -137,7 +137,7 @@ pub struct BuildRequest {
     pub label: Option<String>,
 }
 
-pub fn build_population(ctx: &Ctx, req: &BuildRequest, stage_key: &str) -> Result<(Population, String, Option<crate::store::ArtifactRef>)> {
+pub fn build_recipe_population(ctx: &Ctx, req: &BuildRequest, stage_key: &str) -> Result<(crate::recipe::RecipePopulation, String, Option<crate::store::ArtifactRef>)> {
     let (iso, iso_id, iso_ref) = resolve_isochrone(ctx, &req.isochrone, "/isochrone")?;
     let imf = req.imf.build()?;
     let distance_pc = crate::units::length_pc(&req.distance, "/distance")?;
@@ -176,12 +176,33 @@ pub fn build_population(ctx: &Ctx, req: &BuildRequest, stage_key: &str) -> Resul
         label,
     };
     let seed = ctx.seed()?;
-    let p = pop::build(&spec, seed, stage_key)?;
-    let c = &p.components[0];
-    if c.sample_fraction.regime == pop::SamplingRegime::Unresolved {
+    let (comp, recipe) = pop::build_streaming(&spec, seed, stage_key)?;
+    if comp.sample_fraction.regime == pop::SamplingRegime::Unresolved {
         ctx.warn("ALL_UNRESOLVED", "The magnitude limit is brighter than every isochrone star; the population is entirely unresolved light.");
     }
-    Ok((p, iso_id, iso_ref))
+    let has_eep = iso.eep.is_some();
+    let num_stars = comp.num_discrete as usize;
+    let rp = crate::recipe::RecipePopulation {
+        filters: iso.filters.clone(),
+        magnitude_system: iso.magnitude_system.clone(),
+        components: vec![comp],
+        recipes: vec![crate::recipe::PopComponentRecipe { iso_prefix: "iso0:".into(), recipe }],
+        isochrones: vec![iso],
+        num_stars,
+        has_eep,
+    };
+    Ok((rp, iso_id, iso_ref))
+}
+
+/// Store a recipe-backed compact population (~50 KB self-contained bundle).
+pub fn put_recipe_population(ctx: &Ctx, rp: &crate::recipe::RecipePopulation, inputs: Vec<String>) -> Result<crate::store::ArtifactRef> {
+    let (meta, members) = crate::recipe::population_recipe_bundle(&rp.filters, &rp.magnitude_system, &rp.components, &rp.recipes, &rp.isochrones);
+    ctx.put("population", meta, members, inputs)
+}
+
+pub fn build_population(ctx: &Ctx, req: &BuildRequest, stage_key: &str) -> Result<(Population, String, Option<crate::store::ArtifactRef>)> {
+    let (rp, iso_id, iso_ref) = build_recipe_population(ctx, req, stage_key)?;
+    Ok((rp.materialize()?, iso_id, iso_ref))
 }
 
 /// Store a population, consuming it (its columns move into the artifact).
@@ -260,10 +281,10 @@ struct PopMeta<'a> {
 
 pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
     let mut timings = crate::ops::Timings::start();
-    let (p, iso_id, iso_ref) = build_population(ctx, &req, "component-0")?;
+    let (rp, iso_id, iso_ref) = build_recipe_population(ctx, &req, "component-0")?;
     timings.lap("build");
-    let mut res = population_summary(&p);
-    let r = put_population(ctx, p, vec![iso_id.clone()])?;
+    let mut res = summary_from(&rp.filters, &rp.magnitude_system, &rp.components, rp.num_stars, rp.has_eep);
+    let r = put_recipe_population(ctx, &rp, vec![iso_id.clone()])?;
     timings.lap("store");
     res["timings_ms"] = timings.json();
     res["population_artifact_id"] = json!(r.artifact_id);
@@ -299,6 +320,65 @@ pub struct ComposeRequest {
 pub fn compose(ctx: &Ctx, req: ComposeRequest) -> Result<OpOutput> {
     if req.populations.len() < 2 {
         return Err(Error::invalid("/populations", "Composition needs at least two populations."));
+    }
+    let loaded: Vec<crate::store::Loaded> = req.populations.iter().enumerate().map(|(i, p)| ctx.store().load(&p.artifact_id, &format!("/populations/{i}/artifact_id"), &["population"])).collect::<Result<_>>()?;
+    let maybe_recipes: Vec<Option<crate::recipe::RecipePopulation>> = loaded.iter().map(crate::recipe::RecipePopulation::try_load).collect::<Result<_>>()?;
+    if maybe_recipes.iter().all(Option::is_some) {
+        let rps: Vec<crate::recipe::RecipePopulation> = maybe_recipes.into_iter().map(Option::unwrap).collect();
+        let first = &rps[0];
+        for (i, rp) in rps.iter().enumerate() {
+            if rp.filters != first.filters {
+                return Err(Error::new(ErrorCode::ModelAlignment, "Populations must share the same ordered filter set.")
+                    .at(&format!("/populations/{i}"))
+                    .with_details(json!({ "expected": first.filters, "received": rp.filters })));
+            }
+            if rp.magnitude_system != first.magnitude_system {
+                return Err(Error::new(ErrorCode::ModelAlignment, "Populations must share the same magnitude system.").at(&format!("/populations/{i}")));
+            }
+            if req.require_equal_distance {
+                let d0 = first.components[0].distance_pc;
+                if rp.components.iter().any(|c| (c.distance_pc - d0).abs() > 1e-9 * d0) {
+                    return Err(Error::invalid(&format!("/populations/{i}"), "Population composition requires equal distances; compose sources into a scene for different distances."));
+                }
+            }
+        }
+        let mut components = Vec::new();
+        let mut recipes = Vec::new();
+        let mut isochrones = Vec::new();
+        let mut num_stars = 0usize;
+        for (rp, inp) in rps.iter().zip(&req.populations) {
+            let base = components.len() as u32;
+            for (c, (rec, iso)) in rp.components.iter().zip(rp.recipes.iter().zip(&rp.isochrones)) {
+                let mut nc = c.clone();
+                nc.id = base + c.id;
+                if let Some(ref l) = inp.label {
+                    nc.label = if rp.components.len() == 1 { l.clone() } else { format!("{l}/{}", c.label) };
+                }
+                let idx = recipes.len();
+                components.push(nc);
+                recipes.push(crate::recipe::PopComponentRecipe { iso_prefix: format!("iso{idx}:"), recipe: rec.recipe.clone() });
+                isochrones.push(iso.clone());
+            }
+            num_stars += rp.num_stars;
+        }
+        let has_eep = isochrones.iter().all(|i| i.eep.is_some());
+        let composed = crate::recipe::RecipePopulation {
+            filters: first.filters.clone(),
+            magnitude_system: first.magnitude_system.clone(),
+            components,
+            recipes,
+            isochrones,
+            num_stars,
+            has_eep,
+        };
+        let total_n: f64 = composed.components.iter().map(|x| x.num_discrete as f64 + x.unresolved.expected_count).sum();
+        let total_m: f64 = composed.components.iter().map(|x| x.total_mass).sum();
+        let mut res = summary_from(&composed.filters, &composed.magnitude_system, &composed.components, composed.num_stars, composed.has_eep);
+        res["number_fractions"] = json!(composed.components.iter().map(|x| (x.num_discrete as f64 + x.unresolved.expected_count) / total_n).collect::<Vec<_>>());
+        res["mass_fractions"] = json!(composed.components.iter().map(|x| x.total_mass / total_m).collect::<Vec<_>>());
+        let r = put_recipe_population(ctx, &composed, req.populations.iter().map(|p| p.artifact_id.clone()).collect())?;
+        res["population_artifact_id"] = json!(r.artifact_id);
+        return Ok(OpOutput::new(res).with(r));
     }
     let pops: Vec<Population> = req.populations.iter().enumerate().map(|(i, p)| load_population(ctx, &p.artifact_id, &format!("/populations/{i}/artifact_id"))).collect::<Result<_>>()?;
     let parts: Vec<(&Population, Option<String>)> = pops.iter().zip(&req.populations).map(|(p, r)| (p, r.label.clone())).collect();
@@ -491,6 +571,26 @@ pub fn population_numeric(p: &Population, name: &str, frame: MagFrame, pointer: 
 }
 
 pub fn query(ctx: &Ctx, req: QueryRequest) -> Result<OpOutput> {
+    let l = ctx.store().load(&req.artifact_id, "/artifact_id", &["population"])?;
+    if let Some(rp) = crate::recipe::RecipePopulation::try_load(&l)? {
+        let (start, limit) = req.page.resolve(ctx.config().limits.max_page_rows)?;
+        let mut cols = req.columns.clone();
+        if cols.is_empty() {
+            cols = vec!["star_id".into(), "component".into(), "initial_mass".into(), "current_mass".into()];
+            cols.extend(rp.filters.iter().cloned());
+        }
+        let mask = recipe_population_mask(ctx, &rp, &req.selection, "/selection")?;
+        let (rows, selected) = rp.query_page(&cols, req.magnitude_frame, &req.selection, mask.as_deref(), start, limit)?;
+        let end = (start + rows.len()).min(selected);
+        return Ok(OpOutput::new(json!({
+            "columns": cols,
+            "magnitude_frame": req.magnitude_frame,
+            "rows": rows,
+            "selected": selected,
+            "start": start,
+            "next_cursor": if end < selected { json!(format!("row:{end}")) } else { Value::Null },
+        })));
+    }
     let p = load_population(ctx, &req.artifact_id, "/artifact_id")?;
     let mask = population_mask(ctx, &p, &req.selection, "/selection")?;
     let (start, limit) = req.page.resolve(ctx.config().limits.max_page_rows)?;
@@ -511,6 +611,55 @@ pub fn query(ctx: &Ctx, req: QueryRequest) -> Result<OpOutput> {
         "start": start,
         "next_cursor": if end < idx.len() { json!(format!("row:{end}")) } else { Value::Null },
     })))
+}
+
+fn recipe_population_mask(ctx: &Ctx, rp: &crate::recipe::RecipePopulation, sel: &Selection, pointer: &str) -> Result<Option<Vec<bool>>> {
+    let n = rp.num_stars;
+    Ok(match sel {
+        Selection::All => None,
+        Selection::Components { ids } => {
+            for id in ids {
+                if *id as usize >= rp.components.len() {
+                    return Err(Error::invalid(pointer, format!("Unknown component id {id}.")));
+                }
+            }
+            None // handled directly without allocating a full mask
+        }
+        Selection::Phases { phases } => {
+            if !rp.has_eep {
+                return Err(Error::new(ErrorCode::DataMissing, "Phase selection needs EEP values (MIST isochrones or an eep_column).").at(pointer));
+            }
+            for ph in phases {
+                pop::in_phase(ph, 0.0).map_err(|e| e.at(pointer))?;
+            }
+            let mut m = Vec::with_capacity(n);
+            rp.stream_eep_blocks(|eeps| {
+                m.extend(eeps.iter().map(|e| phases.iter().any(|ph| pop::in_phase(ph, *e).unwrap_or(false))));
+                Ok(())
+            })?;
+            Some(m)
+        }
+        Selection::Rows { start, stop, step } => {
+            if *step == 0 {
+                return Err(Error::invalid(pointer, "Row step must be positive."));
+            }
+            let stop = stop.unwrap_or(n).min(n);
+            let mut m = vec![false; n];
+            for i in (*start..stop).step_by(*step) {
+                m[i] = true;
+            }
+            Some(m)
+        }
+        Selection::Mask { artifact_id } => {
+            let l = ctx.store().load(artifact_id, pointer, &["mask"])?;
+            let m = l.bools("mask")?;
+            if m.len() != n {
+                return Err(Error::new(ErrorCode::ShapeMismatch, "Mask length differs from the population size.").at(pointer));
+            }
+            Some(m)
+        }
+        Selection::Labels { .. } => return Err(Error::invalid(pointer, "Label selections apply to sources; use components, phases, rows, or a mask for populations.")),
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq)]
@@ -547,7 +696,138 @@ pub struct PhotometryRequest {
 }
 
 pub fn photometry(ctx: &Ctx, req: PhotometryRequest) -> Result<OpOutput> {
-    // Only the requested band columns (and the columns a selection needs) are read.
+    let l = ctx.store().load(&req.artifact_id, "/artifact_id", &["population"])?;
+    // O(1) metadata-only fast path when exact discrete absolute flux moments
+    // were recorded on every component during streaming population build.
+    if matches!(req.selection, Selection::All | Selection::Components { .. }) {
+        let filters: Vec<String> = l.meta("filters")?;
+        let components: Vec<pop::Component> = l.meta("components")?;
+        if !components.is_empty() && components.iter().all(|c| c.discrete_flux1_abs.len() == filters.len() && c.discrete_flux2_abs.len() == filters.len()) {
+            let mag_sys: String = l.meta("magnitude_system")?;
+            let comp_filter: Option<&[u32]> = match &req.selection {
+                Selection::Components { ids } => {
+                    for id in ids {
+                        if *id as usize >= components.len() {
+                            return Err(Error::invalid("/selection", format!("Unknown component id {id}.")));
+                        }
+                    }
+                    Some(ids.as_slice())
+                }
+                _ => None,
+            };
+            let comps: Vec<u32> = match (&req.unresolved, &req.selection) {
+                (UnresolvedPolicy::Exclude, _) => vec![],
+                (UnresolvedPolicy::Auto, s) if !s.is_all() => vec![],
+                (_, Selection::Components { ids }) => ids.clone(),
+                _ => (0..components.len() as u32).collect(),
+            };
+            let bands = if req.bands.is_empty() { filters.clone() } else { req.bands.clone() };
+            let fidx = |b: &str, ptr: &str| filters.iter().position(|x| x == b).ok_or_else(|| Error::unknown_filter(ptr, b, &filters));
+            let sum_band = |bi: usize| -> pop::BandSums {
+                let mut acc = pop::BandSums { discrete_flux: 0.0, discrete_flux2: 0.0, discrete_count: 0.0, unresolved_flux: 0.0, unresolved_flux2: 0.0, unresolved_count: 0.0 };
+                for (ci, c) in components.iter().enumerate() {
+                    let cid = ci as u32;
+                    let off = c.distance_modulus() + c.extinction[bi];
+                    let scale = 10f64.powf(-0.4 * off);
+                    let scale2 = scale * scale;
+                    if comp_filter.is_none_or(|ids| ids.contains(&cid)) {
+                        acc.discrete_flux += c.discrete_flux1_abs[bi] * scale;
+                        acc.discrete_flux2 += c.discrete_flux2_abs[bi] * scale2;
+                        acc.discrete_count += c.num_discrete as f64;
+                    }
+                    if comps.contains(&cid) {
+                        acc.unresolved_flux += c.unresolved.flux1_abs[bi] * scale;
+                        acc.unresolved_flux2 += c.unresolved.flux2_abs[bi] * scale2;
+                        acc.unresolved_count += c.unresolved.expected_count;
+                    }
+                }
+                acc
+            };
+            let mut sums = IndexMap::new();
+            for (i, b) in bands.iter().enumerate() {
+                sums.insert(b.clone(), sum_band(fidx(b, &format!("/bands/{i}"))?));
+            }
+            let mut out = serde_json::Map::new();
+            for m in &req.metrics {
+                let f: fn(&pop::BandSums) -> f64 = match m.as_str() {
+                    "total_mag" => |s| s.flux(),
+                    "mean_mag" => |s| s.flux() / (s.discrete_count + s.unresolved_count),
+                    "sbf_mag" => |s| (s.discrete_flux2 + s.unresolved_flux2) / s.flux(),
+                    other => return Err(Error::invalid("/metrics", format!("Unknown metric '{other}'.")).with_details(json!({ "available": default_phot_metrics() }))),
+                };
+                let vals: IndexMap<String, Value> = sums.iter().map(|(b, s)| (b.clone(), mag_or_null(f(s)))).collect();
+                out.insert(m.clone(), json!(vals));
+            }
+            if !req.colors.is_empty() {
+                let mut c = IndexMap::new();
+                for (i, [blue, red]) in req.colors.iter().enumerate() {
+                    let fb = sum_band(fidx(blue, &format!("/colors/{i}/0"))?).flux();
+                    let fr = sum_band(fidx(red, &format!("/colors/{i}/1"))?).flux();
+                    c.insert(format!("{blue}-{red}"), if fb > 0.0 && fr > 0.0 { json!(-2.5 * (fb / fr).log10()) } else { Value::Null });
+                }
+                out.insert("colors".into(), json!(c));
+            }
+            let no_flux: Vec<&String> = sums.iter().filter(|(_, s)| !(s.flux() > 0.0)).map(|(b, _)| b).collect();
+            out.insert("status".into(), json!({ "no_flux_bands": no_flux }));
+            out.insert("moments".into(), json!(sums));
+            out.insert("unresolved_components_included".into(), json!(comps));
+            out.insert("magnitude_system".into(), json!(mag_sys));
+            return Ok(OpOutput::new(Value::Object(out)));
+        }
+    }
+    if let Some(rp) = crate::recipe::RecipePopulation::try_load(&l)? {
+        let mask = recipe_population_mask(ctx, &rp, &req.selection, "/selection")?;
+        let comps: Vec<u32> = match (&req.unresolved, &req.selection) {
+            (UnresolvedPolicy::Exclude, _) => vec![],
+            (UnresolvedPolicy::Auto, s) if !s.is_all() => vec![],
+            (_, Selection::Components { ids }) => ids.clone(),
+            _ => (0..rp.components.len() as u32).collect(),
+        };
+        let bands = if req.bands.is_empty() { rp.filters.clone() } else { req.bands.clone() };
+        let mut indices: Vec<usize> = Vec::new();
+        for (i, b) in bands.iter().enumerate() {
+            indices.push(rp.filter_index(b, &format!("/bands/{i}"))?);
+        }
+        for (i, [blue, red]) in req.colors.iter().enumerate() {
+            indices.push(rp.filter_index(blue, &format!("/colors/{i}/0"))?);
+            indices.push(rp.filter_index(red, &format!("/colors/{i}/1"))?);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        let all_sums = rp.band_sums_many(&indices, &req.selection, mask.as_deref(), &comps)?;
+        let sum_by_idx = |bi: usize| -> pop::BandSums { all_sums[indices.binary_search(&bi).expect("band loaded")] };
+        let mut sums = IndexMap::new();
+        for b in &bands {
+            sums.insert(b.clone(), sum_by_idx(rp.filter_index(b, "/bands")?));
+        }
+        let mut out = serde_json::Map::new();
+        for m in &req.metrics {
+            let f: fn(&pop::BandSums) -> f64 = match m.as_str() {
+                "total_mag" => |s| s.flux(),
+                "mean_mag" => |s| s.flux() / (s.discrete_count + s.unresolved_count),
+                "sbf_mag" => |s| (s.discrete_flux2 + s.unresolved_flux2) / s.flux(),
+                other => return Err(Error::invalid("/metrics", format!("Unknown metric '{other}'.")).with_details(json!({ "available": default_phot_metrics() }))),
+            };
+            let vals: IndexMap<String, Value> = sums.iter().map(|(b, s)| (b.clone(), mag_or_null(f(s)))).collect();
+            out.insert(m.clone(), json!(vals));
+        }
+        if !req.colors.is_empty() {
+            let mut c = IndexMap::new();
+            for (i, [blue, red]) in req.colors.iter().enumerate() {
+                let fb = sum_by_idx(rp.filter_index(blue, &format!("/colors/{i}/0"))?).flux();
+                let fr = sum_by_idx(rp.filter_index(red, &format!("/colors/{i}/1"))?).flux();
+                c.insert(format!("{blue}-{red}"), if fb > 0.0 && fr > 0.0 { json!(-2.5 * (fb / fr).log10()) } else { Value::Null });
+            }
+            out.insert("colors".into(), json!(c));
+        }
+        let no_flux: Vec<&String> = sums.iter().filter(|(_, s)| !(s.flux() > 0.0)).map(|(b, _)| b).collect();
+        out.insert("status".into(), json!({ "no_flux_bands": no_flux }));
+        out.insert("moments".into(), json!(sums));
+        out.insert("unresolved_components_included".into(), json!(comps));
+        out.insert("magnitude_system".into(), json!(rp.magnitude_system));
+        return Ok(OpOutput::new(Value::Object(out)));
+    }
+    // Materialized fallback: only the requested band columns are read.
     let p = LazyPopulation::load(ctx, &req.artifact_id, "/artifact_id")?;
     let h = &p.header;
     let mask = lazy_population_mask(ctx, &p, &req.selection, "/selection")?;
@@ -623,10 +903,42 @@ pub struct UpdateRequest {
 }
 
 pub fn update(ctx: &Ctx, req: UpdateRequest) -> Result<OpOutput> {
-    let p = load_population(ctx, &req.artifact_id, "/artifact_id")?;
     if req.distance.is_none() && req.extinction_mag.is_none() {
         return Err(Error::invalid("", "Give distance and/or extinction_mag."));
     }
+    let l = ctx.store().load(&req.artifact_id, "/artifact_id", &["population"])?;
+    if let Some(mut rp) = crate::recipe::RecipePopulation::try_load(&l)? {
+        let d = req.distance.as_ref().map(|q| crate::units::length_pc(q, "/distance")).transpose()?;
+        if let Some(dist) = d {
+            artpop_core::error::require_positive(dist, "/distance", "Distance")?;
+        }
+        let e = req.extinction_mag.as_ref().map(|x| x.resolve(&rp.filters, "/extinction_mag")).transpose()?;
+        if let Some(ref ext) = e {
+            if ext.len() != rp.filters.len() {
+                return Err(Error::new(ErrorCode::ShapeMismatch, "Extinction must have one value per filter."));
+            }
+            artpop_core::error::require_finite(ext, "/extinction_mag", "extinction")?;
+        }
+        for c in &mut rp.components {
+            if req.components.as_ref().is_some_and(|ids| !ids.contains(&c.id)) {
+                continue;
+            }
+            if let Some(dist) = d {
+                c.distance_pc = dist;
+            }
+            if let Some(ref ext) = e {
+                c.extinction = ext.clone();
+            }
+        }
+        if rp.components.iter().any(|c| c.mag_limit.is_some()) {
+            ctx.warn("CUTOFF_UNCHANGED", "Discrete/unresolved membership was decided at build time; changing distance or extinction does not re-apply the magnitude limit.");
+        }
+        let mut res = summary_from(&rp.filters, &rp.magnitude_system, &rp.components, rp.num_stars, rp.has_eep);
+        let r = put_recipe_population(ctx, &rp, vec![req.artifact_id.clone()])?;
+        res["population_artifact_id"] = json!(r.artifact_id);
+        return Ok(OpOutput::new(res).with(r));
+    }
+    let p = load_population(ctx, &req.artifact_id, "/artifact_id")?;
     let d = req.distance.as_ref().map(|q| crate::units::length_pc(q, "/distance")).transpose()?;
     let e = req.extinction_mag.as_ref().map(|x| x.resolve(&p.filters, "/extinction_mag")).transpose()?;
     let new = p.with_observing_conditions(d, e.as_deref(), req.components.as_deref())?;
@@ -693,6 +1005,60 @@ pub struct PhasesRequest {
 }
 
 pub fn phases(ctx: &Ctx, req: PhasesRequest) -> Result<OpOutput> {
+    if let (Some(id), None) = (&req.artifact_id, &req.eep) {
+        let l = ctx.store().load(id, "/artifact_id", &["population"])?;
+        if let Some(rp) = crate::recipe::RecipePopulation::try_load(&l)? {
+            if !rp.has_eep {
+                return Err(Error::new(ErrorCode::DataMissing, "This population has no EEP values (requires MIST or an eep_column).").at("/artifact_id"));
+            }
+            return match req.mode {
+                PhaseMode::Counts => {
+                    let mut counts = IndexMap::new();
+                    for ph in pop::PHASES {
+                        counts.insert(ph, 0usize);
+                    }
+                    let mut total = 0usize;
+                    rp.stream_eep_blocks(|eeps| {
+                        total += eeps.len();
+                        for &e in eeps {
+                            for ph in pop::PHASES {
+                                if pop::in_phase(ph, e).unwrap() {
+                                    *counts.get_mut(ph).unwrap() += 1;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    Ok(OpOutput::new(json!({ "counts": counts, "total": total, "available_phases": pop::PHASES, "definition": "MIST EEP intervals (ArtPop select_phase)" })))
+                }
+                PhaseMode::Labels => {
+                    let (start, limit) = req.page.resolve(ctx.config().limits.max_page_rows)?;
+                    let (rows, total) = rp.query_page(&["phase".to_string()], MagFrame::Absolute, &Selection::All, None, start, limit)?;
+                    let labels: Vec<&str> = rows.iter().map(|r| r[0].as_str().unwrap_or("")).collect();
+                    let end = (start + labels.len()).min(total);
+                    Ok(OpOutput::new(json!({ "labels": labels, "start": start, "next_cursor": if end < total { json!(format!("row:{end}")) } else { Value::Null } })))
+                }
+                PhaseMode::Mask => {
+                    let phase = req.phase.as_ref().ok_or_else(|| Error::invalid("/phase", "mask mode requires phase."))?;
+                    pop::in_phase(phase, 0.0)?;
+                    let mut mask = Vec::with_capacity(rp.num_stars);
+                    let mut count = 0usize;
+                    rp.stream_eep_blocks(|eeps| {
+                        for &e in eeps {
+                            let hit = pop::in_phase(phase, e).unwrap();
+                            if hit {
+                                count += 1;
+                            }
+                            mask.push(hit);
+                        }
+                        Ok(())
+                    })?;
+                    let r = ctx.put("mask", json!({ "target": req.artifact_id, "target_kind": "population", "phase": phase, "selected": count, "length": mask.len() }), vec![Member::bools("mask", &mask)], vec![id.clone()])?;
+                    Ok(OpOutput::new(json!({ "mask_artifact_id": r.artifact_id, "phase": phase, "selected": count, "total": mask.len() })).with(r))
+                }
+            };
+        }
+    }
     let eep = match (&req.artifact_id, &req.eep) {
         (Some(id), None) => {
             let p = load_population(ctx, id, "/artifact_id")?;

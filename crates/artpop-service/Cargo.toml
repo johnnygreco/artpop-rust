@@ -20,3 +20,6 @@ rayon = "1.12"
 ureq = "3"
 lzma-rust2 = "0.22"
 tar = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

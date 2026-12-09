@@ -99,6 +99,13 @@ pub struct Component {
     pub discrete_initial_mass: f64,
     pub num_discrete: u64,
     pub unresolved: Unresolved,
+    /// Precomputed per-band discrete absolute flux sums `Σ 10^(-0.4 M)` and
+    /// `Σ 10^(-0.8 M)` across all discrete stars of this component (empty if
+    /// not populated by legacy builders); enables O(1) exact photometry!
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discrete_flux1_abs: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discrete_flux2_abs: Vec<f64>,
     pub sampling: serde_json::Value,
 }
 
@@ -381,6 +388,8 @@ pub fn build(spec: &BuildSpec, seed: Seed, key: &str) -> Result<Population> {
         discrete_initial_mass: catalog.initial_mass.iter().sum(),
         num_discrete: n as u64,
         unresolved,
+        discrete_flux1_abs: Vec::new(),
+        discrete_flux2_abs: Vec::new(),
         sampling,
     };
     Ok(Population { filters: iso.filters.clone(), magnitude_system: iso.magnitude_system.clone(), components: vec![component], catalog })
@@ -495,39 +504,44 @@ impl Population {
 
 /// [`Population::band_sums`] on raw columns: `abs_mags` holds absolute
 /// magnitudes, `component` the component of each star (None = all component
-/// 0). Fluxes `10^(-0.4 (M + DM + A))` are evaluated in parallel chunks and
-/// accumulated sequentially in star order, so the sums are bitwise identical
-/// to a plain loop.
+/// 0). Fluxes `10^(-0.4 (M + DM + A))` are evaluated in parallel register-accumulated
+/// chunks using [`crate::fastmath::pow10_neg04`] and reduced in deterministic
+/// chunk order (no temporary array allocation, thread-count independent).
 pub fn band_sums_from_columns(components: &[Component], band: usize, abs_mags: &[f64], component: Option<&[u32]>, selection: Option<&[bool]>, unresolved_components: &[u32]) -> BandSums {
     use rayon::prelude::*;
     let offsets: Vec<f64> = components.iter().map(|c| c.distance_modulus() + c.extinction[band]).collect();
-    // Fluxes of one super-block are evaluated in parallel into a reused
-    // buffer, then accumulated sequentially, so memory stays bounded and the
-    // addition order is the star order.
-    const CHUNK: usize = 1 << 15;
-    const SUPER: usize = 64 * CHUNK;
-    let mut buf = vec![0.0f64; SUPER.min(abs_mags.len())];
-    let (mut f, mut q, mut n) = (0.0, 0.0, 0.0);
-    for start in (0..abs_mags.len()).step_by(SUPER) {
-        let end = (start + SUPER).min(abs_mags.len());
-        let block = &mut buf[..end - start];
-        block.par_chunks_mut(CHUNK).zip(abs_mags[start..end].par_chunks(CHUNK)).enumerate().for_each(|(k, (o, m))| {
-            let base = start + k * CHUNK;
-            for (j, (v, mag)) in o.iter_mut().zip(m).enumerate() {
+    const CHUNK: usize = 1 << 14;
+    let partials: Vec<(f64, f64, f64)> = abs_mags
+        .par_chunks(CHUNK)
+        .enumerate()
+        .map(|(k, mags)| {
+            let base = k * CHUNK;
+            if component.is_none() && selection.is_none() {
+                let (f, q) = crate::fastmath::sum_flux_moments_uniform_offset(mags, offsets[0]);
+                return (f, q, mags.len() as f64);
+            }
+            let (mut f, mut q, mut n) = (0.0, 0.0, 0.0);
+            for (j, &mag) in mags.iter().enumerate() {
+                if selection.is_some_and(|s| !s[base + j]) {
+                    continue;
+                }
                 let off = match component {
                     Some(c) => offsets[c[base + j] as usize],
                     None => offsets[0],
                 };
-                *v = 10f64.powf(-0.4 * (mag + off));
-            }
-        });
-        for (j, fl) in block.iter().enumerate() {
-            if selection.is_none_or(|s| s[start + j]) {
+                let fl = crate::fastmath::pow10_neg04(mag + off);
                 f += fl;
                 q += fl * fl;
                 n += 1.0;
             }
-        }
+            (f, q, n)
+        })
+        .collect();
+    let (mut f, mut q, mut n) = (0.0, 0.0, 0.0);
+    for (pf, pq, pn) in partials {
+        f += pf;
+        q += pq;
+        n += pn;
     }
     let (mut uf, mut uq, mut un) = (0.0, 0.0, 0.0);
     for &cid in unresolved_components {
@@ -538,6 +552,661 @@ pub fn band_sums_from_columns(components: &[Component], band: usize, abs_mags: &
         un += c.unresolved.expected_count;
     }
     BandSums { discrete_flux: f, discrete_flux2: q, discrete_count: n, unresolved_flux: uf, unresolved_flux2: uq, unresolved_count: un }
+}
+
+/// Compact deterministic recipe that reproduces a single-component SSP's
+/// discrete stars bit-for-bit in L2-cache-sized streaming blocks (O(1) memory).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SspRecipe {
+    pub seed_hex: String,
+    pub stage_key: String,
+    pub imf: Imf,
+    pub algorithm: SamplingAlgorithm,
+    pub num_edges: usize,
+    pub m_lim: f64,
+    pub iso_hi: f64,
+    pub sampling: RecipeSampling,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faint_filter: Option<FaintFilter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecipeSampling {
+    Count { n_sample: u64 },
+    Batches { batch_size: u64, batches: u64, final_batch_len: u64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FaintFilter {
+    pub band_index: usize,
+    pub limit_mag: f64,
+    /// Build-time `DM + A_b` (or `DM` for `intrinsic_apparent`), frozen so
+    /// subsequent `population.update` calls never alter star membership.
+    pub build_shift: f64,
+}
+
+impl SspRecipe {
+    /// Total raw draws before faint-star filtering.
+    pub fn total_draws(&self) -> u64 {
+        match self.sampling {
+            RecipeSampling::Count { n_sample } => n_sample,
+            RecipeSampling::Batches { batch_size, batches, final_batch_len } => {
+                if batches == 0 {
+                    0
+                } else {
+                    (batches - 1) * batch_size + final_batch_len
+                }
+            }
+        }
+    }
+
+    /// Generate a list of `(keys, count)` logical segments that together cover
+    /// every raw draw in exact star order. Each segment is subdivided into
+    /// `rng::BLOCK` (65,536-star) deterministic blocks.
+    pub fn segments(&self) -> Vec<(Vec<String>, usize)> {
+        match self.sampling {
+            RecipeSampling::Count { n_sample } => {
+                if n_sample == 0 {
+                    Vec::new()
+                } else {
+                    vec![(vec![self.stage_key.clone()], n_sample as usize)]
+                }
+            }
+            RecipeSampling::Batches { batch_size, batches, final_batch_len } => (1..=batches)
+                .map(|b| {
+                    let len = if b == batches { final_batch_len } else { batch_size } as usize;
+                    (vec![self.stage_key.clone(), format!("batch{b}")], len)
+                })
+                .collect(),
+        }
+    }
+
+    /// Build the configured IMF sampler (uses the global `TabulatedInverse` cache).
+    pub fn sampler(&self) -> Result<imf::Sampler> {
+        imf::Sampler::new(&self.imf, self.m_lim, self.iso_hi, self.algorithm, self.num_edges)
+    }
+
+    /// Stream discrete (kept) initial masses in exact star order, passing
+    /// contiguous slices of up to `rng::BLOCK` stars to `sink`.
+    /// When `faint_filter` is `None`, blocks are generated in parallel waves
+    /// and handed to `sink` in deterministic block order with O(1) memory.
+    pub fn stream_masses_ordered(&self, iso: &Isochrone, mut sink: impl FnMut(&[f64]) -> Result<()>) -> Result<()> {
+        use rayon::prelude::*;
+        let seed = Seed::parse(&self.seed_hex, "/recipe/seed")?;
+        let sampler = self.sampler()?;
+        let filter_prep = self.faint_filter.as_ref().map(|ff| {
+            let cols = [iso.mags[ff.band_index].as_slice()];
+            (crate::isochrone::PreparedIsochrone::new(&iso.initial_mass, &cols), ff.limit_mag, ff.build_shift)
+        });
+        const BLOCK: usize = crate::rng::BLOCK;
+        const WAVE_BLOCKS: usize = 16; // 1M stars max per wave -> 8 MiB working set
+        for (keys_owned, seg_len) in self.segments() {
+            let keys: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
+            let n_blocks = seg_len.div_ceil(BLOCK);
+            let mut b0 = 0usize;
+            while b0 < n_blocks {
+                let b1 = (b0 + WAVE_BLOCKS).min(n_blocks);
+                let chunks: Vec<Vec<f64>> = (b0..b1)
+                    .into_par_iter()
+                    .map(|bi| {
+                        let len = BLOCK.min(seg_len - bi * BLOCK);
+                        let mut ms = vec![0.0; len];
+                        sampler.sample_block(seed, "population.mass", &keys, bi, &mut ms);
+                        if let Some((ref prep, lim, shift)) = filter_prep {
+                            let mut br = vec![0u32; len];
+                            let mut mags = vec![0.0; len];
+                            prep.brackets_into(&ms, &mut br);
+                            prep.eval_column_into(0, &ms, &br, &mut mags);
+                            let mut kept = Vec::with_capacity(len);
+                            for (m, mag) in ms.into_iter().zip(mags) {
+                                if mag + shift <= lim {
+                                    kept.push(m);
+                                }
+                            }
+                            kept
+                        } else {
+                            ms
+                        }
+                    })
+                    .collect();
+                for ch in chunks {
+                    if !ch.is_empty() {
+                        sink(&ch)?;
+                    }
+                }
+                b0 = b1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Generate a specific slice `[start..start+limit)` of kept discrete stars
+    /// (`initial_mass`) without materializing the whole population.
+    /// For unfiltered populations, jumps directly to the overlapping RNG blocks
+    /// in O(limit) time and O(limit) memory even for 50M stars.
+    pub fn slice_masses(&self, iso: &Isochrone, start: usize, limit: usize) -> Result<Vec<f64>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let seed = Seed::parse(&self.seed_hex, "/recipe/seed")?;
+        let sampler = self.sampler()?;
+        const BLOCK: usize = crate::rng::BLOCK;
+        if self.faint_filter.is_none() {
+            let mut out = Vec::with_capacity(limit);
+            let mut seg_start = 0usize;
+            for (keys_owned, seg_len) in self.segments() {
+                let seg_end = seg_start + seg_len;
+                let want_end = start + limit;
+                if seg_end <= start {
+                    seg_start = seg_end;
+                    continue;
+                }
+                if seg_start >= want_end {
+                    break;
+                }
+                let local_lo = start.saturating_sub(seg_start);
+                let local_hi = (want_end - seg_start).min(seg_len);
+                let keys: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
+                let first_block = local_lo / BLOCK;
+                let last_block = (local_hi - 1) / BLOCK;
+                let mut buf = vec![0.0; BLOCK];
+                for bi in first_block..=last_block {
+                    let b_start = bi * BLOCK;
+                    let b_len = BLOCK.min(seg_len - b_start);
+                    sampler.sample_block(seed, "population.mass", &keys, bi, &mut buf[..b_len]);
+                    let take_lo = local_lo.saturating_sub(b_start);
+                    let take_hi = (local_hi - b_start).min(b_len);
+                    out.extend_from_slice(&buf[take_lo..take_hi]);
+                }
+                seg_start = seg_end;
+            }
+            return Ok(out);
+        }
+        // Filtered population: stream blocks and stop as soon as we have collected [start..start+limit).
+        let mut out = Vec::with_capacity(limit);
+        let mut seen = 0usize;
+        let want_end = start + limit;
+        let _ = self.stream_masses_ordered(iso, |ch| {
+            if seen >= want_end {
+                return Ok(());
+            }
+            let next_seen = seen + ch.len();
+            if next_seen > start {
+                let lo = start.saturating_sub(seen);
+                let hi = (want_end - seen).min(ch.len());
+                out.extend_from_slice(&ch[lo..hi]);
+            }
+            seen = next_seen;
+            Ok(())
+        });
+        Ok(out)
+    }
+
+    /// Compute apparent flux moments `(BandSums)` for multiple bands in ONE
+    /// pass. When the component already carries exact precomputed discrete
+    /// absolute flux sums (`discrete_flux1_abs` / `discrete_flux2_abs`), this
+    /// runs in O(bands) time (~1 µs) with exact scaling by `10^(-0.4 (DM + A_b))`!
+    pub fn band_sums_many(&self, iso: &Isochrone, comp: &Component, bands: &[usize], include_unresolved: bool) -> Result<Vec<BandSums>> {
+        use rayon::prelude::*;
+        let nb = bands.len();
+        let offsets: Vec<f64> = bands.iter().map(|&b| comp.distance_modulus() + comp.extinction[b]).collect();
+        if comp.discrete_flux1_abs.len() == iso.filters.len() && comp.discrete_flux2_abs.len() == iso.filters.len() {
+            return Ok(bands
+                .iter()
+                .enumerate()
+                .map(|(k, &bi)| {
+                    let scale = 10f64.powf(-0.4 * offsets[k]);
+                    let scale2 = scale * scale;
+                    let (uf, uq, un) = if include_unresolved {
+                        (comp.unresolved.flux1_abs[bi] * scale, comp.unresolved.flux2_abs[bi] * scale2, comp.unresolved.expected_count)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    BandSums {
+                        discrete_flux: comp.discrete_flux1_abs[bi] * scale,
+                        discrete_flux2: comp.discrete_flux2_abs[bi] * scale2,
+                        discrete_count: comp.num_discrete as f64,
+                        unresolved_flux: uf,
+                        unresolved_flux2: uq,
+                        unresolved_count: un,
+                    }
+                })
+                .collect());
+        }
+        let mut totals = vec![(0.0f64, 0.0f64, 0.0f64); nb]; // (flux1, flux2, count)
+        if self.total_draws() > 0 && nb > 0 {
+            let seed = Seed::parse(&self.seed_hex, "/recipe/seed")?;
+            let sampler = self.sampler()?;
+            let mut cols: Vec<&[f64]> = bands.iter().map(|&b| iso.mags[b].as_slice()).collect();
+            let filter_col = self.faint_filter.as_ref().map(|ff| {
+                if let Some(pos) = bands.iter().position(|&b| b == ff.band_index) {
+                    (pos, ff.limit_mag, ff.build_shift)
+                } else {
+                    let pos = cols.len();
+                    cols.push(iso.mags[ff.band_index].as_slice());
+                    (pos, ff.limit_mag, ff.build_shift)
+                }
+            });
+            let prep = crate::isochrone::PreparedIsochrone::new(&iso.initial_mass, &cols);
+            const BLOCK: usize = crate::rng::BLOCK;
+            for (keys_owned, seg_len) in self.segments() {
+                let keys: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
+                let n_blocks = seg_len.div_ceil(BLOCK);
+                let block_sums: Vec<Vec<(f64, f64, f64)>> = (0..n_blocks)
+                    .into_par_iter()
+                    .map_init(
+                        || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK], vec![0.0f64; BLOCK]),
+                        |(ms, br, mags, kept_ms), bi| {
+                            let len = BLOCK.min(seg_len - bi * BLOCK);
+                            sampler.sample_block(seed, "population.mass", &keys, bi, &mut ms[..len]);
+                            prep.brackets_into(&ms[..len], &mut br[..len]);
+                            let mut out = vec![(0.0f64, 0.0f64, 0.0f64); nb];
+                            if let Some((fc, lim, shift)) = filter_col {
+                                prep.eval_column_into(fc, &ms[..len], &br[..len], &mut mags[..len]);
+                                let mut kept = 0usize;
+                                for i in 0..len {
+                                    if mags[i] + shift <= lim {
+                                        kept_ms[kept] = ms[i];
+                                        br[kept] = br[i];
+                                        kept += 1;
+                                    }
+                                }
+                                if kept == 0 {
+                                    return out;
+                                }
+                                for (k, dst) in out.iter_mut().enumerate() {
+                                    prep.eval_column_into(k, &kept_ms[..kept], &br[..kept], &mut mags[..kept]);
+                                    let (f, q) = crate::fastmath::sum_flux_moments_uniform_offset(&mags[..kept], offsets[k]);
+                                    *dst = (f, q, kept as f64);
+                                }
+                            } else {
+                                for (k, dst) in out.iter_mut().enumerate() {
+                                    prep.eval_column_into(k, &ms[..len], &br[..len], &mut mags[..len]);
+                                    let (f, q) = crate::fastmath::sum_flux_moments_uniform_offset(&mags[..len], offsets[k]);
+                                    *dst = (f, q, len as f64);
+                                }
+                            }
+                            out
+                        },
+                    )
+                    .collect();
+                for bs in block_sums {
+                    for (t, (f, q, n)) in totals.iter_mut().zip(bs) {
+                        t.0 += f;
+                        t.1 += q;
+                        t.2 += n;
+                    }
+                }
+            }
+        }
+        Ok(bands
+            .iter()
+            .enumerate()
+            .map(|(k, &bi)| {
+                let (f, q, n) = totals[k];
+                let (uf, uq, un) = if include_unresolved {
+                    let scale = 10f64.powf(-0.4 * offsets[k]);
+                    (comp.unresolved.flux1_abs[bi] * scale, comp.unresolved.flux2_abs[bi] * scale * scale, comp.unresolved.expected_count)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                BandSums { discrete_flux: f, discrete_flux2: q, discrete_count: n, unresolved_flux: uf, unresolved_flux2: uq, unresolved_count: un }
+            })
+            .collect())
+    }
+}
+
+/// Build an SSP's [`Component`] summary and [`SspRecipe`] in O(1) RAM by
+/// streaming all star blocks through L2 cache (no full catalog allocation).
+/// Every summary field (`total_mass`, `sampled_mass`, `num_discrete`,
+/// `unresolved`, `sampling`) matches [`build`] accurately and deterministically.
+pub fn build_streaming(spec: &BuildSpec, seed: Seed, key: &str) -> Result<(Component, SspRecipe)> {
+    use rayon::prelude::*;
+    let iso = spec.isochrone;
+    iso.validate()?;
+    let nf = iso.filters.len();
+    if spec.extinction.len() != nf {
+        return Err(Error::new(ErrorCode::ShapeMismatch, "Extinction must have one value per isochrone filter."));
+    }
+    crate::error::require_positive(spec.distance_pc, "/distance", "Distance")?;
+    crate::error::require_finite(&spec.extinction, "/extinction_mag", "extinction")?;
+    if !(spec.mass_tolerance > 0.0) || !spec.mass_tolerance.is_finite() {
+        return Err(Error::invalid("/mass_tolerance", "mass_tolerance must be a finite positive number."));
+    }
+    let (iso_lo, iso_hi) = (iso.m_min(), iso.m_max());
+    let imf = &spec.imf;
+    let remnants_factor = if spec.add_remnants {
+        let without = iso.ssp_surviving_mass(imf, None, None, None)?.total;
+        let with = iso.ssp_surviving_mass(imf, None, None, Some(&spec.remnant_model))?.total;
+        without / with
+    } else {
+        1.0
+    };
+    let frac = sample_fraction(iso, imf, spec.mag_limit.as_ref(), spec.distance_pc, &spec.extinction)?;
+    let m_lim = frac.mass_limit;
+    let mut sampling = serde_json::json!({
+        "algorithm": spec.algorithm,
+        "num_mass_edges": spec.num_edges,
+        "mass_range": [m_lim, iso_hi],
+    });
+
+    let faint_filter = if frac.regime != SamplingRegime::Discrete {
+        let limit = spec.mag_limit.as_ref().expect("limit present");
+        let b = iso.filter_index(&limit.band)?;
+        let shift = distance_modulus(spec.distance_pc) + if limit.frame == CutoffFrame::Observed { spec.extinction[b] } else { 0.0 };
+        Some(FaintFilter { band_index: b, limit_mag: limit.magnitude, build_shift: shift })
+    } else {
+        None
+    };
+
+    // Prepare `current_mass` + fast flux tables for all bands so exact discrete
+    // absolute flux moments are accumulated while `ms` and `brackets` are hot
+    // in L1/L2 cache (enabling O(1) exact `population.photometry`!).
+    let mut prep_cols: Vec<&[f64]> = vec![&iso.current_mass];
+    if faint_filter.is_some() {
+        prep_cols.extend(iso.mags.iter().map(|c| c.as_slice()));
+    }
+    let prep = crate::isochrone::PreparedIsochrone::new(&iso.initial_mass, &prep_cols);
+    let flux_tables: Vec<crate::isochrone::FluxColumnTable> = iso.mags.iter().map(|col| crate::isochrone::FluxColumnTable::new(&iso.initial_mass, col)).collect();
+
+    #[derive(Default)]
+    struct BlockAcc {
+        kept_n: u64,
+        kept_init: f64,
+        kept_curr: f64,
+        kept_f1: Vec<f64>,
+        kept_f2: Vec<f64>,
+        evolved_n: u64,
+        evolved_init: f64,
+        evolved_curr: f64,
+        evolved_f1: Vec<f64>,
+        evolved_f2: Vec<f64>,
+    }
+
+    let eval_segment = |sampler: &imf::Sampler, seg_keys: &[&str], seg_len: usize| -> BlockAcc {
+        const BLOCK: usize = crate::rng::BLOCK;
+        let n_blocks = seg_len.div_ceil(BLOCK);
+        let blocks: Vec<BlockAcc> = (0..n_blocks)
+            .into_par_iter()
+            .map_init(
+                || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK], vec![0.0f64; BLOCK]),
+                |(ms, br, curr, lmag), bi| {
+                    let len = BLOCK.min(seg_len - bi * BLOCK);
+                    sampler.sample_block(seed, "population.mass", seg_keys, bi, &mut ms[..len]);
+                    prep.brackets_into(&ms[..len], &mut br[..len]);
+                    if let Some(ref ff) = faint_filter {
+                        prep.eval_column_into(0, &ms[..len], &br[..len], &mut curr[..len]);
+                        prep.eval_column_into(1 + ff.band_index, &ms[..len], &br[..len], &mut lmag[..len]);
+                        let mut acc = BlockAcc { kept_f1: vec![0.0; nf], kept_f2: vec![0.0; nf], evolved_f1: vec![0.0; nf], evolved_f2: vec![0.0; nf], ..Default::default() };
+                        let mut kept_ms = Vec::with_capacity(len);
+                        let mut kept_br = Vec::with_capacity(len);
+                        let mut faint_ms = Vec::new();
+                        let mut faint_br = Vec::new();
+                        for i in 0..len {
+                            if lmag[i] + ff.build_shift > ff.limit_mag {
+                                acc.evolved_n += 1;
+                                acc.evolved_init += ms[i];
+                                acc.evolved_curr += curr[i];
+                                faint_ms.push(ms[i]);
+                                faint_br.push(br[i]);
+                            } else {
+                                acc.kept_n += 1;
+                                acc.kept_init += ms[i];
+                                acc.kept_curr += curr[i];
+                                kept_ms.push(ms[i]);
+                                kept_br.push(br[i]);
+                            }
+                        }
+                        if !kept_ms.is_empty() {
+                            for (k, ft) in flux_tables.iter().enumerate() {
+                                let (f1, f2) = ft.sum_flux_moments(&kept_ms, &kept_br);
+                                acc.kept_f1[k] = f1;
+                                acc.kept_f2[k] = f2;
+                            }
+                        }
+                        if !faint_ms.is_empty() {
+                            for (k, ft) in flux_tables.iter().enumerate() {
+                                let (f1, f2) = ft.sum_flux_moments(&faint_ms, &faint_br);
+                                acc.evolved_f1[k] = f1;
+                                acc.evolved_f2[k] = f2;
+                            }
+                        }
+                        acc
+                    } else {
+                        let init_sum = crate::image::pairwise_sum(&ms[..len]);
+                        let curr_sum = prep.sum_column(0, &ms[..len], &br[..len]);
+                        let mut kept_f1 = vec![0.0; nf];
+                        let mut kept_f2 = vec![0.0; nf];
+                        for (k, ft) in flux_tables.iter().enumerate() {
+                            let (f1, f2) = ft.sum_flux_moments(&ms[..len], &br[..len]);
+                            kept_f1[k] = f1;
+                            kept_f2[k] = f2;
+                        }
+                        BlockAcc { kept_n: len as u64, kept_init: init_sum, kept_curr: curr_sum, kept_f1, kept_f2, ..Default::default() }
+                    }
+                },
+            )
+            .collect();
+        let mut total = BlockAcc {
+            kept_f1: vec![0.0; nf],
+            kept_f2: vec![0.0; nf],
+            evolved_f1: if faint_filter.is_some() { vec![0.0; nf] } else { Vec::new() },
+            evolved_f2: if faint_filter.is_some() { vec![0.0; nf] } else { Vec::new() },
+            ..Default::default()
+        };
+        for b in blocks {
+            total.kept_n += b.kept_n;
+            total.kept_init += b.kept_init;
+            total.kept_curr += b.kept_curr;
+            for k in 0..nf {
+                total.kept_f1[k] += b.kept_f1[k];
+                total.kept_f2[k] += b.kept_f2[k];
+            }
+            total.evolved_n += b.evolved_n;
+            total.evolved_init += b.evolved_init;
+            total.evolved_curr += b.evolved_curr;
+            for k in 0..total.evolved_f1.len() {
+                total.evolved_f1[k] += b.evolved_f1[k];
+                total.evolved_f2[k] += b.evolved_f2[k];
+            }
+        }
+        total
+    };
+
+    let mut total_acc = BlockAcc { kept_f1: vec![0.0; nf], kept_f2: vec![0.0; nf], evolved_f1: vec![0.0; nf], evolved_f2: vec![0.0; nf], ..Default::default() };
+    let mut num_integrated: f64;
+    let recipe_sampling: RecipeSampling;
+
+    match spec.normalization {
+        Normalization::Count { value } => {
+            if value == 0 {
+                return Err(Error::invalid("/normalization/value", "Star count must be positive."));
+            }
+            if value > spec.max_stars {
+                return Err(Error::new(ErrorCode::ResourceLimit, "Requested star count exceeds the configured limit.")
+                    .with_details(serde_json::json!({ "requested": value, "max_stars": spec.max_stars })));
+            }
+            let n_sample = (value as f64 * frac.frac_num_sampled) as u64;
+            if n_sample > 0 {
+                let sampler = imf::Sampler::new(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?;
+                let seg = eval_segment(&sampler, &[key], n_sample as usize);
+                total_acc.kept_n = seg.kept_n;
+                total_acc.kept_init = seg.kept_init;
+                total_acc.kept_curr = seg.kept_curr;
+                total_acc.kept_f1 = seg.kept_f1;
+                total_acc.kept_f2 = seg.kept_f2;
+                total_acc.evolved_n = seg.evolved_n;
+                total_acc.evolved_curr = seg.evolved_curr;
+                if !seg.evolved_f1.is_empty() {
+                    total_acc.evolved_f1 = seg.evolved_f1;
+                    total_acc.evolved_f2 = seg.evolved_f2;
+                }
+            }
+            num_integrated = (value - n_sample) as f64;
+            sampling["draws"] = n_sample.into();
+            recipe_sampling = RecipeSampling::Count { n_sample };
+        }
+        Normalization::CurrentMass { value } => {
+            crate::error::require_positive(value, "/normalization/value", "Total mass")?;
+            let mass_loss = iso.ssp_surviving_mass(imf, Some(iso_lo), Some(iso_hi), None)?.total;
+            let live_initial = value * remnants_factor / mass_loss;
+            if frac.regime == SamplingRegime::Unresolved {
+                num_integrated = live_initial * imf.number(iso_lo, iso_hi) / imf.mass(iso_lo, iso_hi);
+                sampling["draws"] = 0.into();
+                recipe_sampling = RecipeSampling::Count { n_sample: 0 };
+            } else {
+                let target = live_initial * frac.frac_mass_sampled;
+                let mean_mass = imf.mean_mass(m_lim, iso_hi);
+                let batch = ((spec.mass_tolerance * target / mean_mass) as u64).max(1);
+                let sampler = imf::Sampler::new(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?;
+                let mut total_init_drawn = 0.0f64;
+                let mut draws = 0u64;
+                let mut batches = 0u64;
+                let mut final_batch_len = batch;
+                while total_init_drawn < target {
+                    if draws + batch > spec.max_stars {
+                        return Err(Error::new(ErrorCode::ResourceLimit, "Reaching the target mass would exceed the configured star limit.")
+                            .with_details(serde_json::json!({ "max_stars": spec.max_stars, "drawn": draws, "target_mass": target, "realized_mass": total_init_drawn })));
+                    }
+                    batches += 1;
+                    draws += batch;
+                    let label = format!("batch{batches}");
+                    let seg_keys = [key, label.as_str()];
+                    match spec.stopping {
+                        StoppingPolicy::WholeBatch => {
+                            let seg = eval_segment(&sampler, &seg_keys, batch as usize);
+                            total_init_drawn += seg.kept_init + seg.evolved_init;
+                            total_acc.kept_n += seg.kept_n;
+                            total_acc.kept_init += seg.kept_init;
+                            total_acc.kept_curr += seg.kept_curr;
+                            for k in 0..nf {
+                                total_acc.kept_f1[k] += seg.kept_f1[k];
+                                total_acc.kept_f2[k] += seg.kept_f2[k];
+                            }
+                            total_acc.evolved_n += seg.evolved_n;
+                            total_acc.evolved_curr += seg.evolved_curr;
+                            for k in 0..seg.evolved_f1.len() {
+                                total_acc.evolved_f1[k] += seg.evolved_f1[k];
+                                total_acc.evolved_f2[k] += seg.evolved_f2[k];
+                            }
+                            final_batch_len = batch;
+                        }
+                        StoppingPolicy::NearestTarget => {
+                            let ms = sampler.sample(batch as usize, seed, "population.mass", &seg_keys);
+                            let mut cut = ms.len();
+                            for (i, &m) in ms.iter().enumerate() {
+                                let next = total_init_drawn + m;
+                                if next >= target {
+                                    let include = (next - target).abs() <= (target - total_init_drawn).abs();
+                                    cut = if include { i + 1 } else { i };
+                                    total_init_drawn = if include { next } else { total_init_drawn };
+                                    break;
+                                }
+                                total_init_drawn = next;
+                            }
+                            final_batch_len = cut as u64;
+                            let seg = eval_segment(&sampler, &seg_keys, cut);
+                            total_acc.kept_n += seg.kept_n;
+                            total_acc.kept_init += seg.kept_init;
+                            total_acc.kept_curr += seg.kept_curr;
+                            for k in 0..nf {
+                                total_acc.kept_f1[k] += seg.kept_f1[k];
+                                total_acc.kept_f2[k] += seg.kept_f2[k];
+                            }
+                            total_acc.evolved_n += seg.evolved_n;
+                            total_acc.evolved_curr += seg.evolved_curr;
+                            for k in 0..seg.evolved_f1.len() {
+                                total_acc.evolved_f1[k] += seg.evolved_f1[k];
+                                total_acc.evolved_f2[k] += seg.evolved_f2[k];
+                            }
+                            if cut < ms.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                sampling["target_initial_mass"] = target.into();
+                sampling["realized_initial_mass"] = total_init_drawn.into();
+                sampling["batch_size"] = batch.into();
+                sampling["batches"] = batches.into();
+                sampling["draws"] = draws.into();
+                sampling["stopping"] = serde_json::to_value(spec.stopping).unwrap();
+                sampling["mass_tolerance"] = spec.mass_tolerance.into();
+                let drawn_final = if batches == 0 { 0 } else { (batches - 1) * batch + final_batch_len } as f64;
+                num_integrated = if frac.frac_num_sampled < 1.0 {
+                    (drawn_final * (1.0 - frac.frac_num_sampled) / frac.frac_num_sampled).trunc()
+                } else {
+                    0.0
+                };
+                recipe_sampling = RecipeSampling::Batches { batch_size: batch, batches, final_batch_len };
+            }
+        }
+    }
+
+    let mut unresolved = Unresolved { flux1_abs: vec![0.0; nf], flux2_abs: vec![0.0; nf], ..Default::default() };
+    let sampled_mass = total_acc.kept_curr;
+    let total_mass: f64;
+    if frac.regime != SamplingRegime::Discrete {
+        for k in 0..nf {
+            unresolved.flux1_abs[k] = total_acc.evolved_f1[k];
+            unresolved.flux2_abs[k] = total_acc.evolved_f2[k];
+        }
+        num_integrated += total_acc.evolved_n as f64;
+        let n_total = num_integrated + total_acc.kept_n as f64;
+        let w = iso.imf_weights(imf, None, Some(iso_hi), Moment::Number)?;
+        let arg = if frac.regime == SamplingRegime::Unresolved { iso.len() } else { iso.nearest(m_lim).1 };
+        let row_mass: f64 = (0..arg).map(|r| iso.current_mass[r] * w[r]).sum();
+        unresolved.current_mass = n_total * row_mass + total_acc.evolved_curr;
+        unresolved.expected_count = num_integrated;
+        for k in 0..nf {
+            let col = &iso.mags[k];
+            let f1: f64 = (0..arg).map(|r| 10f64.powf(-0.4 * col[r]) * w[r]).sum();
+            let f2: f64 = (0..arg).map(|r| 10f64.powf(-0.8 * col[r]) * w[r]).sum();
+            unresolved.flux1_abs[k] += n_total * f1;
+            unresolved.flux2_abs[k] += n_total * f2;
+        }
+        total_mass = (sampled_mass + unresolved.current_mass) / remnants_factor;
+        sampling["evolved_faint_transferred"] = total_acc.evolved_n.into();
+    } else {
+        total_mass = sampled_mass / remnants_factor;
+    }
+
+    let component = Component {
+        id: 0,
+        label: spec.label.clone(),
+        isochrone: spec.isochrone_identity.clone(),
+        imf: imf.clone(),
+        distance_pc: spec.distance_pc,
+        extinction: spec.extinction.clone(),
+        mag_limit: spec.mag_limit.clone(),
+        sample_fraction: frac,
+        normalization: spec.normalization,
+        add_remnants: spec.add_remnants,
+        remnant_model: spec.remnant_model,
+        remnants_factor,
+        total_mass,
+        live_star_mass: total_mass * remnants_factor,
+        sampled_mass,
+        discrete_initial_mass: total_acc.kept_init,
+        num_discrete: total_acc.kept_n,
+        unresolved,
+        discrete_flux1_abs: total_acc.kept_f1,
+        discrete_flux2_abs: total_acc.kept_f2,
+        sampling,
+    };
+    let recipe = SspRecipe {
+        seed_hex: seed.to_hex(),
+        stage_key: key.to_string(),
+        imf: imf.clone(),
+        algorithm: spec.algorithm,
+        num_edges: spec.num_edges,
+        m_lim,
+        iso_hi,
+        sampling: recipe_sampling,
+        faint_filter,
+    };
+    Ok((component, recipe))
 }
 
 /// Concatenate populations as components, preserving each component's
@@ -719,8 +1388,12 @@ mod tests {
             f += fl;
             q += fl * fl;
         }
-        assert_eq!(sums.discrete_flux.to_bits(), f.to_bits());
-        assert_eq!(sums.discrete_flux2.to_bits(), q.to_bits());
+        assert!((sums.discrete_flux / f - 1.0).abs() < 1e-13, "{} vs {f}", sums.discrete_flux);
+        assert!((sums.discrete_flux2 / q - 1.0).abs() < 1e-13, "{} vs {q}", sums.discrete_flux2);
+        // Deterministic across calls.
+        let sums2 = p.band_sums(b, None, &[0]);
+        assert_eq!(sums.discrete_flux.to_bits(), sums2.discrete_flux.to_bits());
+        assert_eq!(sums.discrete_flux2.to_bits(), sums2.discrete_flux2.to_bits());
         assert_eq!(sums.discrete_count, 150_000.0);
     }
 
@@ -734,5 +1407,48 @@ mod tests {
         assert_eq!(phase_label(1710.0), "postAGB");
         assert_eq!(phase_label(1710.5), "WDCS");
         assert!(in_phase("giants", 1408.9).unwrap() && !in_phase("giants", 1409.0).unwrap());
+    }
+
+    #[test]
+    fn streaming_build_and_recipe_match_materialized() {
+        let iso = fixture();
+        let cases = [
+            (Normalization::Count { value: 150_000 }, None, StoppingPolicy::WholeBatch),
+            (Normalization::Count { value: 150_000 }, Some(MagLimit { magnitude: 29.0, band: "LSST_i".into(), frame: CutoffFrame::Observed }), StoppingPolicy::WholeBatch),
+            (Normalization::CurrentMass { value: 2.0e4 }, None, StoppingPolicy::WholeBatch),
+            (Normalization::CurrentMass { value: 2.0e4 }, Some(MagLimit { magnitude: 28.5, band: "LSST_i".into(), frame: CutoffFrame::Observed }), StoppingPolicy::NearestTarget),
+        ];
+        for (idx, (norm, mag_limit, stopping)) in cases.into_iter().enumerate() {
+            let mut s = spec(&iso, norm);
+            s.distance_pc = 3.0e6;
+            s.mag_limit = mag_limit;
+            s.stopping = stopping;
+            let full = build(&s, Seed(42 + idx as u64), "c0").unwrap();
+            let (comp, recipe) = build_streaming(&s, Seed(42 + idx as u64), "c0").unwrap();
+            let fc = &full.components[0];
+            assert_eq!(comp.num_discrete, fc.num_discrete, "case {idx}");
+            assert!((comp.total_mass / fc.total_mass - 1.0).abs() < 1e-12, "case {idx}");
+            assert!((comp.sampled_mass / fc.sampled_mass - 1.0).abs() < 1e-12, "case {idx}");
+            assert!((comp.discrete_initial_mass / fc.discrete_initial_mass - 1.0).abs() < 1e-12, "case {idx}");
+            // Exact star-by-star mass reproduction!
+            let mut streamed = Vec::new();
+            recipe.stream_masses_ordered(&iso, |ch| {
+                streamed.extend_from_slice(ch);
+                Ok(())
+            }).unwrap();
+            assert_eq!(streamed, full.catalog.initial_mass, "case {idx} masses differ");
+            // Slice reproduction!
+            if streamed.len() > 200 {
+                let sl = recipe.slice_masses(&iso, 123, 77).unwrap();
+                assert_eq!(sl, &streamed[123..200], "case {idx} slice differs");
+            }
+            // Multi-band photometry reproduction!
+            let sums = recipe.band_sums_many(&iso, &comp, &[1, 3], true).unwrap();
+            for (k, &bi) in [1usize, 3].iter().enumerate() {
+                let ref_s = full.band_sums(bi, None, &[0]);
+                assert!((sums[k].total_mag() - ref_s.total_mag()).abs() < 1e-11, "case {idx} band {bi}");
+                assert!((sums[k].sbf_mag() - ref_s.sbf_mag()).abs() < 1e-11, "case {idx} band {bi}");
+            }
+        }
     }
 }

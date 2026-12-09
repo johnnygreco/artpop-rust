@@ -11,6 +11,7 @@
 
 pub mod convolve;
 pub mod error;
+pub mod fastmath;
 pub mod filters;
 pub mod image;
 pub mod imager;

@@ -239,3 +239,142 @@ fn get_flag_prints_one_field_and_full_errors() {
     let env: Value = serde_json::from_slice(&err.stdout).unwrap();
     assert_eq!(env["error"]["path"], "/execution/seed");
 }
+
+#[test]
+fn cli_ergonomics_help_seed_override_example_and_streaming_batch() {
+    use std::io::{BufRead, BufReader, Write};
+    let d = Dir::new("ergo");
+    let art = d.0.join("art");
+    let run = |args: &[&str]| Command::new(BIN).arg("--artifact-dir").arg(&art).args(args).output().unwrap();
+
+    // 1. Domain & operation --help work and print schema-driven docs.
+    let dom = run(&["population", "--help"]);
+    assert!(dom.status.success(), "{}", String::from_utf8_lossy(&dom.stderr));
+    let dom_txt = String::from_utf8(dom.stdout).unwrap();
+    assert!(dom_txt.contains("build") && dom_txt.contains("photometry"), "{dom_txt}");
+
+    let op_help = run(&["population", "build", "--help"]);
+    assert!(op_help.status.success());
+    let op_txt = String::from_utf8(op_help.stdout).unwrap();
+    assert!(op_txt.contains("normalization") && op_txt.contains("Example JSON"), "{op_txt}");
+
+    // 2. `example` and `mcp config` print valid JSON.
+    let ex = run(&["example", "simulate.run"]);
+    assert!(ex.status.success());
+    let ex_val: Value = serde_json::from_slice(&ex.stdout).unwrap();
+    assert_eq!(ex_val["schema_version"], "1");
+
+    let cfg = run(&["mcp", "config"]);
+    assert!(cfg.status.success());
+    let cfg_val: Value = serde_json::from_slice(&cfg.stdout).unwrap();
+    assert!(cfg_val["mcpServers"]["artpop"]["command"].is_string());
+
+    // 3. Human-friendly `--seed 42` equals `--seed 000000000000002a`, and `--random-seed` works.
+    let a = run(&["imf", "sample", "--count=500", "--seed", "42", "--get", "/result/masses_artifact_id"]);
+    let b = run(&["imf", "sample", "--set", "count=500", "--seed", "000000000000002a", "--get", "/result/masses_artifact_id"]);
+    assert!(a.status.success() && b.status.success());
+    assert_eq!(a.stdout, b.stdout);
+
+    let rnd = run(&["imf", "sample", "--count=100", "--random-seed", "--format", "text"]);
+    assert!(rnd.status.success());
+    let rnd_txt = String::from_utf8(rnd.stdout).unwrap();
+    assert!(rnd_txt.contains("[completed]") && rnd_txt.contains("ms"), "{rnd_txt}");
+
+    // 4. `--override` overrides an input file field while `--set` still refuses.
+    let req_file = d.0.join("req.json");
+    std::fs::write(&req_file, r#"{"schema_version":"1","count":100}"#).unwrap();
+    let denied = run(&["imf", "sample", "--input", req_file.to_str().unwrap(), "--set", "count=200", "--seed", "1"]);
+    assert_eq!(denied.status.code(), Some(2));
+    let allowed = run(&["imf", "sample", "--input", req_file.to_str().unwrap(), "--override", "count=200", "--seed", "1"]);
+    assert!(allowed.status.success());
+    let env: Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    assert_eq!(env["result"]["statistics"]["count"], 200);
+
+    // 5. Interactive streaming `batch --input - --ephemeral`: line 1 responds BEFORE stdin closes,
+    //    and line 2 reuses line 1's ephemeral artifact from RAM!
+    let mut child = Command::new(BIN)
+        .args(["--artifact-dir", d.0.join("eph").to_str().unwrap(), "--ephemeral", "batch", "--input", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    writeln!(stdin, "{}", json!({"operation": "imf.sample", "request": {"count": 100, "execution": {"seed": "0000000000000001"}}})).unwrap();
+    stdin.flush().unwrap();
+    let mut line1 = String::new();
+    reader.read_line(&mut line1).unwrap();
+    let env1: Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(env1["status"], "completed");
+    let mid = env1["result"]["masses_artifact_id"].as_str().unwrap().to_string();
+    // Ephemeral store wrote nothing to disk yet!
+    assert!(!d.0.join("eph/objects").exists());
+    // Line 2 inspects that exact ephemeral artifact from RAM while stdin is still open.
+    writeln!(stdin, "{}", json!({"operation": "artifact.inspect", "request": {"artifact_id": mid}})).unwrap();
+    stdin.flush().unwrap();
+    let mut line2 = String::new();
+    reader.read_line(&mut line2).unwrap();
+    let env2: Value = serde_json::from_str(&line2).unwrap();
+    assert_eq!(env2["status"], "completed");
+    assert_eq!(env2["result"]["manifest"]["kind"], "masses");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_prompts_auto_schema_version_and_inline_png() {
+    use rmcp::ServiceExt;
+    use rmcp::model::{CallToolRequestParams, ContentBlock, GetPromptRequestParams};
+    use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
+    let d = Dir::new("mcp-ergo");
+    let art = d.0.join("art");
+    let transport = TokioChildProcess::new(tokio::process::Command::new(BIN).configure(|c| {
+        c.args(["--artifact-dir", art.to_str().unwrap(), "--ephemeral", "mcp", "serve"]);
+    }))
+    .unwrap();
+    let client = ().serve(transport).await.unwrap();
+
+    // Prompts are advertised and readable.
+    let prompts = client.list_all_prompts().await.unwrap();
+    assert!(prompts.len() >= 4);
+    assert!(prompts.iter().any(|p| p.name == "simulate_galaxy"));
+    let got = client
+        .get_prompt(GetPromptRequestParams::new("simulate_galaxy").with_arguments(json!({"morphology": "plummer"}).as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert!(!got.messages.is_empty());
+
+    // Omitting `schema_version` auto-defaults to "1", while an invalid version still errors.
+    let ok = client
+        .call_tool(CallToolRequestParams::new("artpop_imf_integrate").with_arguments(json!({"m_min": 0.1, "m_max": 1.0}).as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(ok.is_error, Some(false));
+    let bad = client
+        .call_tool(CallToolRequestParams::new("artpop_imf_integrate").with_arguments(json!({"schema_version": "99", "m_min": 0.1, "m_max": 1.0}).as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(bad.is_error, Some(true));
+
+    // `image.preview` returns an inline PNG image block alongside structuredContent!
+    let eval = client
+        .call_tool(
+            CallToolRequestParams::new("artpop_spatial_evaluate")
+                .with_arguments(json!({"model": {"kind": "gaussian", "x0": 15, "y0": 15, "amplitude": 10.0, "sigma": 4.0}, "grid": {"width": 31, "height": 31}}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(eval.is_error, Some(false));
+    let img_id = eval.structured_content.unwrap()["result"]["image_artifact_id"].as_str().unwrap().to_string();
+    let pv = client
+        .call_tool(CallToolRequestParams::new("artpop_image_preview").with_arguments(json!({"image": {"artifact_id": img_id}}).as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(pv.is_error, Some(false));
+    assert!(
+        pv.content.iter().any(|b| matches!(b, ContentBlock::Image(im) if im.mime_type == "image/png" && !im.data.is_empty())),
+        "expected inline PNG ContentBlock on artpop_image_preview"
+    );
+    client.cancel().await.unwrap();
+}
