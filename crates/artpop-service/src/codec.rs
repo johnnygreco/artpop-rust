@@ -335,6 +335,7 @@ pub fn load_positions(ctx: &Ctx, id: &str, pointer: &str) -> Result<(Positions, 
 pub enum SmoothProfile {
     Sersic { r_eff_arcsec: f64, n: f64, ellip: f64, theta_rad: f64 },
     Plummer { scale_radius_arcsec: f64 },
+    King { core_radius_arcsec: f64, tidal_radius_arcsec: f64, ellip: f64, theta_rad: f64 },
     Constant,
 }
 

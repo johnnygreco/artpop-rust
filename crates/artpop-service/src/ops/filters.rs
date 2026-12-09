@@ -81,6 +81,16 @@ pub fn inspect(ctx: &Ctx, req: InspectRequest) -> Result<OpOutput> {
     Ok(OpOutput::new(json!({ "filters": out, "source": if req.catalog_artifact_id.is_some() { "custom curves" } else { "bundled ArtPop 0.1.2 filter properties" } })))
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransmissionKind {
+    /// Dimensionless throughput curve (default, ArtPop FilterSystem).
+    #[default]
+    Throughput,
+    /// Telescope + instrument effective area in m^2 (e.g. NASA Roman WFI ECSV curves); computes exact AB zero point.
+    EffectiveAreaM2,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CurveInput {
@@ -98,6 +108,9 @@ pub struct CurveInput {
     pub transmission_column: String,
     #[serde(default = "angstrom")]
     pub wavelength_unit: String,
+    /// `throughput` (dimensionless, default) or `effective_area_m2` (m^2; yields exact synphot AB zero points).
+    #[serde(default)]
+    pub transmission_kind: TransmissionKind,
 }
 
 fn wave() -> String {
@@ -153,7 +166,21 @@ pub fn import(ctx: &Ctx, req: ImportRequest) -> Result<OpOutput> {
         }
         let curve = load_curve(ctx, c, &p)?;
         let props = curve.properties()?;
-        entries.push(json!({ "name": c.name, "dlam_angstrom": props.dlam_angstrom, "lam_eff_angstrom": props.lam_eff_angstrom, "lam_pivot_angstrom": props.lam_pivot_angstrom, "effective_throughput": props.effective_throughput, "points": curve.wavelength_angstrom.len() }));
+        let mut entry = json!({
+            "name": c.name,
+            "dlam_angstrom": props.dlam_angstrom,
+            "lam_eff_angstrom": props.lam_eff_angstrom,
+            "lam_pivot_angstrom": props.lam_pivot_angstrom,
+            "effective_throughput": props.effective_throughput,
+            "transmission_kind": c.transmission_kind,
+            "points": curve.wavelength_angstrom.len()
+        });
+        if c.transmission_kind == TransmissionKind::EffectiveAreaM2 {
+            // Exact synphot/Pandeia AB zero point: rate(m_AB=0) = (fnu0 / h) * int A_eff_cm2 dln(lam).
+            let rate0 = (artpop_core::imager::fnu_from_ab(0.0) / artpop_core::imager::H_ERG_S) * (props.effective_throughput * 1e4);
+            entry["ab_zero_point"] = json!(2.5 * rate0.log10());
+        }
+        entries.push(entry);
         members.push(Member::column(&format!("wavelength:{}", c.name), &curve.wavelength_angstrom, Some("Angstrom")));
         members.push(Member::column(&format!("transmission:{}", c.name), &curve.transmission, None));
     }

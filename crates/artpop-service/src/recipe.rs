@@ -491,6 +491,18 @@ pub enum PositionsRecipe {
         offset: [f64; 2],
         outside: OutsidePolicy,
     },
+    King {
+        seed_hex: String,
+        stage: String,
+        keys: Vec<String>,
+        count: usize,
+        core_radius_pix: f64,
+        tidal_radius_pix: f64,
+        ellipticity: f64,
+        theta_rad: f64,
+        offset: [f64; 2],
+        outside: OutsidePolicy,
+    },
     Sersic {
         seed_hex: String,
         stage: String,
@@ -530,6 +542,7 @@ impl PositionsRecipe {
         match *self {
             PositionsRecipe::Uniform { count, .. }
             | PositionsRecipe::Plummer { count, .. }
+            | PositionsRecipe::King { count, .. }
             | PositionsRecipe::Sersic { count, .. }
             | PositionsRecipe::Grid { count, .. } => count,
         }
@@ -539,6 +552,7 @@ impl PositionsRecipe {
         match *self {
             PositionsRecipe::Uniform { .. } => OutsidePolicy::RetainMarked,
             PositionsRecipe::Plummer { outside, .. }
+            | PositionsRecipe::King { outside, .. }
             | PositionsRecipe::Sersic { outside, .. }
             | PositionsRecipe::Grid { outside, .. } => outside,
         }
@@ -580,6 +594,11 @@ impl PositionsRecipe {
                 let seed = Seed::parse(seed_hex, "/recipe/seed")?;
                 let ks: Vec<&str> = keys.iter().map(String::as_str).collect();
                 spatial::sample_plummer_block(*scale_radius_pix, (geom.width, geom.height), (offset[0], offset[1]), geom.coordinates, Draws { seed, stage, keys: &ks }, bi, xs, ys);
+            }
+            PositionsRecipe::King { seed_hex, stage, keys, core_radius_pix, tidal_radius_pix, ellipticity, theta_rad, offset, .. } => {
+                let seed = Seed::parse(seed_hex, "/recipe/seed")?;
+                let ks: Vec<&str> = keys.iter().map(String::as_str).collect();
+                spatial::sample_king_block(*core_radius_pix, *tidal_radius_pix, *ellipticity, *theta_rad, (geom.width, geom.height), (offset[0], offset[1]), geom.coordinates, Draws { seed, stage, keys: &ks }, bi, xs, ys);
             }
             PositionsRecipe::Sersic { seed_hex, stage, keys, offset, .. } | PositionsRecipe::Grid { seed_hex, stage, keys, offset, .. } => {
                 let seed = Seed::parse(seed_hex, "/recipe/seed")?;

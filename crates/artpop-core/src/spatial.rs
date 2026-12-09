@@ -65,6 +65,8 @@ pub enum Model {
     Sersic { x0: f64, y0: f64, amplitude: f64, r_eff: f64, n: f64, ellip: f64, theta: f64 },
     /// ArtPop `Plummer2D`: `A / (1 + (r/a)^2)^2`.
     Plummer { x0: f64, y0: f64, amplitude: f64, scale_radius: f64 },
+    /// Empirical King (1962) profile normalized to `amplitude` at `r = 0`, zero for `r >= tidal_radius`.
+    King { x0: f64, y0: f64, amplitude: f64, core_radius: f64, tidal_radius: f64, ellip: f64, theta: f64 },
     /// Constant surface brightness.
     Constant { amplitude: f64 },
     /// Astropy `Ring2D`: amplitude for `r_in <= r <= r_in + width`.
@@ -102,6 +104,17 @@ enum PreparedKind {
         y0: f64,
         amplitude: f64,
         inv_a2: f64,
+    },
+    King {
+        x0: f64,
+        y0: f64,
+        scale: f64,
+        inv_sqrt_1_xt: f64,
+        xt: f64,
+        c_r: f64,
+        s_r: f64,
+        neg_s_b: f64,
+        c_b: f64,
     },
     Constant {
         amplitude: f64,
@@ -154,6 +167,17 @@ impl Model {
             Model::Plummer { x0, y0, amplitude, scale_radius } => {
                 finite(&[("x0", *x0), ("y0", *y0), ("amplitude", *amplitude)])?;
                 crate::error::require_positive(*scale_radius, &format!("{path}/scale_radius"), "Scale radius")?;
+            }
+            Model::King { x0, y0, amplitude, core_radius, tidal_radius, ellip, theta } => {
+                finite(&[("x0", *x0), ("y0", *y0), ("amplitude", *amplitude), ("core_radius", *core_radius), ("tidal_radius", *tidal_radius), ("ellip", *ellip), ("theta", *theta)])?;
+                crate::error::require_positive(*core_radius, &format!("{path}/core_radius"), "King core radius")?;
+                crate::error::require_positive(*tidal_radius, &format!("{path}/tidal_radius"), "King tidal radius")?;
+                if *tidal_radius <= *core_radius {
+                    return Err(Error::invalid(&format!("{path}/tidal_radius"), "King tidal_radius must exceed core_radius."));
+                }
+                if !(0.0..1.0).contains(ellip) {
+                    return Err(Error::invalid(&format!("{path}/ellip"), "Ellipticity must satisfy 0 <= ellip < 1."));
+                }
             }
             Model::Constant { amplitude } => finite(&[("amplitude", *amplitude)])?,
             Model::Ring { x0, y0, amplitude, r_in, width } => {
@@ -208,6 +232,20 @@ impl Model {
             Model::Plummer { x0, y0, amplitude, scale_radius } => {
                 (PreparedKind::Plummer { x0, y0, amplitude, inv_a2: 1.0 / (scale_radius * scale_radius) }, Vec::new())
             }
+            Model::King { x0, y0, amplitude, core_radius, tidal_radius, ellip, theta } => {
+                let (s, c) = theta.sin_cos();
+                let inv_r = 1.0 / core_radius;
+                let inv_b = 1.0 / ((1.0 - ellip) * core_radius);
+                let ratio = tidal_radius / core_radius;
+                let xt = ratio * ratio;
+                let inv_sqrt_1_xt = 1.0 / (1.0 + xt).sqrt();
+                let norm0 = 1.0 - inv_sqrt_1_xt;
+                let scale = amplitude / (norm0 * norm0);
+                (
+                    PreparedKind::King { x0, y0, scale, inv_sqrt_1_xt, xt, c_r: c * inv_r, s_r: s * inv_r, neg_s_b: -s * inv_b, c_b: c * inv_b },
+                    Vec::new(),
+                )
+            }
             Model::Constant { amplitude } => (PreparedKind::Constant { amplitude }, Vec::new()),
             Model::Ring { x0, y0, amplitude, r_in, width } => {
                 let r_out = r_in + width;
@@ -230,6 +268,7 @@ impl Model {
         match &mut m {
             Model::Sersic { amplitude, .. }
             | Model::Plummer { amplitude, .. }
+            | Model::King { amplitude, .. }
             | Model::Constant { amplitude }
             | Model::Ring { amplitude, .. }
             | Model::Gaussian { amplitude, .. } => *amplitude *= factor,
@@ -271,6 +310,19 @@ impl PreparedModel<'_> {
                 let dy = y - y0;
                 let d = 1.0 + (dx * dx + dy * dy) * inv_a2;
                 amplitude / (d * d)
+            }
+            PreparedKind::King { x0, y0, scale, inv_sqrt_1_xt, xt, c_r, s_r, neg_s_b, c_b } => {
+                let dx = x - x0;
+                let dy = y - y0;
+                let u = dx.mul_add(c_r, dy * s_r);
+                let v = dx.mul_add(neg_s_b, dy * c_b);
+                let x2 = u.mul_add(u, v * v);
+                if x2 >= xt {
+                    0.0
+                } else {
+                    let t = 1.0 / (1.0 + x2).sqrt() - inv_sqrt_1_xt;
+                    scale * t * t
+                }
             }
             PreparedKind::Constant { amplitude } => amplitude,
             PreparedKind::Ring { x0, y0, amplitude, r_in2, r_out2 } => {
@@ -352,6 +404,23 @@ impl PreparedModel<'_> {
                     let dx = x as f64 - x0;
                     let d = dx.mul_add(dx * inv_a2, base);
                     *dst = amplitude / (d * d);
+                }
+            }
+            PreparedKind::King { x0, y0, scale, inv_sqrt_1_xt, xt, c_r, s_r, neg_s_b, c_b } => {
+                let dy = y - y0;
+                let u0 = dy * s_r - x0 * c_r;
+                let v0 = dy * c_b - x0 * neg_s_b;
+                for (x, dst) in out.iter_mut().enumerate() {
+                    let xf = x as f64;
+                    let u = xf.mul_add(c_r, u0);
+                    let v = xf.mul_add(neg_s_b, v0);
+                    let x2 = u.mul_add(u, v * v);
+                    *dst = if x2 >= xt {
+                        0.0
+                    } else {
+                        let t = 1.0 / (1.0 + x2).sqrt() - inv_sqrt_1_xt;
+                        scale * t * t
+                    };
                 }
             }
             PreparedKind::Constant { amplitude } => out.fill(amplitude),
@@ -779,6 +848,120 @@ pub fn sample_plummer_block(scale_radius_pix: f64, image: (usize, usize), offset
     fill_plummer(&mut st, scale_radius_pix, cx + offset.0, cy + offset.1, xs, ys);
 }
 
+/// Exact King (1962) Eq. (18) cumulative integral `F(x)` for `x = (r/r_c)^2 <= x_t = (r_t/r_c)^2`.
+#[inline]
+fn king_cdf_unnorm(x: f64, xt: f64, inv_sqrt_1_xt: f64) -> f64 {
+    (1.0 + x).ln() - 4.0 * ((1.0 + x).sqrt() - 1.0) * inv_sqrt_1_xt + x / (1.0 + xt)
+}
+
+/// Effective area factor of an elliptical King (1962) profile normalized to unit
+/// central surface brightness: `total_flux = amplitude * king_effective_area(...)`.
+pub fn king_effective_area(core_radius: f64, tidal_radius: f64, ellip: f64) -> f64 {
+    let ratio = tidal_radius / core_radius;
+    let xt = ratio * ratio;
+    let inv_sqrt_1_xt = 1.0 / (1.0 + xt).sqrt();
+    let norm0 = 1.0 - inv_sqrt_1_xt;
+    std::f64::consts::PI * core_radius * core_radius * (1.0 - ellip) * king_cdf_unnorm(xt, xt, inv_sqrt_1_xt) / (norm0 * norm0)
+}
+
+/// Invert `F(x) = u * F(xt)` for `x in [0, xt]` using a small log-spaced bracket
+/// table + bracketed Newton/bisection to ~1e-13 accuracy.
+#[inline]
+fn king_invert_x(u: f64, xt: f64, inv_sqrt_1_xt: f64, f_tot: f64) -> f64 {
+    let target = u * f_tot;
+    if target <= 0.0 {
+        return 0.0;
+    }
+    if target >= f_tot {
+        return xt;
+    }
+    // Initial guess via log-bisection in `s = ln(1 + x) in [0, ln(1 + xt)]`.
+    let mut lo = 0.0f64;
+    let mut hi = (1.0 + xt).ln();
+    for _ in 0..10 {
+        let mid = 0.5 * (lo + hi);
+        let x = mid.exp_m1();
+        if king_cdf_unnorm(x, xt, inv_sqrt_1_xt) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut x_lo = lo.exp_m1();
+    let mut x_hi = hi.exp_m1().min(xt);
+    let mut x = 0.5 * (x_lo + x_hi);
+    for _ in 0..8 {
+        let f = king_cdf_unnorm(x, xt, inv_sqrt_1_xt) - target;
+        if f.abs() <= 1e-13 * f_tot {
+            break;
+        }
+        if f < 0.0 {
+            x_lo = x;
+        } else {
+            x_hi = x;
+        }
+        let t = 1.0 / (1.0 + x).sqrt() - inv_sqrt_1_xt;
+        let df = t * t;
+        let cand = if df > 1e-30 { x - f / df } else { 0.5 * (x_lo + x_hi) };
+        x = if cand > x_lo && cand < x_hi { cand } else { 0.5 * (x_lo + x_hi) };
+    }
+    x
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fill_king(st: &mut crate::rng::Stream, rc: f64, rt: f64, ellip: f64, theta_rad: f64, ox: f64, oy: f64, bx: &mut [f64], by: &mut [f64]) {
+    let ratio = rt / rc;
+    let xt = ratio * ratio;
+    let inv_sqrt_1_xt = 1.0 / (1.0 + xt).sqrt();
+    let f_tot = king_cdf_unnorm(xt, xt, inv_sqrt_1_xt);
+    let q = 1.0 - ellip;
+    let (sin_t, cos_t) = theta_rad.sin_cos();
+    for (x, y) in bx.iter_mut().zip(by.iter_mut()) {
+        let u = st.uniform();
+        let x2 = king_invert_x(u, xt, inv_sqrt_1_xt, f_tot);
+        let r = rc * x2.sqrt();
+        let phi = st.uniform_range(0.0, std::f64::consts::TAU);
+        let (sin_p, cos_p) = phi.sin_cos();
+        let x0 = r * cos_p;
+        let y0 = r * sin_p * q;
+        *x = x0 * cos_t - y0 * sin_t + ox;
+        *y = x0 * sin_t + y0 * cos_t + oy;
+    }
+}
+
+/// Exact continuous 2D empirical King (1962) sampling with optional ellipticity and rotation.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_king(count: usize, core_radius_pix: f64, tidal_radius_pix: f64, ellip: f64, theta_rad: f64, image: (usize, usize), offset: (f64, f64), coords: Coordinates, policy: OutsidePolicy, draws: Draws) -> Result<Positions> {
+    crate::error::require_positive(core_radius_pix, "/core_radius", "King core radius")?;
+    crate::error::require_positive(tidal_radius_pix, "/tidal_radius", "King tidal radius")?;
+    if tidal_radius_pix <= core_radius_pix {
+        return Err(Error::invalid("/tidal_radius", "King tidal_radius must exceed core_radius."));
+    }
+    if !(0.0..1.0).contains(&ellip) {
+        return Err(Error::invalid("/ellipticity", "Ellipticity must satisfy 0 <= ellipticity < 1."));
+    }
+    let (cx, cy) = coords.model_center(image.0, image.1);
+    let (ox, oy) = (cx + offset.0, cy + offset.1);
+    let (mut xs, mut ys) = (mem::zeroed_f64(count), mem::zeroed_f64(count));
+    par_blocks2(draws.seed, draws.stage, draws.keys, &mut xs, &mut ys, |st, bx, by| {
+        fill_king(st, core_radius_pix, tidal_radius_pix, ellip, theta_rad, ox, oy, bx, by);
+    });
+    apply_outside(xs, ys, coords, image.0, image.1, policy)
+}
+
+/// Draw one logical block `block_idx` of King positions into `xs`/`ys`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_king_block(core_radius_pix: f64, tidal_radius_pix: f64, ellip: f64, theta_rad: f64, image: (usize, usize), offset: (f64, f64), coords: Coordinates, draws: Draws, block_idx: usize, xs: &mut [f64], ys: &mut [f64]) {
+    let (cx, cy) = coords.model_center(image.0, image.1);
+    let block = format!("block{block_idx}");
+    let mut all: Vec<&str> = Vec::with_capacity(draws.keys.len() + 1);
+    all.extend_from_slice(draws.keys);
+    all.push(&block);
+    let mut st = draws.seed.stream(draws.stage, &all);
+    fill_king(&mut st, core_radius_pix, tidal_radius_pix, ellip, theta_rad, cx + offset.0, cy + offset.1, xs, ys);
+}
+
 /// Draw one logical block `block_idx` of uniform positions into `xs`/`ys`.
 pub fn sample_uniform_block(image: (usize, usize), coords: Coordinates, draws: Draws, block_idx: usize, xs: &mut [f64], ys: &mut [f64]) {
     let (x0, x1) = coords.frame(image.0);
@@ -912,5 +1095,33 @@ mod tests {
             let want = cdf.partition_point(|c| *c <= t).min(last_positive);
             assert_eq!(got, want);
         }
+    }
+
+    #[test]
+    fn king_model_integral_and_sampling() {
+        let (rc, rt, ellip, theta) = (5.0, 50.0, 0.2, 0.4);
+        let m = Model::King { x0: 60.0, y0: 60.0, amplitude: 3.0, core_radius: rc, tidal_radius: rt, ellip, theta };
+        let prep = m.prepare().unwrap();
+        assert!((prep.eval(60.0, 60.0) - 3.0).abs() < 1e-12);
+        assert_eq!(prep.eval(60.0 + rt + 1.0, 60.0), 0.0);
+        // eval_row matches eval across the full row.
+        let mut row = vec![0.0; 121];
+        prep.eval_row(47.0, &mut row);
+        for (x, &v) in row.iter().enumerate() {
+            assert!((v - prep.eval(x as f64, 47.0)).abs() <= 1e-13);
+        }
+        // Numerical 2D integral matches exact King (1962) analytic effective area.
+        let g = WeightGrid::from_model(&m, 121, 121, 1_000_000).unwrap();
+        let analytic = 3.0 * king_effective_area(rc, rt, ellip);
+        assert!(((g.total - analytic) / analytic).abs() < 5e-3, "num={} analytic={}", g.total, analytic);
+        // Continuous sampling respects tidal cutoff and recovers radial distribution.
+        let pos = sample_king(50_000, rc, rt, 0.0, 0.0, (121, 121), (0.0, 0.0), Coordinates::PixelCentersV1, OutsidePolicy::RetainMarked, Draws { seed: Seed(13), stage: "k", keys: &[] }).unwrap();
+        let mut rs: Vec<f64> = pos.x.iter().zip(&pos.y).map(|(x, y)| (*x - 60.0).hypot(*y - 60.0)).collect();
+        assert!(rs.iter().all(|&r| r <= rt + 1e-9));
+        rs.sort_by(f64::total_cmp);
+        let r_half = rs[rs.len() / 2];
+        let xt = (rt / rc) * (rt / rc);
+        let expected_r_half = rc * king_invert_x(0.5, xt, 1.0 / (1.0 + xt).sqrt(), king_cdf_unnorm(xt, xt, 1.0 / (1.0 + xt).sqrt())).sqrt();
+        assert!((r_half - expected_r_half).abs() < 0.15, "r_half={r_half} expected={expected_r_half}");
     }
 }

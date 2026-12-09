@@ -1,0 +1,48 @@
+---
+name: artpop-operator
+description: Operate artpop-rust cleanly over MCP or CLI to synthesize stellar populations, build spatial sources (King, Plummer, Sersic, uniform, grids, inline stars), convolve with analytic or empirical PSFs, and render calibrated FITS and HDR RGB PNGs. Use whenever running astronomical image simulations with artpop-rust.
+---
+
+# Operating `artpop-rust` (CLI & MCP)
+
+`artpop-rust` exposes 69 typed scientific operations over one registry served identically by CLI (`artpop-rust <domain> <action>`) and MCP (`artpop_<domain>_<action>`).
+
+## 1. Setup & Discovery
+
+- **MCP server (lean agent profile):**
+  ```bash
+  artpop-rust mcp config --profile core --artifact-dir ./artifacts --data-dir ./models
+  ```
+  `--profile core` advertises the 21 high-level workflow tools (any of the 69 operations remains directly callable). `--allow-path` defaults to the current directory in `mcp config`.
+- **Inspect schemas & examples before guessing field names:**
+  - MCP: `artpop_system_schema` (`{"operation": "simulate.run"}`) or read resource `artpop://schemas/{operation}/1`.
+  - CLI: `artpop-rust <domain> <action> --help` or `artpop-rust example <operation>`.
+- **Warm multi-step CLI sessions:** Prefer `artpop-rust --ephemeral batch --input -` (one warm process with in-memory LRU cache, JSONL in/out) or `--get /result/<field>` for scripting.
+
+## 2. Core Contract Rules
+
+- **Seeds:** Every stochastic operation requires `execution.seed`. Accepted forms everywhere (CLI and MCP):
+  - integer: `{"execution": {"seed": 42}}`
+  - hex: `"0x2a"` or 16 lowercase hex digits `"000000000000002a"`
+  - fresh logged seed: `"random"` (resolved 16-hex seed is recorded in `resolved_request` and `provenance`)
+- **Content-addressed artifacts:** Producing operations return `sha256:...` IDs cached in memory; files are only written by `artifact.export` or `simulate.run` (`outputs.directory`).
+- **Inline visual feedback:** In MCP, `artpop_image_preview` and `artpop_image_rgb` automatically attach an inline `image/png` block (automatically re-rendered at a compact size if the full artifact PNG exceeds 512 KiB, while keeping the full PNG in the store).
+
+## 3. Fast Workflow Selection
+
+1. **Single stellar population + multi-band mock image (analytic or per-band empirical PSFs):**
+   Use **`simulate.run`** (`artpop_simulate_run`) in a single call. It performs fused multi-band deposition in O(1) RAM without persisting intermediate star catalogs:
+   - Pass a shared `psf` (analytic `kind: "moffat"|"gaussian"` OR `{"artifact_id": "sha256:..."}`) and/or per-band `observations[i].psf` overrides for wavelength-dependent space-telescope PSFs.
+   - Set `render.boundary: "fill"` whenever bright stars have extended diffraction spikes (default `"wrap"` wraps spikes across opposite image edges).
+   - Set `render.output_zpt` to match physical surface-brightness units when needed (e.g. `25.27` for `MJy/sr` at `0.11"/px`, `22.26` for `MJy/sr` at `0.44"/px`).
+2. **Multi-source sky scenes (cluster + background galaxies + bright foreground stars):**
+   - Build each component via `source.build` (`population` + `spatial_model`, `catalog` CSV, or `inline_stars` for a few bright foreground stars without temp CSVs).
+   - Combine same-geometry sources with `source.compose`, or observe specialized components separately (e.g. a bright foreground star with a large extended spider-spike PSF via `observe.ideal`) and add calibrated planes with `image.combine`.
+3. **Effective-area filter calibration:**
+   Import observatory effective-area tables (in m²) via `filters.import` with `transmission_kind: "effective_area_m2"`, then reference that catalog in `instrument: {"kind": "filter_curves", "catalog": {"artifact_id": ...}}` — `artpop-rust` automatically computes and uses exact `synphot`-equivalent AB zero points.
+
+## 4. Common Pitfalls
+
+- **`FilePolicy::Roots` in MCP:** If an import/export path is rejected, check the error's `details.allowed_roots` and restart `mcp serve` with `--allow-path <DIR>`.
+- **MIST datasets are never downloaded implicitly:** Check `data.list` first, then register a local copy (`data.import`) or download explicitly (`data.fetch`).
+- **Don't skip visual QA:** Always call `image.preview` or `image.rgb` after observing and inspect the returned image before exporting final deliverables.

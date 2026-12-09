@@ -313,6 +313,9 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
     for (si, sys) in req.photometric_systems.iter().enumerate() {
         let p = format!("/photometric_systems/{si}");
         let system = cat.canonical_system(sys).ok_or_else(|| Error::invalid(&p, format!("Unknown photometric system '{sys}'.")).with_details(json!({ "available": cat.systems })))?.to_string();
+        if sys.to_ascii_lowercase().starts_with("roman") {
+            ctx.warn("ROMAN_WFIRST_ALIAS", "Mapped 'Roman' to MIST v1.2 'WFIRST' (May 2018 preliminary 7-band set: R062, Z087, Y106, J129, W146, H158, F184; excludes F213).");
+        }
         let manifest = data::load_manifest(ctx, &req.data_dir, req.rotation, &system, &p)?;
         ctx.note_data(manifest.manifest_id.clone());
         let read_block = |feh: f64| -> Result<(mist::Header, mist::Block)> {

@@ -160,6 +160,7 @@ fn build() -> Vec<OperationDef> {
         op!("spatial.sample", spatial::SampleRequest, spatial::sample, PRODUCE, true, "moderate", "Sample positions from a grid, Sérsic, Plummer, or uniform distribution with offsets and outside policy."),
         op!("psf.build", psf::BuildRequest, psf::build, PRODUCE, false, "light", "Gaussian or Moffat PSF with center, linear_interp, oversample, or integrate discretization."),
         op!("psf.import", psf::ImportRequest, psf::import, PRODUCE, false, "light", "Import an empirical PSF from FITS, an image artifact, or inline values."),
+        op!("psf.transform", psf::TransformRequest, psf::transform, PRODUCE, false, "light", "Blur (explicit sigma or solved target FWHM), integer-bin, crop, and renormalize an empirical PSF."),
         op!("imager.inspect", imager::InspectRequest, imager::inspect, QUERY, false, "light", "Validate an instrument description and report bands, aperture area, and calibration mode."),
         op!("imager.convert", imager::ConvertRequest, imager::convert, QUERY, false, "light", "Convert magnitudes to counts, sky brightness to counts per pixel, or report calibration factors."),
         op!("image.histogram", image::HistogramRequest, image::histogram, PRODUCE, false, "moderate", "Accumulate stars into a weighted image (pixel-centers-v1 or artpop-0.1.2 bins) with diagnostics."),

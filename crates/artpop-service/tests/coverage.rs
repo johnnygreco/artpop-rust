@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 fn discovery_schema_estimate_and_citations() {
     let e = Env::new("discovery");
     let caps = e.ok("system.capabilities", json!({}));
-    assert_eq!(caps["result"]["operation_count"], 68);
+    assert_eq!(caps["result"]["operation_count"], 69);
     assert_eq!(caps["result"]["filters"]["filter_count"], 164);
     assert!(caps["result"]["native_libraries"]["cfitsio"].as_str().unwrap().len() > 2);
     let only = e.ok("system.capabilities", json!({ "domain": "imf" }));
@@ -162,4 +162,98 @@ fn simulate_run_end_to_end() {
     // Same request => same artifacts (deterministic replay, overwrite disabled for files).
     let kinds: Vec<Value> = r["artifacts"].as_array().unwrap().iter().map(|a| a["kind"].clone()).collect();
     assert!(kinds.contains(&json!("population")) && kinds.contains(&json!("observation")) && kinds.contains(&json!("preview")));
+}
+
+#[test]
+fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb() {
+    let e = Env::new("roman-upgrades");
+    let iso = e.fixture_isochrone();
+
+    // 1. Effective-area filter curves yield exact synphot AB zero points automatically.
+    let fcat = e.ok(
+        "filters.import",
+        json!({
+            "magnitude_system": "AB",
+            "curves": [
+                { "name": "LSST_g", "wavelength": [0.40, 0.50, 0.60], "transmission": [0.0, 2.5, 0.0], "wavelength_unit": "um", "transmission_kind": "effective_area_m2" },
+                { "name": "LSST_r", "wavelength": [0.55, 0.65, 0.75], "transmission": [0.0, 2.5, 0.0], "wavelength_unit": "um", "transmission_kind": "effective_area_m2" },
+                { "name": "LSST_i", "wavelength": [0.70, 0.80, 0.90], "transmission": [0.0, 2.5, 0.0], "wavelength_unit": "um", "transmission_kind": "effective_area_m2" }
+            ]
+        }),
+    );
+    let fcat_id = id(&fcat, "catalog_artifact_id");
+    assert!(fcat["result"]["filters"][0]["ab_zero_point"].as_f64().unwrap() > 24.0);
+    let insp = e.ok("imager.inspect", json!({ "instrument": { "kind": "filter_curves", "catalog": { "artifact_id": fcat_id }, "read_noise_electrons": 5.6 } }));
+    assert_eq!(insp["result"]["calibration_mode"], "instrumental_zero_point");
+
+    // 2. Build sharp oversampled PSF and broaden/bin it via psf.transform to hit target FWHM.
+    let p_sharp = id(&e.ok("psf.build", json!({ "kind": "gaussian", "fwhm": { "value": 1.6, "unit": "pixel" }, "width": 65, "height": 65 })), "psf_artifact_id");
+    let p_blue = e.ok("psf.transform", json!({ "psf": { "artifact_id": p_sharp }, "target_fwhm_pixels": 2.4, "bin_factor": 4, "crop_size": [15, 15] }));
+    assert!((p_blue["result"]["measured_fwhm_pixels"].as_f64().unwrap() - 2.4).abs() < 0.05);
+    let p_blue_id = id(&p_blue, "psf_artifact_id");
+    let p_red_id = id(&e.ok("psf.transform", json!({ "psf": { "artifact_id": p_sharp }, "target_fwhm_pixels": 1.8, "bin_factor": 4, "crop_size": [15, 15] })), "psf_artifact_id");
+
+    // 3. Inline stars source (no CSV required) + ergonomic integer and "random" seeds.
+    let fg = e.ok(
+        "source.build",
+        json!({
+            "inline_stars": { "stars": [{ "x": 30.0, "y": 40.0, "mags": { "LSST_g": 18.0, "LSST_r": 17.5, "LSST_i": 17.0 } }] },
+            "geometry": { "width": 101, "height": 101, "pixel_scale_arcsec": 0.11 }
+        }),
+    );
+    assert_eq!(fg["result"]["num_stars"], 1);
+
+    let rnd_pop = e.ok(
+        "population.build",
+        json!({
+            "isochrone": { "artifact_id": iso },
+            "normalization": { "kind": "count", "value": 500 },
+            "execution": { "seed": "random" }
+        }),
+    );
+    assert_eq!(rnd_pop["provenance"]["seed"].as_str().unwrap().len(), 16);
+
+    // 4. simulate.run with native King profile, integer seed, filter_curves effective-area calibration,
+    //    and per-band empirical PSF overrides!
+    let sim = e.ok(
+        "simulate.run",
+        json!({
+            "population": { "isochrone": { "artifact_id": iso }, "normalization": { "kind": "count", "value": 5000 }, "distance": { "value": 10, "unit": "kpc" } },
+            "source": {
+                "spatial_model": { "kind": "king", "core_radius": { "value": 2.0, "unit": "arcsec" }, "concentration": 1.2, "ellipticity": 0.1, "theta": { "value": 30, "unit": "deg" } },
+                "geometry": { "width": 101, "height": 101, "pixel_scale_arcsec": 0.11 }
+            },
+            "psf": { "artifact_id": p_blue_id },
+            "instrument": { "kind": "filter_curves", "catalog": { "artifact_id": fcat_id }, "read_noise_electrons": 5.6 },
+            "observations": [
+                { "bandpass": "LSST_g", "exposure_s": 300, "sky_sb_mag_arcsec2": 22.0 },
+                { "bandpass": "LSST_r", "exposure_s": 300, "sky_sb_mag_arcsec2": 21.5 },
+                { "bandpass": "LSST_i", "exposure_s": 300, "sky_sb_mag_arcsec2": 21.0, "psf": { "artifact_id": p_red_id } }
+            ],
+            "render": { "kind": "artificial", "boundary": "fill", "output_zpt": 25.27 },
+            "execution": { "seed": 42 }
+        }),
+    );
+    let obs = sim["result"]["stages"]["observations"].as_array().unwrap();
+    assert_eq!(obs.len(), 3);
+    assert_eq!(sim["provenance"]["seed"], "000000000000002a");
+
+    // 5. HDR/white-balanced image.rgb with region WB, highlight rolloff, chroma smoothing, neutral shadows, and core desat.
+    let rgb = e.ok(
+        "image.rgb",
+        json!({
+            "red": { "artifact_id": obs[2]["observation_artifact_id"] },
+            "green": { "artifact_id": obs[1]["observation_artifact_id"] },
+            "blue": { "artifact_id": obs[0]["observation_artifact_id"] },
+            "q": 10.0,
+            "stretch": 15.0,
+            "white_balance": { "kind": "region", "x": 50.0, "y": 50.0, "radius": 15.0 },
+            "hdr_highlight_rolloff": 0.70,
+            "chroma_sigma": 0.6,
+            "saturation": 1.25,
+            "neutral_shadows": 0.16,
+            "desaturate_cores": 0.88
+        }),
+    );
+    assert_eq!(rgb["result"]["width"], 101);
 }

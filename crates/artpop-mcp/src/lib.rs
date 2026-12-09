@@ -31,14 +31,54 @@ use std::sync::{Arc, OnceLock};
 /// Maximum PNG size in bytes returned inline as an image block on `image.preview` / `image.rgb`.
 const MAX_INLINE_PREVIEW_BYTES: usize = 512 * 1024;
 
+/// Tool surface advertised by `tools/list`.
+/// - `Full` exposes every registered operation (default).
+/// - `Core` exposes a curated ~19-tool subset for lean agent context windows;
+///   any operation can still be called directly if referenced by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpProfile {
+    #[default]
+    Full,
+    Core,
+}
+
+pub const CORE_OPERATIONS: &[&str] = &[
+    "system.capabilities",
+    "system.schema",
+    "data.list",
+    "data.fetch",
+    "data.import",
+    "filters.list",
+    "filters.import",
+    "isochrone.import",
+    "isochrone.mist",
+    "population.build",
+    "population.photometry",
+    "source.build",
+    "source.compose",
+    "psf.build",
+    "psf.import",
+    "psf.transform",
+    "observe.artificial",
+    "simulate.run",
+    "image.preview",
+    "image.rgb",
+    "artifact.export",
+];
+
 #[derive(Clone)]
 pub struct ArtpopMcp {
     svc: Arc<Service>,
+    profile: McpProfile,
 }
 
 impl ArtpopMcp {
     pub fn new(svc: Service) -> ArtpopMcp {
-        ArtpopMcp { svc: Arc::new(svc) }
+        ArtpopMcp { svc: Arc::new(svc), profile: McpProfile::Full }
+    }
+
+    pub fn with_profile(svc: Service, profile: McpProfile) -> ArtpopMcp {
+        ArtpopMcp { svc: Arc::new(svc), profile }
     }
 }
 
@@ -75,6 +115,17 @@ fn cached_tools() -> &'static [Tool] {
     TOOLS.get_or_init(|| registry::all().iter().map(tool_for).collect())
 }
 
+fn cached_core_tools() -> &'static [Tool] {
+    static CORE: OnceLock<Vec<Tool>> = OnceLock::new();
+    CORE.get_or_init(|| {
+        registry::all()
+            .iter()
+            .filter(|d| CORE_OPERATIONS.contains(&d.id))
+            .map(tool_for)
+            .collect()
+    })
+}
+
 fn cached_prompts() -> Vec<Prompt> {
     vec![
         Prompt::new(
@@ -109,9 +160,19 @@ fn cached_prompts() -> Vec<Prompt> {
         Prompt::new(
             "setup_mist_data",
             Some("Check registered MIST v1.2 isochrone grids and register a local grid or fetch a verified archive."),
-            Some(vec![PromptArgument::new("photometric_system").with_description("Photometric system, e.g. LSST, HSC, ACS_WFC, JWST_NIRCam (default: LSST).")]),
+            Some(vec![PromptArgument::new("photometric_system").with_description("Photometric system, e.g. LSST, HSC, WFIRST, HST_WFC3, JWST (default: LSST).")]),
         )
         .with_title("Set up MIST isochrone data"),
+        Prompt::new(
+            "simulate_roman_cluster",
+            Some("Simulate a realistic Roman Space Telescope WFI globular cluster (King profile, empirical PSFs, coadd calibration, HDR RGB)."),
+            Some(vec![
+                PromptArgument::new("distance_kpc").with_description("Cluster distance in kpc (default: 7.2 for M13)."),
+                PromptArgument::new("mass_msun").with_description("Current stellar mass in Msun (default: 500000)."),
+                PromptArgument::new("bands").with_description("Blue,Green,Red Roman filters (default: F062,F106,F184)."),
+            ]),
+        )
+        .with_title("Simulate a Roman WFI globular cluster"),
     ]
 }
 
@@ -168,6 +229,19 @@ fn render_prompt(name: &str, args: &serde_json::Map<String, Value>) -> Result<Ge
             );
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("MIST v1.2 dataset setup workflow"))
         }
+        "simulate_roman_cluster" => {
+            let dist = arg("distance_kpc", "7.2");
+            let mass = arg("mass_msun", "500000");
+            let bands = arg("bands", "F062,F106,F184");
+            let text = format!(
+                "Simulate a Roman Space Telescope WFI globular cluster ({mass} Msun at {dist} kpc in [{bands}]) with artpop-rust:\n\
+                 1. Fetch/load MIST v1.2 WFIRST/Roman isochrones (`artpop_data_fetch` with `photometric_system: \"WFIRST\"` or import an EHB-adjusted Roman AB CSV via `artpop_isochrone_import`).\n\
+                 2. Import per-band NASA GSFC WFI PSFs (`artpop_psf_import` with `extname: \"DET_SAMP\"` or `\"OVERSAMP\"`) and optionally apply detector/drizzle blur via `artpop_psf_transform` (`target_fwhm_pixels` + `bin_factor`).\n\
+                 3. Run `artpop_simulate_run` with `spatial_model: {{\"kind\": \"king\", \"core_radius\": {{\"value\": 0.56, \"unit\": \"arcmin\"}}, \"concentration\": 1.53}}` (or `plummer`), `pixel_scale_arcsec: 0.11`, `boundary: \"fill\"`, per-band empirical `observations[i].psf`, and Roman WFI02 AB zero points (`instrument.kind: \"instrumental\"`) with `execution: {{\"seed\": 42}}`.\n\
+                 4. Render an HDR color image with `artpop_image_rgb` using `white_balance: {{\"kind\": \"region\", ...}}`, `chroma_sigma: 0.6`, `neutral_shadows: 0.16`, and `hdr_highlight_rolloff: 0.35`."
+            );
+            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("Guided Roman WFI globular cluster simulation workflow"))
+        }
         other => Err(McpError::invalid_params(format!("Unknown prompt '{other}'."), None)),
     }
 }
@@ -202,8 +276,8 @@ impl ServerHandler for ArtpopMcp {
             .with_server_info(Implementation::new("artpop-rust", artpop_core::ENGINE_VERSION).with_title("artpop-rust stellar population and image simulator"))
             .with_instructions(
                 "High-performance scientific tools for artificial stellar populations and mock astronomical images (Rust port of ArtPop 0.1.2). \
-                 For end-to-end galaxy simulations prefer `artpop_simulate_run` (single fused pass across all bands, zero intermediate disk overhead). \
-                 `schema_version` defaults to \"1\" if omitted; stochastic tools require `execution.seed` (16 lowercase hex digits, e.g. \"000000000000002a\"). \
+                 For end-to-end galaxy or star-cluster simulations prefer `artpop_simulate_run` (supports per-band empirical PSFs and fused multi-band deposition). \
+                 `schema_version` defaults to \"1\" if omitted; stochastic tools require `execution.seed` (integer like 42, \"0x2a\", 16 hex digits, or \"random\"). \
                  Producing tools return content-addressed artifact IDs (`sha256:...`) cached in memory for instant reuse across calls; \
                  export files with `artpop_artifact_export`. `artpop_image_preview` and `artpop_image_rgb` return inline PNG images. \
                  Call `artpop_system_schema` for full JSON Schemas & runnable examples, or browse the built-in MCP prompts (`prompts/list`).",
@@ -211,7 +285,11 @@ impl ServerHandler for ArtpopMcp {
     }
 
     async fn list_tools(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(cached_tools().to_vec()))
+        let tools = match self.profile {
+            McpProfile::Full => cached_tools().to_vec(),
+            McpProfile::Core => cached_core_tools().to_vec(),
+        };
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn list_prompts(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListPromptsResult, McpError> {
@@ -233,15 +311,44 @@ impl ServerHandler for ArtpopMcp {
         let svc = self.svc.clone();
         let id = def.id;
         let (env, inline_png) = tokio::task::spawn_blocking(move || {
-            let env = svc.execute(id, args);
+            let env = svc.execute(id, args.clone());
             let png = if env.status == "completed" && matches!(id, "image.preview" | "image.rgb") {
-                env.result
+                let direct = env
+                    .result
                     .as_ref()
                     .and_then(|r| r.get("preview_artifact_id"))
                     .and_then(Value::as_str)
                     .and_then(|pid| svc.store.load(pid, "/result/preview_artifact_id", &["preview"]).ok())
-                    .and_then(|l| l.bytes("png").ok())
-                    .filter(|b| b.len() <= MAX_INLINE_PREVIEW_BYTES)
+                    .and_then(|l| l.bytes("png").ok());
+                match direct {
+                    Some(b) if b.len() <= MAX_INLINE_PREVIEW_BYTES => Some(b),
+                    Some(_) => {
+                        // Full PNG remains stored in the artifact; re-render a compact inline copy so agents always see it.
+                        let mut compact = None;
+                        for sz in [640usize, 512, 384, 256] {
+                            let mut small_req = args.clone();
+                            if let Value::Object(ref mut m) = small_req {
+                                m.insert("max_size".into(), json!(sz));
+                            }
+                            let small_env = svc.execute(id, small_req);
+                            if small_env.status == "completed"
+                                && let Some(bytes) = small_env
+                                    .result
+                                    .as_ref()
+                                    .and_then(|r| r.get("preview_artifact_id"))
+                                    .and_then(Value::as_str)
+                                    .and_then(|pid| svc.store.load(pid, "/result/preview_artifact_id", &["preview"]).ok())
+                                    .and_then(|l| l.bytes("png").ok())
+                                && bytes.len() <= MAX_INLINE_PREVIEW_BYTES
+                            {
+                                compact = Some(bytes);
+                                break;
+                            }
+                        }
+                        compact
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
@@ -333,7 +440,12 @@ fn read(svc: &Service, uri: &str) -> Result<ResourceContents, McpError> {
 
 /// Serve MCP over stdio until the client disconnects.
 pub async fn serve_stdio(svc: Service) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let server = ArtpopMcp::new(svc).serve(rmcp::transport::stdio()).await?;
+    serve_stdio_with_profile(svc, McpProfile::Full).await
+}
+
+/// Serve MCP over stdio with a chosen tool profile (`Full` or `Core`).
+pub async fn serve_stdio_with_profile(svc: Service, profile: McpProfile) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = ArtpopMcp::with_profile(svc, profile).serve(rmcp::transport::stdio()).await?;
     server.waiting().await?;
     Ok(())
 }

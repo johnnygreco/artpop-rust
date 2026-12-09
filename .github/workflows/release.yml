@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.2.0); defaults to current ref name'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          targets: ${{ matrix.target }}
+
+      - name: Ensure CMake is available (for vendored CFITSIO)
+        shell: bash
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            if [ "${{ runner.os }}" = "macOS" ]; then
+              brew install cmake
+            else
+              sudo apt-get update && sudo apt-get install -y cmake
+            fi
+          fi
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin artpop-rust
+
+      - name: Smoke test binary
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/artpop-rust"
+          "$BIN" --version
+          "$BIN" operations | head -n 5
+
+      - name: Package tarball and SHA-256 checksum
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.value }}"
+          TARGET="${{ matrix.target }}"
+          ARCHIVE="artpop-rust-${TAG}-${TARGET}.tar.gz"
+          STAGE="dist/artpop-rust-${TAG}-${TARGET}"
+          mkdir -p "$STAGE"
+          cp "target/${TARGET}/release/artpop-rust" "$STAGE/artpop-rust"
+          chmod 0755 "$STAGE/artpop-rust"
+          cp LICENSE LICENSE-ArtPop README.md "$STAGE/"
+          if [ -d skills ]; then
+            cp -R skills "$STAGE/skills"
+          fi
+          tar -C dist -czf "dist/${ARCHIVE}" "artpop-rust-${TAG}-${TARGET}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            else
+              shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            fi
+          )
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/artpop-rust-*.tar.gz
+            dist/artpop-rust-*.tar.gz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Assemble combined SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.value }}"
+          NOTES=$(cat <<EOF
+          ## Install \`artpop-rust\` ${TAG}
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh
+          \`\`\`
+
+          Or pin this exact release (with bundled Agent Skills):
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh -s -- --version ${TAG} --with-skills
+          \`\`\`
+
+          ### MCP Setup (Cursor, Claude Desktop, Codex, T3 Code)
+
+          \`\`\`sh
+          artpop-rust mcp config --profile core --artifact-dir ./artifacts --data-dir ./models
+          \`\`\`
+
+          ### Checksums
+          All release tarballs are verified against \`SHA256SUMS.txt\`.
+          EOF
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-artifacts/* --clobber
+          else
+            gh release create "${TAG}" release-artifacts/* \
+              --title "artpop-rust ${TAG}" \
+              --notes "${NOTES}" \
+              --generate-notes
+          fi

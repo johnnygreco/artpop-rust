@@ -151,7 +151,7 @@ async fn mcp_session_matches_cli_artifacts() {
     let info = client.peer_info().unwrap();
     assert_eq!(info.server_info.as_ref().unwrap().name, "artpop-rust");
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 68);
+    assert_eq!(tools.len(), 69);
     let t = tools.iter().find(|t| t.name == "artpop_population_build").unwrap();
     assert!(t.output_schema.is_some());
     assert_eq!(t.input_schema["additionalProperties"], json!(false));
@@ -211,7 +211,7 @@ fn mcp_protocol_revisions_negotiate() {
         ]);
         let init = msgs.iter().find(|m| m["id"] == 1).unwrap();
         assert_eq!(init["result"]["protocolVersion"], v);
-        assert_eq!(msgs.iter().find(|m| m["id"] == 2).unwrap()["result"]["tools"].as_array().unwrap().len(), 68);
+        assert_eq!(msgs.iter().find(|m| m["id"] == 2).unwrap()["result"]["tools"].as_array().unwrap().len(), 69);
     }
     let meta = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { "name": "raw", "version": "0" }, "io.modelcontextprotocol/clientCapabilities": {} });
     let msgs = run(&[
@@ -376,5 +376,61 @@ async fn mcp_prompts_auto_schema_version_and_inline_png() {
         pv.content.iter().any(|b| matches!(b, ContentBlock::Image(im) if im.mime_type == "image/png" && !im.data.is_empty())),
         "expected inline PNG ContentBlock on artpop_image_preview"
     );
+    assert!(prompts.iter().any(|p| p.name == "simulate_roman_cluster"));
+
+    // Integer seed (42) and "random" seed work directly over MCP.
+    let int_seed = client
+        .call_tool(CallToolRequestParams::new("artpop_imf_sample").with_arguments(json!({"count": 500, "execution": {"seed": 42}}).as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(int_seed.is_error, Some(false));
+    let hex_seed = client
+        .call_tool(CallToolRequestParams::new("artpop_imf_sample").with_arguments(json!({"count": 500, "execution": {"seed": "000000000000002a"}}).as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        int_seed.structured_content.unwrap()["result"]["masses_artifact_id"],
+        hex_seed.structured_content.unwrap()["result"]["masses_artifact_id"]
+    );
+    let rnd_seed = client
+        .call_tool(CallToolRequestParams::new("artpop_imf_sample").with_arguments(json!({"count": 100, "execution": {"seed": "random"}}).as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(rnd_seed.is_error, Some(false));
+    assert_eq!(rnd_seed.structured_content.unwrap()["provenance"]["seed"].as_str().unwrap().len(), 16);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_core_profile_and_config_defaults() {
+    use rmcp::ServiceExt;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
+    let d = Dir::new("mcp-core");
+    let art = d.0.join("art");
+
+    // `mcp config --profile core` prints `--profile core` and defaults `--allow-path` to cwd.
+    let cfg = Command::new(BIN).args(["--artifact-dir", art.to_str().unwrap(), "mcp", "config", "--profile", "core"]).output().unwrap();
+    assert!(cfg.status.success());
+    let cfg_val: Value = serde_json::from_slice(&cfg.stdout).unwrap();
+    let args = cfg_val["mcpServers"]["artpop"]["args"].as_array().unwrap();
+    assert!(args.contains(&json!("--profile")) && args.contains(&json!("core")));
+    assert!(args.contains(&json!("--allow-path")));
+
+    // `mcp serve --profile core` advertises the curated subset while still executing any named op.
+    let transport = TokioChildProcess::new(tokio::process::Command::new(BIN).configure(|c| {
+        c.args(["--artifact-dir", art.to_str().unwrap(), "--ephemeral", "mcp", "serve", "--profile", "core"]);
+    }))
+    .unwrap();
+    let client = ().serve(transport).await.unwrap();
+    let tools = client.list_all_tools().await.unwrap();
+    assert_eq!(tools.len(), artpop_mcp::CORE_OPERATIONS.len());
+    assert!(tools.iter().any(|t| t.name == "artpop_simulate_run"));
+    assert!(tools.iter().any(|t| t.name == "artpop_psf_transform"));
+    let non_core = client
+        .call_tool(CallToolRequestParams::new("artpop_imf_integrate").with_arguments(json!({"m_min": 0.1, "m_max": 1.0}).as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(non_core.is_error, Some(false));
     client.cancel().await.unwrap();
 }

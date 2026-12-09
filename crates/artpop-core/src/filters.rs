@@ -86,9 +86,33 @@ impl MagSystem {
     }
 }
 
+/// Canonical Roman WFI -> MIST v1.2 WFIRST filter name aliases.
+const ROMAN_FILTER_ALIASES: &[(&str, &str)] = &[
+    ("F062", "R062"),
+    ("F087", "Z087"),
+    ("F106", "Y106"),
+    ("F129", "J129"),
+    ("F146", "W146"),
+    ("F158", "H158"),
+    ("F184", "F184"),
+];
+
 impl Catalog {
+    fn resolve_filter_alias<'a>(&self, name: &'a str) -> &'a str {
+        if self.by_name.contains_key(name) {
+            return name;
+        }
+        for &(roman, wfirst) in ROMAN_FILTER_ALIASES {
+            if name.eq_ignore_ascii_case(roman) {
+                return wfirst;
+            }
+        }
+        name
+    }
+
     pub fn get(&self, name: &str) -> Option<&FilterInfo> {
-        self.by_name.get(name).map(|i| &self.filters[*i])
+        let resolved = self.resolve_filter_alias(name);
+        self.by_name.get(resolved).map(|i| &self.filters[*i])
     }
 
     pub fn system_filters(&self, system: &str) -> Option<Vec<&FilterInfo>> {
@@ -96,13 +120,29 @@ impl Catalog {
         Some(self.filters.iter().filter(|f| f.system == canonical).collect())
     }
 
-    /// Case-insensitive lookup of a photometric system name.
+    /// Case-insensitive lookup of a photometric system name (accepts `"Roman"` / `"Roman_WFI"` -> `"WFIRST"`).
     pub fn canonical_system(&self, system: &str) -> Option<&str> {
-        self.systems.iter().find(|s| s.eq_ignore_ascii_case(system)).map(|s| s.as_str())
+        if let Some(s) = self.systems.iter().find(|s| s.eq_ignore_ascii_case(system)) {
+            return Some(s.as_str());
+        }
+        if system.eq_ignore_ascii_case("roman") || system.eq_ignore_ascii_case("roman_wfi") || system.eq_ignore_ascii_case("roman-wfi") {
+            return self.systems.iter().find(|s| s.as_str() == "WFIRST").map(|s| s.as_str());
+        }
+        None
     }
 
     pub fn zeropoint(&self, filter: &str) -> Option<&ZeroPoint> {
-        self.zeropoints.get(filter)
+        if let Some(z) = self.zeropoints.get(filter) {
+            return Some(z);
+        }
+        // MIST's `zeropoints.txt` prefixes WFIRST bands as `WFIRST_R062`, while
+        // the `.iso.cmd` columns and `filters.json` omit the prefix (`R062`).
+        // Also resolve canonical Roman WFI aliases (`F062` -> `WFIRST_R062`, etc.).
+        let resolved = self.resolve_filter_alias(filter);
+        if let Some(z) = self.zeropoints.get(resolved) {
+            return Some(z);
+        }
+        self.zeropoints.get(&format!("WFIRST_{resolved}"))
     }
 
     /// Native MIST magnitude system of a filter.
@@ -228,5 +268,17 @@ mod tests {
         let p = curve.properties().unwrap();
         assert!((p.dlam_angstrom - 2000.0).abs() < 1e-9);
         assert!((p.effective_throughput - (6000.0f64 / 4000.0).ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn roman_and_wfirst_zeropoint_aliases() {
+        let c = catalog();
+        assert_eq!(c.canonical_system("Roman"), Some("WFIRST"));
+        assert_eq!(c.canonical_system("roman_wfi"), Some("WFIRST"));
+        for (roman, wfirst, expected_ab) in [("F062", "R062", 0.137095), ("F106", "Y106", 0.65378), ("F184", "F184", 1.551332)] {
+            assert_eq!(c.get(roman).unwrap().name, wfirst);
+            assert!((c.offset(wfirst, MagSystem::Vega, MagSystem::AB).unwrap() - expected_ab).abs() < 1e-12);
+            assert!((c.offset(roman, MagSystem::Vega, MagSystem::AB).unwrap() - expected_ab).abs() < 1e-12);
+        }
     }
 }

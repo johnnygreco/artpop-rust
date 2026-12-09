@@ -199,6 +199,217 @@ pub fn kernel(profile: &Profile, width: usize, height: usize, opts: &KernelOptio
     Ok((Image { width, height, data }, KernelInfo { prenormalization_sum: total, evaluations }))
 }
 
+/// Separable 1D Gaussian blur of a 2D image (zero-filled boundary).
+pub fn gaussian_blur(img: &Image, sigma_pix: f64) -> Result<Image> {
+    if !sigma_pix.is_finite() || sigma_pix < 0.0 {
+        return Err(Error::invalid("/gaussian_blur_sigma_pixels", "Gaussian blur sigma must be finite and nonnegative."));
+    }
+    if sigma_pix == 0.0 {
+        return Ok(img.clone());
+    }
+    let rad = (5.0 * sigma_pix).ceil().max(3.0) as usize;
+    let mut k1 = vec![0.0f64; 2 * rad + 1];
+    let inv_2s2 = 0.5 / (sigma_pix * sigma_pix);
+    let mut ksum = 0.0;
+    for (i, slot) in k1.iter_mut().enumerate() {
+        let d = i as f64 - rad as f64;
+        let v = (-(d * d) * inv_2s2).exp();
+        *slot = v;
+        ksum += v;
+    }
+    for v in &mut k1 {
+        *v /= ksum;
+    }
+    let (w, h) = (img.width, img.height);
+    let mut tmp = vec![0.0f64; w * h];
+    for y in 0..h {
+        let row = &img.data[y * w..(y + 1) * w];
+        let out_row = &mut tmp[y * w..(y + 1) * w];
+        for x in 0..w {
+            let mut acc = 0.0;
+            let k_start = rad.saturating_sub(x);
+            let k_end = (w - 1 + rad - x).min(2 * rad);
+            for ki in k_start..=k_end {
+                acc += row[x + ki - rad] * k1[ki];
+            }
+            out_row[x] = acc;
+        }
+    }
+    let mut out = vec![0.0f64; w * h];
+    for y in 0..h {
+        let k_start = rad.saturating_sub(y);
+        let k_end = (h - 1 + rad - y).min(2 * rad);
+        let out_row = &mut out[y * w..(y + 1) * w];
+        for ki in k_start..=k_end {
+            let wgt = k1[ki];
+            let src_row = &tmp[(y + ki - rad) * w..(y + ki - rad + 1) * w];
+            for (dst, &sv) in out_row.iter_mut().zip(src_row) {
+                *dst += sv * wgt;
+            }
+        }
+    }
+    Ok(Image { width: w, height: h, data: out })
+}
+
+/// Centered integer block-sum downsampling (`factor x factor` blocks).
+pub fn block_sum_bin(img: &Image, factor: usize) -> Result<Image> {
+    if factor == 0 {
+        return Err(Error::invalid("/bin_factor", "bin_factor must be a positive integer."));
+    }
+    if factor == 1 {
+        return Ok(img.clone());
+    }
+    let nw = img.width / factor;
+    let nh = img.height / factor;
+    if nw == 0 || nh == 0 {
+        return Err(Error::invalid("/bin_factor", format!("bin_factor={factor} exceeds PSF dimensions {}x{}.", img.width, img.height)));
+    }
+    let x0 = (img.width - nw * factor) / 2;
+    let y0 = (img.height - nh * factor) / 2;
+    let mut data = vec![0.0f64; nw * nh];
+    for j in 0..nh {
+        for i in 0..nw {
+            let mut acc = 0.0;
+            for sj in 0..factor {
+                let row = (y0 + j * factor + sj) * img.width + x0 + i * factor;
+                for si in 0..factor {
+                    acc += img.data[row + si];
+                }
+            }
+            data[j * nw + i] = acc;
+        }
+    }
+    Ok(Image { width: nw, height: nh, data })
+}
+
+/// Centered rectangular crop of a PSF kernel.
+pub fn center_crop(img: &Image, width: usize, height: usize) -> Result<Image> {
+    if width == 0 || height == 0 || width > img.width || height > img.height {
+        return Err(Error::invalid("/crop_size", format!("Crop {width}x{height} must be positive and fit inside {}x{}.", img.width, img.height)));
+    }
+    let x0 = (img.width - width) / 2;
+    let y0 = (img.height - height) / 2;
+    let mut data = vec![0.0f64; width * height];
+    for j in 0..height {
+        let src = (y0 + j) * img.width + x0;
+        data[j * width..(j + 1) * width].copy_from_slice(&img.data[src..src + width]);
+    }
+    Ok(Image { width, height, data })
+}
+
+/// Measure effective Gaussian-fit FWHM in pixels around the PSF peak (weighted
+/// nonlinear 1D fit of `A * exp(-r^2 / (2 sigma^2))` on pixels > 15% of peak).
+pub fn measure_gaussian_fwhm_pix(img: &Image) -> f64 {
+    let (w, h) = (img.width, img.height);
+    let (mut px, mut py, mut peak) = (w / 2, h / 2, f64::NEG_INFINITY);
+    for y in 0..h {
+        for x in 0..w {
+            let v = img.get(x, y);
+            if v > peak {
+                peak = v;
+                px = x;
+                py = y;
+            }
+        }
+    }
+    if !(peak > 0.0) {
+        return 0.0;
+    }
+    let rad = 8usize.min(px).min(py).min(w - 1 - px).min(h - 1 - py);
+    let mut pts = Vec::new();
+    for dy in -(rad as isize)..=(rad as isize) {
+        for dx in -(rad as isize)..=(rad as isize) {
+            let v = img.get((px as isize + dx) as usize, (py as isize + dy) as usize);
+            if v > 0.15 * peak {
+                pts.push(((dx * dx + dy * dy) as f64, v));
+            }
+        }
+    }
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let resid = |sig: f64| -> f64 {
+        let inv2s2 = 0.5 / (sig * sig);
+        let (mut yg, mut gg) = (0.0, 0.0);
+        for &(r2, y) in &pts {
+            let g = (-r2 * inv2s2).exp();
+            yg += y * g;
+            gg += g * g;
+        }
+        let a = yg / gg.max(1e-30);
+        let mut s = 0.0;
+        for &(r2, y) in &pts {
+            let g = (-r2 * inv2s2).exp();
+            s += (y - a * g) * g * r2;
+        }
+        s
+    };
+    let (mut lo, mut hi) = (0.15f64, (rad as f64).max(4.0) * 2.0);
+    let f_lo = resid(lo);
+    let f_hi = resid(hi);
+    if f_lo.signum() == f_hi.signum() {
+        // Fall back to second-moment estimate.
+        let (mut m0, mut m2) = (0.0, 0.0);
+        for &(r2, y) in &pts {
+            m0 += y;
+            m2 += y * r2;
+        }
+        return (8.0 * std::f64::consts::LN_2).sqrt() * (0.5 * m2 / m0).sqrt();
+    }
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        let fm = resid(mid);
+        if fm.abs() < 1e-15 || (hi - lo) < 1e-10 {
+            lo = mid;
+            break;
+        }
+        if fm.signum() == f_lo.signum() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (8.0 * std::f64::consts::LN_2).sqrt() * lo
+}
+
+/// Solve for the input-pixel Gaussian blur sigma so that after blurring and
+/// `bin_factor` block-sum binning, the PSF reaches `target_fwhm_out_pix`.
+pub fn solve_blur_sigma_for_fwhm(img: &Image, target_fwhm_out_pix: f64, bin_factor: usize) -> Result<(f64, Image)> {
+    crate::error::require_positive(target_fwhm_out_pix, "/target_fwhm", "Target FWHM")?;
+    let base = block_sum_bin(img, bin_factor)?;
+    let base_fwhm = measure_gaussian_fwhm_pix(&base);
+    if base_fwhm >= target_fwhm_out_pix {
+        return Ok((0.0, base));
+    }
+    let mut lo = 0.0f64;
+    let mut hi = (target_fwhm_out_pix * bin_factor as f64).max(1.0);
+    while hi < 200.0 {
+        let b = block_sum_bin(&gaussian_blur(img, hi)?, bin_factor)?;
+        if measure_gaussian_fwhm_pix(&b) >= target_fwhm_out_pix {
+            break;
+        }
+        hi *= 2.0;
+    }
+    let mut best = base;
+    let mut best_sig = 0.0;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        let b = block_sum_bin(&gaussian_blur(img, mid)?, bin_factor)?;
+        let f = measure_gaussian_fwhm_pix(&b);
+        best = b;
+        best_sig = mid;
+        if (f - target_fwhm_out_pix).abs() < 1e-3 {
+            break;
+        }
+        if f < target_fwhm_out_pix {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok((best_sig, best))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +465,22 @@ mod tests {
             assert!((a - b).abs() < 5e-5);
         }
         assert!(kernel(&g, 4, 5, &KernelOptions::default()).is_err());
+    }
+
+    #[test]
+    fn gaussian_blur_bin_and_solve_fwhm() {
+        let (sharp, _) = kernel(&Profile::gaussian_from_fwhm(1.5), 61, 61, &KernelOptions::default()).unwrap();
+        let binned = block_sum_bin(&sharp, 4).unwrap();
+        assert_eq!((binned.width, binned.height), (15, 15));
+        assert!((binned.sum() - 1.0).abs() < 1e-6);
+        // Solve for blur so 4x-binned kernel hits exact target FWHM = 2.5 output pixels.
+        let (sharp_odd, _) = kernel(&Profile::gaussian_from_fwhm(2.0), 85, 85, &KernelOptions::default()).unwrap();
+        let (sig, transformed) = solve_blur_sigma_for_fwhm(&sharp_odd, 2.5, 4).unwrap();
+        assert!(sig > 0.0);
+        assert_eq!((transformed.width, transformed.height), (21, 21));
+        let measured = measure_gaussian_fwhm_pix(&transformed);
+        assert!((measured - 2.5).abs() < 0.02, "measured={measured}");
+        let cropped = center_crop(&transformed, 15, 15).unwrap();
+        assert_eq!((cropped.width, cropped.height), (15, 15));
     }
 }

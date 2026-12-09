@@ -265,6 +265,7 @@ pub fn render_smooth_components(smooth: &[crate::codec::SmoothComponent], geomet
         let profile_name = match c.profile {
             SmoothProfile::Sersic { .. } => "sersic",
             SmoothProfile::Plummer { .. } => "plummer",
+            SmoothProfile::King { .. } => "king",
             SmoothProfile::Constant => "constant",
         };
         diag.push(json!({ "component_id": c.component_id, "profile": profile_name, "total_mag": m, "surface_brightness_mag_arcsec2": sb, "amplitude": amp, "intrinsic_total": intrinsic, "captured_in_frame": captured }));
@@ -584,6 +585,24 @@ pub struct RgbRequest {
     pub origin: Origin,
     #[serde(default = "max1024")]
     pub max_size: usize,
+    /// Optional automatic white balancing (`region` around a cluster core, or `percentile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_balance: Option<artpop_io::preview::WhiteBalance>,
+    /// Optional soft tanh highlight roll-off knee in `(0, 1)` (e.g. `0.70`) to prevent flat white cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_highlight_rolloff: Option<f64>,
+    /// Optional Gaussian sigma (in output pixels) for chroma-only smoothing while preserving sharp luminance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_sigma: Option<f64>,
+    /// Optional saturation multiplier (e.g. `1.2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
+    /// Smoothly neutralize shadows below this luminance in `(0, 1)` (e.g. `0.16`) for clean dark sky.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_shadows: Option<f64>,
+    /// Smoothly desaturate bright star cores above this luminance in `(0, 1)` (e.g. `0.88`) toward white.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desaturate_cores: Option<f64>,
 }
 
 pub fn rgb(ctx: &Ctx, req: RgbRequest) -> Result<OpOutput> {
@@ -593,8 +612,25 @@ pub fn rgb(ctx: &Ctx, req: RgbRequest) -> Result<OpOutput> {
     if !(req.q > 0.0 && req.stretch > 0.0) {
         return Err(Error::invalid("/q", "q and stretch must be positive."));
     }
-    let (png, info) = artpop_io::preview::render_rgb([&r.image, &g.image, &b.image], req.scales, req.q, req.stretch, req.minimum, req.origin, req.max_size.clamp(16, 8192))?;
-    let meta = json!({ "channels": [req.red, req.green, req.blue], "scales": req.scales, "q": req.q, "stretch": req.stretch, "minimum": req.minimum, "info": info, "media_type": "image/png" });
+    let adv = artpop_io::preview::RgbAdvancedOptions {
+        white_balance: req.white_balance.clone(),
+        hdr_highlight_rolloff: req.hdr_highlight_rolloff,
+        chroma_sigma: req.chroma_sigma,
+        saturation: req.saturation,
+        neutral_shadows: req.neutral_shadows,
+        desaturate_cores: req.desaturate_cores,
+    };
+    let (png, info) = artpop_io::preview::render_rgb_advanced([&r.image, &g.image, &b.image], req.scales, req.q, req.stretch, req.minimum, req.origin, req.max_size.clamp(16, 8192), &adv)?;
+    let meta = json!({
+        "channels": [req.red, req.green, req.blue],
+        "scales": req.scales,
+        "q": req.q,
+        "stretch": req.stretch,
+        "minimum": req.minimum,
+        "advanced": adv,
+        "info": info,
+        "media_type": "image/png"
+    });
     let a = ctx.put("preview", meta, vec![Member::file("png", png, "image/png")], vec![req.red.artifact_id.clone(), req.green.artifact_id.clone(), req.blue.artifact_id.clone()])?;
     Ok(OpOutput::new(json!({ "preview_artifact_id": a.artifact_id, "width": info.width, "height": info.height })).with(a))
 }

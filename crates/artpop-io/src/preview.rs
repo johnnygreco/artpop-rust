@@ -293,9 +293,53 @@ pub fn render_png_affine(width: usize, height: usize, data: &[f64], add: f64, mu
     Ok((encode_png(dw, dh, &rgb)?, PreviewInfo { width: dw, height: dh, block_factor: f, vmin, vmax }))
 }
 
+/// Optional automatic white-balance strategy for `render_rgb_advanced`.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WhiteBalance {
+    /// Balance R, G, B so the median flux inside a circular region (native pixel coords) is neutral.
+    Region { x: f64, y: f64, radius: f64 },
+    /// Balance R, G, B by matching each channel's `q`-th positive percentile (e.g. 99.0).
+    Percentile { q: f64 },
+}
+
+/// Optional HDR/tone-mapping enhancements for `render_rgb_advanced`.
+/// When all optional fields are `None`, output matches `render_rgb` identically.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RgbAdvancedOptions {
+    pub white_balance: Option<WhiteBalance>,
+    /// Soft highlight roll-off threshold in `(0, 1)` (e.g. `0.70`) for dense cluster cores.
+    pub hdr_highlight_rolloff: Option<f64>,
+    /// Separable Gaussian sigma (output pixels) for chroma-only smoothing (luminance stays sharp).
+    pub chroma_sigma: Option<f64>,
+    /// Color saturation multiplier (default `1.0`).
+    pub saturation: Option<f64>,
+    /// Smoothly desaturate shadows below this luminance in `(0, 1)` (e.g. `0.16`) for clean dark sky.
+    pub neutral_shadows: Option<f64>,
+    /// Smoothly desaturate saturated star peaks above this luminance in `(0, 1)` (e.g. `0.88`) toward white.
+    pub desaturate_cores: Option<f64>,
+}
+
 /// Lupton-style RGB composite: per-channel scaling, then a shared asinh
 /// stretch of the summed intensity.
 pub fn render_rgb(planes: [&Image; 3], scales: [f64; 3], q: f64, stretch_value: f64, minimum: f64, origin: Origin, max_size: usize) -> Result<(Vec<u8>, PreviewInfo)> {
+    render_rgb_advanced(planes, scales, q, stretch_value, minimum, origin, max_size, &RgbAdvancedOptions::default())
+}
+
+/// Extended Lupton/HDR RGB composite with optional region/percentile white balancing,
+/// linear-flux area downsampling before stretch, chroma smoothing, highlight roll-off,
+/// neutral shadows, and bright-core desaturation.
+#[allow(clippy::too_many_arguments)]
+pub fn render_rgb_advanced(
+    planes: [&Image; 3],
+    scales: [f64; 3],
+    q: f64,
+    stretch_value: f64,
+    minimum: f64,
+    origin: Origin,
+    max_size: usize,
+    adv: &RgbAdvancedOptions,
+) -> Result<(Vec<u8>, PreviewInfo)> {
     use rayon::prelude::*;
     let (w, h) = (planes[0].width, planes[0].height);
     if planes.iter().any(|p| p.width != w || p.height != h) {
@@ -305,23 +349,155 @@ pub fn render_rgb(planes: [&Image; 3], scales: [f64; 3], q: f64, stretch_value: 
     let (d1, _) = downsample(planes[1], max_size);
     let (d2, _) = downsample(planes[2], max_size);
     let (dw, dh) = (d0.width, d0.height);
+
+    // Optional automatic white balancing (multiplies caller-supplied `scales`).
+    let mut eff_scales = scales;
+    if let Some(wb) = &adv.white_balance {
+        let ds = [d0.as_ref(), d1.as_ref(), d2.as_ref()];
+        let mut meds = [0.0f64; 3];
+        match *wb {
+            WhiteBalance::Region { x, y, radius } => {
+                if !(radius > 0.0) || !x.is_finite() || !y.is_finite() || !radius.is_finite() {
+                    return Err(Error::invalid("/white_balance", "Region white_balance requires finite x, y and positive radius."));
+                }
+                let cx = x / f as f64;
+                let cy = y / f as f64;
+                let r2 = (radius / f as f64).max(1.0).powi(2);
+                let x0 = (cx - r2.sqrt()).floor().max(0.0) as usize;
+                let x1 = ((cx + r2.sqrt()).ceil() as usize + 1).min(dw);
+                let y0 = (cy - r2.sqrt()).floor().max(0.0) as usize;
+                let y1 = ((cy + r2.sqrt()).ceil() as usize + 1).min(dh);
+                for ch in 0..3 {
+                    let mut vals = Vec::new();
+                    for yy in y0..y1 {
+                        let dy = yy as f64 - cy;
+                        for xx in x0..x1 {
+                            let dx = xx as f64 - cx;
+                            if dx * dx + dy * dy <= r2 {
+                                let v = ds[ch].get(xx, yy) - minimum;
+                                if v.is_finite() {
+                                    vals.push(v);
+                                }
+                            }
+                        }
+                    }
+                    let med = nanpercentile(&vals, 50.0).unwrap_or(0.0);
+                    meds[ch] = if med > 0.0 { med } else { vals.iter().copied().filter(|v| *v > 0.0).sum::<f64>() / vals.len().max(1) as f64 };
+                }
+            }
+            WhiteBalance::Percentile { q: pq } => {
+                if !(0.0 < pq && pq <= 100.0) {
+                    return Err(Error::invalid("/white_balance/q", "Percentile white_balance q must be in (0, 100]."));
+                }
+                for ch in 0..3 {
+                    let pos: Vec<f64> = ds[ch].data.iter().map(|v| v - minimum).filter(|v| v.is_finite() && *v > 0.0).collect();
+                    meds[ch] = nanpercentile(&pos, pq).unwrap_or(0.0);
+                }
+            }
+        }
+        if meds.iter().all(|&m| m > 0.0 && m.is_finite()) {
+            let mean = (meds[0] + meds[1] + meds[2]) / 3.0;
+            for ch in 0..3 {
+                eff_scales[ch] *= mean / meds[ch];
+            }
+        }
+    }
+
+    let simple_mode = adv.hdr_highlight_rolloff.is_none()
+        && adv.chroma_sigma.is_none()
+        && adv.saturation.is_none()
+        && adv.neutral_shadows.is_none()
+        && adv.desaturate_cores.is_none();
+
     let mut rgb = vec![0u8; dw * dh * 3];
     let q_over_s = q / stretch_value;
     let inv_q = 1.0 / q;
+
+    if simple_mode {
+        rgb.par_chunks_mut(dw * 3).enumerate().for_each(|(row, out_row)| {
+            let y = if origin == Origin::Lower { dh - 1 - row } else { row };
+            let r0 = &d0.data[y * dw..(y + 1) * dw];
+            let r1 = &d1.data[y * dw..(y + 1) * dw];
+            let r2 = &d2.data[y * dw..(y + 1) * dw];
+            for x in 0..dw {
+                let v0 = (r0[x] * eff_scales[0] - minimum).max(0.0);
+                let v1 = (r1[x] * eff_scales[1] - minimum).max(0.0);
+                let v2 = (r2[x] * eff_scales[2] - minimum).max(0.0);
+                let i = (v0 + v1 + v2) * (1.0 / 3.0);
+                let fac = if i > 0.0 { (i * q_over_s).asinh() * inv_q / i } else { 0.0 };
+                let p0 = v0 * fac;
+                let p1 = v1 * fac;
+                let p2 = v2 * fac;
+                let inv_m = 1.0 / p0.max(p1).max(p2).max(1.0);
+                let o = x * 3;
+                out_row[o] = ((p0 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out_row[o + 1] = ((p1 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out_row[o + 2] = ((p2 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        });
+        return Ok((encode_png(dw, dh, &rgb)?, PreviewInfo { width: dw, height: dh, block_factor: f, vmin: minimum, vmax: f64::NAN }));
+    }
+
+    // Advanced HDR / chroma-smoothed RGB pipeline.
+    let chroma_planes: Option<[Image; 3]> = match adv.chroma_sigma {
+        Some(sig) if sig > 0.0 => {
+            let mk = |img: &Image, sc: f64| -> Result<Image> {
+                let pos = Image { width: dw, height: dh, data: img.data.iter().map(|v| (v * sc - minimum).max(0.0)).collect() };
+                artpop_core::psf::gaussian_blur(&pos, sig)
+            };
+            Some([mk(d0.as_ref(), eff_scales[0])?, mk(d1.as_ref(), eff_scales[1])?, mk(d2.as_ref(), eff_scales[2])?])
+        }
+        _ => None,
+    };
+    let sat_boost = adv.saturation.unwrap_or(1.0).max(0.0);
+    let rolloff = adv.hdr_highlight_rolloff.map(|r| r.clamp(0.05, 0.98));
+    let shad = adv.neutral_shadows.map(|s| s.clamp(0.01, 0.95));
+    let desat = adv.desaturate_cores.map(|t| t.clamp(0.05, 0.99));
+
     rgb.par_chunks_mut(dw * 3).enumerate().for_each(|(row, out_row)| {
         let y = if origin == Origin::Lower { dh - 1 - row } else { row };
         let r0 = &d0.data[y * dw..(y + 1) * dw];
         let r1 = &d1.data[y * dw..(y + 1) * dw];
         let r2 = &d2.data[y * dw..(y + 1) * dw];
+        let off = y * dw;
         for x in 0..dw {
-            let v0 = (r0[x] * scales[0] - minimum).max(0.0);
-            let v1 = (r1[x] * scales[1] - minimum).max(0.0);
-            let v2 = (r2[x] * scales[2] - minimum).max(0.0);
+            let v0 = (r0[x] * eff_scales[0] - minimum).max(0.0);
+            let v1 = (r1[x] * eff_scales[1] - minimum).max(0.0);
+            let v2 = (r2[x] * eff_scales[2] - minimum).max(0.0);
             let i = (v0 + v1 + v2) * (1.0 / 3.0);
-            let fac = if i > 0.0 { (i * q_over_s).asinh() * inv_q / i } else { 0.0 };
-            let p0 = v0 * fac;
-            let p1 = v1 * fac;
-            let p2 = v2 * fac;
+            let mut lum = if i > 0.0 { (i * q_over_s).asinh() * inv_q } else { 0.0 };
+            if let Some(knee) = rolloff
+                && lum > knee
+            {
+                let span = (1.0 - knee).max(1e-6);
+                lum = knee + span * ((lum - knee) / span).tanh();
+            }
+            lum = lum.clamp(0.0, 1.0);
+
+            let (c0, c1, c2) = if let Some(ref cp) = chroma_planes {
+                let s0 = cp[0].data[off + x];
+                let s1 = cp[1].data[off + x];
+                let s2 = cp[2].data[off + x];
+                let ls = ((s0 + s1 + s2) * (1.0 / 3.0)).max(1e-12);
+                (s0 / ls, s1 / ls, s2 / ls)
+            } else if i > 0.0 {
+                (v0 / i, v1 / i, v2 / i)
+            } else {
+                (1.0, 1.0, 1.0)
+            };
+
+            let mut wt = sat_boost;
+            if let Some(sh) = shad {
+                let t = ((lum - 0.02) / (sh - 0.02).max(1e-6)).clamp(0.0, 1.0);
+                wt *= t * t * (3.0 - 2.0 * t);
+            }
+            if let Some(dt) = desat {
+                let cd = ((lum - dt) / (1.0 - dt).max(1e-6)).clamp(0.0, 1.0).powf(1.3);
+                wt *= 1.0 - 0.9 * cd;
+            }
+            let p0 = (lum * (1.0 + (c0 - 1.0) * wt)).max(0.0);
+            let p1 = (lum * (1.0 + (c1 - 1.0) * wt)).max(0.0);
+            let p2 = (lum * (1.0 + (c2 - 1.0) * wt)).max(0.0);
             let inv_m = 1.0 / p0.max(p1).max(p2).max(1.0);
             let o = x * 3;
             out_row[o] = ((p0 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;

@@ -136,12 +136,21 @@ struct RequestArgs {
     random_seed: bool,
 }
 
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum McpProfileArg {
+    Full,
+    Core,
+}
+
 #[derive(Subcommand)]
 enum McpAction {
     /// Serve over stdio (stdout is reserved for protocol messages).
     Serve {
         #[arg(long, default_value = "stdio")]
         transport: String,
+        /// Tool surface advertised by `tools/list`: `full` (all operations) or `core` (curated high-level subset).
+        #[arg(long, value_enum, default_value_t = McpProfileArg::Full)]
+        profile: McpProfileArg,
         /// Extra directories requests may read or write (artifact and data dirs are always allowed).
         #[arg(long = "allow-path", value_name = "DIR")]
         allow_path: Vec<PathBuf>,
@@ -151,7 +160,10 @@ enum McpAction {
     },
     /// Print a ready-to-paste MCP client config snippet (Cursor, Claude Desktop, Codex).
     Config {
-        /// Extra directories requests may read or write.
+        /// Tool surface advertised by `tools/list`: `full` or `core`.
+        #[arg(long, value_enum, default_value_t = McpProfileArg::Full)]
+        profile: McpProfileArg,
+        /// Extra directories requests may read or write (defaults to current directory when omitted).
         #[arg(long = "allow-path", value_name = "DIR")]
         allow_path: Vec<PathBuf>,
     },
@@ -662,7 +674,7 @@ fn main() {
             }
         }
         Command::Mcp { action } => match action {
-            McpAction::Serve { transport, allow_path, unrestricted_paths } => {
+            McpAction::Serve { transport, profile, allow_path, unrestricted_paths } => {
                 if transport != "stdio" {
                     eprintln!("Only the stdio transport is available in this build.");
                     std::process::exit(2);
@@ -674,8 +686,12 @@ fn main() {
                     roots.extend(allow_path.into_iter().map(|p| if p.is_absolute() { p } else { std::env::current_dir().unwrap().join(p) }));
                     c.file_policy = FilePolicy::Roots(roots);
                 }
+                let mcp_profile = match profile {
+                    McpProfileArg::Full => artpop_mcp::McpProfile::Full,
+                    McpProfileArg::Core => artpop_mcp::McpProfile::Core,
+                };
                 let rt = tokio_runtime();
-                match rt.block_on(artpop_mcp::serve_stdio(Service::new(c))) {
+                match rt.block_on(artpop_mcp::serve_stdio_with_profile(Service::new(c), mcp_profile)) {
                     Ok(()) => 0,
                     Err(e) => {
                         eprintln!("MCP server error: {e}");
@@ -683,15 +699,24 @@ fn main() {
                     }
                 }
             }
-            McpAction::Config { allow_path } => {
+            McpAction::Config { profile, allow_path } => {
                 let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "artpop-rust".into());
                 let c = config(&g);
                 let mut args = vec!["mcp".to_string(), "serve".to_string(), "--artifact-dir".to_string(), c.artifact_root.display().to_string()];
+                if profile == McpProfileArg::Core {
+                    args.push("--profile".into());
+                    args.push("core".into());
+                }
                 if let Some(d) = &c.data_dir {
                     args.push("--data-dir".into());
                     args.push(d.display().to_string());
                 }
-                for p in allow_path {
+                let paths = if allow_path.is_empty() {
+                    std::env::current_dir().map(|cwd| vec![cwd]).unwrap_or_default()
+                } else {
+                    allow_path
+                };
+                for p in paths {
                     let abs = if p.is_absolute() { p } else { std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p) };
                     args.push("--allow-path".into());
                     args.push(artpop_service::config::normalize(&abs).display().to_string());

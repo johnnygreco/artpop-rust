@@ -44,6 +44,20 @@ pub enum SpatialModelSpec {
     },
     /// 3D Plummer radii projected onto the sky.
     Plummer { scale_radius: Quantity },
+    /// Empirical King (1962) profile: give `core_radius` (length or angle) plus
+    /// either `tidal_radius` or `concentration = log10(r_t / r_c)`.
+    King {
+        core_radius: Quantity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tidal_radius: Option<Quantity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concentration: Option<f64>,
+        #[serde(default)]
+        ellipticity: f64,
+        /// Counterclockwise from +x.
+        #[serde(default = "zero_deg")]
+        theta: Quantity,
+    },
     /// Uniform over the frame.
     Uniform,
     /// A stored probability grid (`spatial.grid-build`).
@@ -90,12 +104,32 @@ pub struct UniformSurfaceBrightness {
     pub add_remnants: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InlineStar {
+    pub x: f64,
+    pub y: f64,
+    /// Apparent magnitude per band.
+    pub mags: IndexMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InlineStarsInput {
+    pub stars: Vec<InlineStar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnitude_system: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BuildRequest {
     /// Positions and apparent magnitudes from a CSV table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogInput>,
+    /// Small inline star list (`[{x, y, mags: {...}}]`), ideal for injecting bright foreground stars without a CSV file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_stars: Option<InlineStarsInput>,
     /// A population to place with `spatial_model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub population: Option<ArtifactInput>,
@@ -143,9 +177,9 @@ fn source_summary(s: &SourceData) -> Value {
 
 pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
     req.geometry.validate("/geometry", ctx.config().limits.max_image_pixels)?;
-    let given = [req.catalog.is_some(), req.population.is_some(), req.uniform_surface_brightness.is_some()].iter().filter(|b| **b).count();
+    let given = [req.catalog.is_some(), req.inline_stars.is_some(), req.population.is_some(), req.uniform_surface_brightness.is_some()].iter().filter(|b| **b).count();
     if given != 1 {
-        return Err(Error::invalid("", "Give exactly one of catalog, population, or uniform_surface_brightness."));
+        return Err(Error::invalid("", "Give exactly one of catalog, inline_stars, population, or uniform_surface_brightness."));
     }
     if req.offset_pixels.iter().any(|v| !v.is_finite()) {
         return Err(Error::nonfinite("/offset_pixels", "Offsets must be finite."));
@@ -155,6 +189,16 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
             return Err(Error::invalid("/spatial_model", "Catalog sources already have positions; omit spatial_model."));
         }
         let s = catalog_source(ctx, cat, &req)?;
+        let mut res = source_summary(&s);
+        let r = put_source(ctx, s, vec![])?;
+        res["source_artifact_id"] = json!(r.artifact_id);
+        return Ok(OpOutput::new(res).with(r));
+    }
+    if let Some(inl) = &req.inline_stars {
+        if req.spatial_model.is_some() {
+            return Err(Error::invalid("/spatial_model", "Inline star sources already have positions; omit spatial_model."));
+        }
+        let s = inline_stars_source(ctx, inl, &req)?;
         let mut res = source_summary(&s);
         let r = put_source(ctx, s, vec![])?;
         res["source_artifact_id"] = json!(r.artifact_id);
@@ -255,6 +299,50 @@ pub fn recipe_source_summary(rs: &crate::recipe::RecipeSource) -> Value {
 
 pub type SpatialRecipeParts = (Option<crate::recipe::PositionsRecipe>, Option<spatial::WeightGrid>, Option<SmoothProfile>, Option<Model>, Value);
 
+/// Resolve a radius quantity given in either angular units (`arcsec`, `arcmin`, `deg`, `mas`, `rad`)
+/// or physical length (`pc`, `kpc`, ...) with an optional `distance_pc`.
+fn radius_arcsec(q: &Quantity, distance_pc: Option<f64>, pointer: &str) -> Result<f64> {
+    if let Ok(arcsec) = crate::units::angle_arcsec(q, pointer) {
+        artpop_core::error::require_positive(arcsec, &format!("{pointer}/value"), "Angular radius")?;
+        return Ok(arcsec);
+    }
+    let pc = crate::units::length_pc(q, pointer)?;
+    artpop_core::error::require_positive(pc, &format!("{pointer}/value"), "Physical radius")?;
+    let d = distance_pc.ok_or_else(|| Error::invalid("/distance", "Physical radii need a single distance (give distance, or specify the radius in arcsec/arcmin)."))?;
+    Ok(spatial::angular_size_arcsec(pc, d))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_king_radii(
+    core_radius: &Quantity,
+    tidal_radius: &Option<Quantity>,
+    concentration: Option<f64>,
+    ellipticity: f64,
+    theta: &Quantity,
+    distance_pc: Option<f64>,
+    ps: f64,
+) -> Result<(f64, f64, f64, f64, f64)> {
+    let rc_arcsec = radius_arcsec(core_radius, distance_pc, "/spatial_model/core_radius")?;
+    let rt_arcsec = match (tidal_radius, concentration) {
+        (Some(tr), None) => radius_arcsec(tr, distance_pc, "/spatial_model/tidal_radius")?,
+        (None, Some(c)) => {
+            if !(c.is_finite() && c > 0.0 && c <= 6.0) {
+                return Err(Error::invalid("/spatial_model/concentration", "King concentration c = log10(r_t / r_c) must satisfy 0 < c <= 6."));
+            }
+            rc_arcsec * 10f64.powf(c)
+        }
+        _ => return Err(Error::invalid("/spatial_model", "King model requires exactly one of tidal_radius or concentration.")),
+    };
+    if rt_arcsec <= rc_arcsec {
+        return Err(Error::invalid("/spatial_model/tidal_radius", "King tidal_radius must exceed core_radius."));
+    }
+    if !(0.0..1.0).contains(&ellipticity) {
+        return Err(Error::invalid("/spatial_model/ellipticity", "Ellipticity must satisfy 0 <= ellipticity < 1."));
+    }
+    let theta_rad = crate::units::angle_rad(theta, "/spatial_model/theta")?;
+    Ok((rc_arcsec, rt_arcsec, rc_arcsec / ps, rt_arcsec / ps, theta_rad))
+}
+
 /// Construct a [`crate::recipe::PositionsRecipe`] for Sersic, Plummer, Uniform,
 /// or Grid models along with smooth-light profile metadata (no full position array).
 #[allow(clippy::too_many_arguments)]
@@ -340,6 +428,39 @@ pub fn build_spatial_recipe(
                 Some(SmoothProfile::Plummer { scale_radius_arcsec: a_arcsec }),
                 Some(shape),
                 json!({ "kind": "plummer", "scale_radius_pc": a_pc, "scale_radius_arcsec": a_arcsec, "scale_radius_pixels": a_pix }),
+            )
+        }
+        SpatialModelSpec::King { core_radius, tidal_radius, concentration, ellipticity, theta } => {
+            let ps = g.pixel_scale("/geometry")?;
+            let (rc_arcsec, rt_arcsec, rc_pix, rt_pix, theta_rad) = resolve_king_radii(core_radius, tidal_radius, *concentration, *ellipticity, theta, distance_pc, ps)?;
+            check_center(shape_center, g)?;
+            let shape = Model::King { x0: shape_center.0, y0: shape_center.1, amplitude: 1.0, core_radius: rc_pix, tidal_radius: rt_pix, ellip: *ellipticity, theta: theta_rad };
+            let rec = crate::recipe::PositionsRecipe::King {
+                seed_hex,
+                stage: stage.into(),
+                keys: keys_owned,
+                count: n,
+                core_radius_pix: rc_pix,
+                tidal_radius_pix: rt_pix,
+                ellipticity: *ellipticity,
+                theta_rad,
+                offset: [dx, dy],
+                outside,
+            };
+            (
+                Some(rec),
+                None,
+                Some(SmoothProfile::King { core_radius_arcsec: rc_arcsec, tidal_radius_arcsec: rt_arcsec, ellip: *ellipticity, theta_rad }),
+                Some(shape),
+                json!({
+                    "kind": "king",
+                    "core_radius_arcsec": rc_arcsec,
+                    "tidal_radius_arcsec": rt_arcsec,
+                    "concentration": (rt_arcsec / rc_arcsec).log10(),
+                    "core_radius_pixels": rc_pix,
+                    "tidal_radius_pixels": rt_pix,
+                    "ellipticity": ellipticity,
+                }),
             )
         }
         SpatialModelSpec::Uniform => {
@@ -524,6 +645,72 @@ fn inside_frame(coords: Coordinates, x: f64, y: f64, g: &Geometry) -> bool {
     coords.inside(x, y, g.width, g.height)
 }
 
+fn inline_stars_source(ctx: &Ctx, inl: &InlineStarsInput, req: &BuildRequest) -> Result<SourceData> {
+    if inl.stars.is_empty() {
+        return Err(Error::invalid("/inline_stars/stars", "Give at least one star."));
+    }
+    if inl.stars.len() > ctx.config().limits.max_inline_values {
+        return Err(Error::new(ErrorCode::ResourceLimit, "Inline stars exceed max_inline_values; use a CSV catalog.").at("/inline_stars/stars"));
+    }
+    let bands: Vec<String> = inl.stars[0].mags.keys().cloned().collect();
+    if bands.is_empty() {
+        return Err(Error::invalid("/inline_stars/stars/0/mags", "Each inline star must supply at least one band magnitude."));
+    }
+    let coords = req.geometry.coordinates;
+    let mut s = SourceData {
+        geometry: req.geometry.clone(),
+        bands: bands.clone(),
+        magnitude_system: inl.magnitude_system.clone().unwrap_or_else(|| "AB".into()),
+        x: Vec::with_capacity(inl.stars.len()),
+        y: Vec::with_capacity(inl.stars.len()),
+        inside: Vec::with_capacity(inl.stars.len()),
+        mags: vec![Vec::with_capacity(inl.stars.len()); bands.len()],
+        component: Vec::with_capacity(inl.stars.len()),
+        star_index: Vec::with_capacity(inl.stars.len()),
+        labels: None,
+        smooth: vec![],
+        components: vec![json!({ "id": 0, "label": "inline_stars" })],
+        provenance: json!({ "kind": "inline_stars", "rows": inl.stars.len() }),
+    };
+    let (mut invalid, mut dropped) = (0u64, 0u64);
+    for (r, star) in inl.stars.iter().enumerate() {
+        let (x, y) = (star.x + req.offset_pixels[0], star.y + req.offset_pixels[1]);
+        if !x.is_finite() || !y.is_finite() {
+            if req.invalid == InvalidPolicy::Error {
+                return Err(Error::nonfinite(&format!("/inline_stars/stars/{r}"), "Inline star coordinate is not finite."));
+            }
+            invalid += 1;
+            continue;
+        }
+        let ins = inside_frame(coords, x, y, &req.geometry);
+        if !ins {
+            match req.outside {
+                OutsidePolicy::Error => return Err(Error::new(ErrorCode::OutOfDomain, format!("Inline star {r} lies outside the frame.")).at("/outside")),
+                OutsidePolicy::Drop => {
+                    dropped += 1;
+                    continue;
+                }
+                OutsidePolicy::RetainMarked => {}
+            }
+        }
+        for (k, b) in bands.iter().enumerate() {
+            let m = star.mags.get(b).copied().ok_or_else(|| Error::invalid(&format!("/inline_stars/stars/{r}/mags"), format!("Star {r} is missing magnitude for band '{b}'.")))?;
+            if !m.is_finite() {
+                return Err(Error::nonfinite(&format!("/inline_stars/stars/{r}/mags/{b}"), "Magnitude must be finite."));
+            }
+            s.mags[k].push(m);
+        }
+        s.x.push(x);
+        s.y.push(y);
+        s.inside.push(ins);
+        s.component.push(0);
+        s.star_index.push(r as u64);
+    }
+    s.provenance["invalid_dropped"] = json!(invalid);
+    s.provenance["outside_dropped"] = json!(dropped);
+    Ok(s)
+}
+
 fn catalog_source(ctx: &Ctx, cat: &CatalogInput, req: &BuildRequest) -> Result<SourceData> {
     let text = ctx.read_text(&cat.path, "/catalog/path")?;
     let t = artpop_io::csv::parse(&text, crate::types::delimiter(&cat.delimiter, "/catalog/delimiter")?).map_err(|e| e.under("/catalog"))?;
@@ -688,6 +875,31 @@ pub fn sample_spatial(
             let pos = if n > 0 { spatial::sample_plummer(n, a_pix, (g.width, g.height), (dx, dy), coords, req_outside, draws.unwrap())? } else { Positions::default() };
             let shape = Model::Plummer { x0: shape_center.0, y0: shape_center.1, amplitude: 1.0, scale_radius: a_pix };
             (pos, Some(SmoothProfile::Plummer { scale_radius_arcsec: a_arcsec }), Some(shape), json!({ "kind": "plummer", "scale_radius_pc": a_pc, "scale_radius_arcsec": a_arcsec, "scale_radius_pixels": a_pix }))
+        }
+        SpatialModelSpec::King { core_radius, tidal_radius, concentration, ellipticity, theta } => {
+            let ps = g.pixel_scale("/geometry")?;
+            let (rc_arcsec, rt_arcsec, rc_pix, rt_pix, theta_rad) = resolve_king_radii(core_radius, tidal_radius, *concentration, *ellipticity, theta, distance_pc, ps)?;
+            check_center(shape_center, g)?;
+            let pos = if n > 0 {
+                spatial::sample_king(n, rc_pix, rt_pix, *ellipticity, theta_rad, (g.width, g.height), (dx, dy), coords, req_outside, draws.unwrap())?
+            } else {
+                Positions::default()
+            };
+            let shape = Model::King { x0: shape_center.0, y0: shape_center.1, amplitude: 1.0, core_radius: rc_pix, tidal_radius: rt_pix, ellip: *ellipticity, theta: theta_rad };
+            (
+                pos,
+                Some(SmoothProfile::King { core_radius_arcsec: rc_arcsec, tidal_radius_arcsec: rt_arcsec, ellip: *ellipticity, theta_rad }),
+                Some(shape),
+                json!({
+                    "kind": "king",
+                    "core_radius_arcsec": rc_arcsec,
+                    "tidal_radius_arcsec": rt_arcsec,
+                    "concentration": (rt_arcsec / rc_arcsec).log10(),
+                    "core_radius_pixels": rc_pix,
+                    "tidal_radius_pixels": rt_pix,
+                    "ellipticity": ellipticity,
+                }),
+            )
         }
         SpatialModelSpec::Uniform => {
             if dx != 0.0 || dy != 0.0 {
@@ -1038,6 +1250,10 @@ pub fn smooth_amplitude(profile: &SmoothProfile, m_tot: f64, zpt: f64, ps: f64, 
             let area = std::f64::consts::PI * scale_radius_arcsec * scale_radius_arcsec;
             (zpt - 2.5 * (flux / area).log10(), flux / area * ps * ps)
         }
+        SmoothProfile::King { core_radius_arcsec, tidal_radius_arcsec, ellip, .. } => {
+            let area = spatial::king_effective_area(*core_radius_arcsec, *tidal_radius_arcsec, *ellip);
+            (zpt - 2.5 * (flux / area).log10(), flux / area * ps * ps)
+        }
         SmoothProfile::Constant => {
             let amp = flux / frame_pixels;
             (zpt - 2.5 * (amp / (ps * ps)).log10(), amp)
@@ -1100,7 +1316,7 @@ pub fn amplitude(ctx: &Ctx, req: AmplitudeRequest) -> Result<OpOutput> {
     let (sb, amp) = smooth_amplitude(&profile, m_tot, req.zpt, ps, frame)?;
     let (sb_name, param) = match profile {
         SmoothProfile::Sersic { .. } => ("mu_e", "amplitude at r_eff"),
-        SmoothProfile::Plummer { .. } => ("mu_0", "central amplitude"),
+        SmoothProfile::Plummer { .. } | SmoothProfile::King { .. } => ("mu_0", "central amplitude"),
         SmoothProfile::Constant => ("mu", "constant amplitude"),
     };
     Ok(OpOutput::new(json!({ "profile": profile, "total_mag": m_tot, "zpt": req.zpt, "surface_brightness_name": sb_name, "surface_brightness_mag_arcsec2": sb, "amplitude_flux_per_pixel": amp, "amplitude_parameter": param })))

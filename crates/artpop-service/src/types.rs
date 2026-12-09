@@ -224,6 +224,17 @@ impl Page {
     }
 }
 
+/// Flexible seed accepted in JSON requests (16 hex digits, `0x`-prefixed hex,
+/// non-negative integer like `42`, or `"random"` for a fresh logged 64-bit seed).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SeedInput {
+    /// 16 hex digits (e.g. `"000000000000002a"`), `"0x2a"`, decimal digits `"42"`, or `"random"`.
+    Text(String),
+    /// Non-negative 64-bit integer (e.g. `42`).
+    Integer(u64),
+}
+
 /// Execution controls common to every request (stripped before the
 /// operation-specific fields are validated).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -231,9 +242,9 @@ impl Page {
 pub struct ExecutionSpec {
     #[serde(default = "profile")]
     pub algorithm_profile: String,
-    /// 16 hexadecimal digits; required by stochastic operations.
+    /// Required by stochastic operations: 16 hex digits, `0x`-hex, non-negative integer (e.g. `42`), or `"random"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<String>,
+    pub seed: Option<SeedInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_stars: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
