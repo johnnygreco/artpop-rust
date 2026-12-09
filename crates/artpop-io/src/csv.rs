@@ -159,18 +159,14 @@ pub fn parse(text: &str, delimiter: Option<Delimiter>) -> Result<Table> {
     }
     let parsed: Vec<ChunkResult> = chunks.par_iter().map(|piece| parse_body(piece, delim, ncol)).collect();
     // Errors are reported for the earliest failing line, as a sequential parse would.
-    let mut data: Vec<Vec<f64>> = vec![Vec::new(); ncol];
+    let mut parts: Vec<Vec<Vec<f64>>> = Vec::with_capacity(parsed.len());
+    let mut total_rows = 0usize;
     let mut first_line = hline + 1;
     for part in parsed {
         match part {
             Ok((cols, lines)) => {
-                for (dst, src) in data.iter_mut().zip(cols) {
-                    if dst.is_empty() {
-                        *dst = src;
-                    } else {
-                        dst.extend_from_slice(&src);
-                    }
-                }
+                total_rows += cols.first().map_or(0, |c| c.len());
+                parts.push(cols);
                 first_line += lines;
             }
             Err(e) => {
@@ -192,6 +188,17 @@ pub fn parse(text: &str, delimiter: Option<Delimiter>) -> Result<Table> {
             }
         }
     }
+    let data: Vec<Vec<f64>> = if parts.len() == 1 {
+        parts.pop().unwrap()
+    } else {
+        let mut data: Vec<Vec<f64>> = (0..ncol).map(|_| Vec::with_capacity(total_rows)).collect();
+        for cols in parts {
+            for (dst, src) in data.iter_mut().zip(cols) {
+                dst.extend_from_slice(&src);
+            }
+        }
+        data
+    };
     Ok(Table { columns, data })
 }
 

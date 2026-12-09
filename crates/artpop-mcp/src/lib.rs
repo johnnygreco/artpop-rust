@@ -3,23 +3,33 @@
 //! carry the envelope as `structuredContent`; scientific failures are tool
 //! execution errors (`isError: true`), not protocol errors.
 //!
-//! The server never writes anything but protocol messages to stdout.
+//! Enhancements for effortless agent use:
+//! - Tool schemas are cached once in memory (`OnceLock`) for sub-millisecond `tools/list`.
+//! - `schema_version` defaults to `"1"` if omitted by an MCP client (invalid versions still error).
+//! - Guided MCP prompt templates (`simulate_galaxy`, `make_rgb_image`,
+//!   `population_photometry`, `setup_mist_data`) teach complete workflows.
+//! - Compact PNG previews (`<= 512 KiB`) from `image.preview` and `image.rgb`
+//!   are returned as inline `image/png` content blocks alongside `structuredContent`.
+//! - The server shares one bounded in-process artifact cache across tool calls.
+//! - stdout carries exclusively MCP JSON-RPC protocol messages.
 
-// Errors carry JSON details for agents; they are cold-path values, so the
-// large-Err lint is not useful. `!(x > 0.0)` comparisons deliberately reject NaN.
 #![allow(clippy::result_large_err, clippy::neg_cmp_op_on_partial_ord)]
 
 use artpop_service::registry::{self, OperationDef};
 use artpop_service::{Service, store::parse_artifact_id};
 use base64::Engine as _;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, InitializeResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, InitializeResult, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Maximum PNG size in bytes returned inline as an image block on `image.preview` / `image.rgb`.
+const MAX_INLINE_PREVIEW_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub struct ArtpopMcp {
@@ -50,7 +60,7 @@ pub fn tool_for(d: &OperationDef) -> Tool {
         "{} (operation `{}`; {}{}cost: {}).",
         d.summary,
         d.id,
-        if d.stochastic { "stochastic, requires execution.seed; " } else { "" },
+        if d.stochastic { "stochastic, requires execution.seed (16 hex digits); " } else { "" },
         if e.writes_artifacts { "writes content-addressed artifacts; " } else if e.writes_files { "writes files; " } else { "" },
         d.cost
     );
@@ -60,7 +70,109 @@ pub fn tool_for(d: &OperationDef) -> Tool {
         .with_annotations(ann)
 }
 
-/// Compact text companion of a structured envelope.
+fn cached_tools() -> &'static [Tool] {
+    static TOOLS: OnceLock<Vec<Tool>> = OnceLock::new();
+    TOOLS.get_or_init(|| registry::all().iter().map(tool_for).collect())
+}
+
+fn cached_prompts() -> Vec<Prompt> {
+    vec![
+        Prompt::new(
+            "simulate_galaxy",
+            Some("End-to-end guide to simulate a mock galaxy image (FITS + PNG preview) in one call via artpop_simulate_run."),
+            Some(vec![
+                PromptArgument::new("morphology").with_description("Spatial profile: sersic, plummer, or uniform (default: sersic)."),
+                PromptArgument::new("bands").with_description("Comma-separated filter bands, e.g. LSST_g,LSST_r,LSST_i."),
+                PromptArgument::new("distance_mpc").with_description("Galaxy distance in Mpc (default: 5)."),
+            ]),
+        )
+        .with_title("Simulate a mock galaxy"),
+        Prompt::new(
+            "make_rgb_image",
+            Some("Create a 3-band Lupton asinh RGB color image from a stellar population."),
+            Some(vec![
+                PromptArgument::new("red_band").with_description("Red channel filter (default: LSST_i)."),
+                PromptArgument::new("green_band").with_description("Green channel filter (default: LSST_r)."),
+                PromptArgument::new("blue_band").with_description("Blue channel filter (default: LSST_g)."),
+            ]),
+        )
+        .with_title("Make a 3-band RGB composite"),
+        Prompt::new(
+            "population_photometry",
+            Some("Build a simple stellar population (SSP) and inspect integrated magnitudes, colors, SBF, and evolutionary phases."),
+            Some(vec![
+                PromptArgument::new("imf").with_description("IMF preset: kroupa, salpeter, or scalo (default: kroupa)."),
+                PromptArgument::new("num_stars").with_description("Number of stars to sample (default: 100000)."),
+            ]),
+        )
+        .with_title("Analyze a stellar population"),
+        Prompt::new(
+            "setup_mist_data",
+            Some("Check registered MIST v1.2 isochrone grids and register a local grid or fetch a verified archive."),
+            Some(vec![PromptArgument::new("photometric_system").with_description("Photometric system, e.g. LSST, HSC, ACS_WFC, JWST_NIRCam (default: LSST).")]),
+        )
+        .with_title("Set up MIST isochrone data"),
+    ]
+}
+
+fn render_prompt(name: &str, args: &serde_json::Map<String, Value>) -> Result<GetPromptResult, McpError> {
+    let arg = |k: &str, def: &str| args.get(k).and_then(Value::as_str).unwrap_or(def).to_string();
+    match name {
+        "simulate_galaxy" => {
+            let morph = arg("morphology", "sersic");
+            let bands = arg("bands", "LSST_g,LSST_r,LSST_i");
+            let dist = arg("distance_mpc", "5");
+            let text = format!(
+                "Simulate a mock galaxy at {dist} Mpc with {morph} morphology in bands [{bands}] using artpop-rust:\n\
+                 1. Check available MIST datasets with `artpop_data_list` (or import a CSV/PARSEC isochrone via `artpop_isochrone_import`).\n\
+                 2. Run the entire pipeline in one fast call via `artpop_simulate_run` (it builds the population, spatial model, PSF, and all bands in memory, and exports FITS/PNG directly):\n\
+                    - Pass `execution: {{\"seed\": \"0000000000000064\"}}` (16 lowercase hex digits).\n\
+                    - Set `outputs.retain` (e.g. `[\"observations\"]`) if you do not need intermediate population/source artifacts persisted.\n\
+                 3. Preview any observation plane with `artpop_image_preview` (returns an inline PNG image!) or make a color image with `artpop_image_rgb`.\n\
+                 4. Inspect the schema & example anytime with `artpop_system_schema` (`operation: \"simulate.run\"`)."
+            );
+            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("Guided mock galaxy simulation workflow"))
+        }
+        "make_rgb_image" => {
+            let r = arg("red_band", "LSST_i");
+            let g = arg("green_band", "LSST_r");
+            let b = arg("blue_band", "LSST_g");
+            let text = format!(
+                "Produce a 3-band Lupton asinh RGB composite ({r} / {g} / {b}) with artpop-rust:\n\
+                 1. Run `artpop_simulate_run` with observations for `{b}`, `{g}`, and `{r}` so all three bands share the exact same stars and positions.\n\
+                 2. Pass the three returned `observation_artifact_id` values to `artpop_image_rgb` as `red` (`{r}`), `green` (`{g}`), and `blue` (`{b}`) with `q: 8`, `stretch: 5` (the tool returns an inline PNG preview!).\n\
+                 3. Export the PNG to disk if requested via `artpop_artifact_export` (`format: \"png\"`)."
+            );
+            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("Guided 3-band RGB composite workflow"))
+        }
+        "population_photometry" => {
+            let imf = arg("imf", "kroupa");
+            let n = arg("num_stars", "100000");
+            let text = format!(
+                "Build and analyze a {n}-star SSP with the {imf} IMF using artpop-rust:\n\
+                 1. Import an isochrone (`artpop_isochrone_import`) or select a MIST isochrone (`artpop_isochrone_mist`).\n\
+                 2. Build the population via `artpop_population_build` with `imf: {{\"kind\": \"{imf}\"}}`, `normalization: {{\"kind\": \"count\", \"value\": {n}}}`, and `execution: {{\"seed\": \"000000000000002a\"}}`.\n\
+                 3. Compute integrated magnitudes, SBF magnitudes, and colors with `artpop_population_photometry`.\n\
+                 4. Inspect evolutionary phase counts with `artpop_population_phases` and page sample stars with `artpop_population_query`."
+            );
+            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("Guided stellar population photometry workflow"))
+        }
+        "setup_mist_data" => {
+            let sys = arg("photometric_system", "LSST");
+            let text = format!(
+                "Set up verified MIST v1.2 isochrone data for photometric system `{sys}`:\n\
+                 1. Call `artpop_data_list` to see if `mist-v1.2-vvcrit0.4-{sys}` is already registered.\n\
+                 2. If you have a local MIST directory, register it offline with `artpop_data_import`.\n\
+                 3. Otherwise fetch and checksum-verify the archive explicitly with `artpop_data_fetch` (`photometric_system: \"{sys}\"`).\n\
+                 4. Verify integrity anytime with `artpop_data_verify`."
+            );
+            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("MIST v1.2 dataset setup workflow"))
+        }
+        other => Err(McpError::invalid_params(format!("Unknown prompt '{other}'."), None)),
+    }
+}
+
+/// Compact text companion of a structured envelope (UTF-8 char-boundary safe).
 fn summary_text(env: &Value) -> String {
     let mut s = json!({
         "status": env["status"],
@@ -73,34 +185,77 @@ fn summary_text(env: &Value) -> String {
         s["result"] = env["result"].clone();
     }
     let text = s.to_string();
-    if text.len() > 20_000 { format!("{}… (truncated; see structuredContent)", &text[..20_000]) } else { text }
+    if text.len() > 20_000 {
+        let mut cut = 20_000;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}… (truncated; see structuredContent)", &text[..cut])
+    } else {
+        text
+    }
 }
 
 impl ServerHandler for ArtpopMcp {
     fn get_info(&self) -> ServerConfig {
-        InitializeResult::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts().build())
             .with_server_info(Implementation::new("artpop-rust", artpop_core::ENGINE_VERSION).with_title("artpop-rust stellar population and image simulator"))
             .with_instructions(
-                "Scientific tools for artificial stellar populations and images (Rust port of ArtPop 0.1.2). \
-                 Start with artpop_system_capabilities; every request needs \"schema_version\": \"1\"; stochastic tools need \
-                 execution.seed (16 hex digits). Producing tools return artifact IDs (sha256:...) to pass to later tools; \
-                 export files with artpop_artifact_export. MIST data must be registered (artpop_data_import/artpop_data_fetch) before artpop_isochrone_mist.",
+                "High-performance scientific tools for artificial stellar populations and mock astronomical images (Rust port of ArtPop 0.1.2). \
+                 For end-to-end galaxy simulations prefer `artpop_simulate_run` (single fused pass across all bands, zero intermediate disk overhead). \
+                 `schema_version` defaults to \"1\" if omitted; stochastic tools require `execution.seed` (16 lowercase hex digits, e.g. \"000000000000002a\"). \
+                 Producing tools return content-addressed artifact IDs (`sha256:...`) cached in memory for instant reuse across calls; \
+                 export files with `artpop_artifact_export`. `artpop_image_preview` and `artpop_image_rgb` return inline PNG images. \
+                 Call `artpop_system_schema` for full JSON Schemas & runnable examples, or browse the built-in MCP prompts (`prompts/list`).",
             )
     }
 
     async fn list_tools(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(registry::all().iter().map(tool_for).collect()))
+        Ok(ListToolsResult::with_all_items(cached_tools().to_vec()))
+    }
+
+    async fn list_prompts(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListPromptsResult, McpError> {
+        Ok(ListPromptsResult::with_all_items(cached_prompts()))
+    }
+
+    async fn get_prompt(&self, request: GetPromptRequestParams, _context: RequestContext<RoleServer>) -> Result<GetPromptResponse, McpError> {
+        let args = request.arguments.unwrap_or_default();
+        Ok(render_prompt(&request.name, &args)?.into())
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, _context: RequestContext<RoleServer>) -> Result<CallToolResponse, McpError> {
         let def = registry::find(&request.name).ok_or_else(|| McpError::invalid_params(format!("Unknown tool '{}'.", request.name), Some(json!({ "tools": "see tools/list" }))))?;
-        let args = Value::Object(request.arguments.unwrap_or_default());
+        let mut map = request.arguments.unwrap_or_default();
+        // Ergonomic default: if an MCP client omits `schema_version`, fill in `"1"`
+        // while preserving strict rejection of unsupported values like `"2"`.
+        map.entry("schema_version".to_string()).or_insert_with(|| Value::String(artpop_service::SCHEMA_VERSION.to_string()));
+        let args = Value::Object(map);
         let svc = self.svc.clone();
         let id = def.id;
-        let env = tokio::task::spawn_blocking(move || svc.execute(id, args)).await.map_err(|e| McpError::internal_error(format!("Operation worker failed: {e}"), None))?;
+        let (env, inline_png) = tokio::task::spawn_blocking(move || {
+            let env = svc.execute(id, args);
+            let png = if env.status == "completed" && matches!(id, "image.preview" | "image.rgb") {
+                env.result
+                    .as_ref()
+                    .and_then(|r| r.get("preview_artifact_id"))
+                    .and_then(Value::as_str)
+                    .and_then(|pid| svc.store.load(pid, "/result/preview_artifact_id", &["preview"]).ok())
+                    .and_then(|l| l.bytes("png").ok())
+                    .filter(|b| b.len() <= MAX_INLINE_PREVIEW_BYTES)
+            } else {
+                None
+            };
+            (env, png)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("Operation worker failed: {e}"), None))?;
         let value = serde_json::to_value(&env).map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let mut result = if env.status == "error" { CallToolResult::structured_error(value.clone()) } else { CallToolResult::structured(value.clone()) };
-        result.content = vec![rmcp::model::ContentBlock::text(summary_text(&value))];
+        let mut blocks = vec![ContentBlock::text(summary_text(&value))];
+        if let Some(png_bytes) = inline_png {
+            blocks.push(ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(png_bytes), "image/png"));
+        }
+        result.content = blocks;
         Ok(result.into())
     }
 
@@ -117,7 +272,7 @@ impl ServerHandler for ArtpopMcp {
     async fn list_resource_templates(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListResourceTemplatesResult, McpError> {
         let t = |uri: &str, name: &str, mime: &str, d: &str| ResourceTemplate::new(uri, name).with_mime_type(mime).with_description(d);
         Ok(ListResourceTemplatesResult::with_all_items(vec![
-            t("artpop://schemas/{operation}/1", "operation-schema", "application/json", "Input JSON Schema of an operation."),
+            t("artpop://schemas/{operation}/1", "operation-schema", "application/json", "Input JSON Schema and runnable example of an operation."),
             t("artpop://artifacts/{artifact_id}/manifest", "artifact-manifest", "application/json", "Artifact manifest with member digests and metadata."),
             t("artpop://artifacts/{artifact_id}/preview", "artifact-preview", "image/png", "PNG preview (preview artifacts, or an automatic preview of image/observation artifacts)."),
             t("artpop://datasets/{dataset_id}/manifest", "dataset-manifest", "application/json", "Registered model dataset manifest."),

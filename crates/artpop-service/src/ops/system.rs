@@ -96,14 +96,107 @@ pub fn schema(_ctx: &Ctx, req: SchemaRequest) -> Result<OpOutput> {
     Ok(OpOutput::new(json!({ "operation": d.id, "mcp_tool": d.mcp_name(), "side": req.side, "schema": schema, "example": example(d.id) })))
 }
 
-/// Small executable request examples for discovery.
+/// Executable request examples for discovery (used by `system.schema`, CLI
+/// `--help`, `artpop-rust example`, and MCP schema resources).
 pub fn example(id: &str) -> Value {
     let seed = json!({ "seed": "000000000000002a" });
     match id {
-        "imf.sample" => json!({ "schema_version": "1", "imf": { "kind": "kroupa" }, "count": 1000, "m_min": 0.08, "m_max": 120, "execution": seed }),
-        "population.build" => json!({ "schema_version": "1", "isochrone": { "artifact_id": "sha256:..." }, "normalization": { "kind": "count", "value": 100000 }, "imf": { "kind": "kroupa" }, "distance": { "value": 10, "unit": "pc" }, "execution": seed }),
-        "psf.build" => json!({ "schema_version": "1", "kind": "moffat", "fwhm": { "value": 0.6, "unit": "arcsec" }, "pixel_scale_arcsec": 0.2, "width": 41, "height": 41 }),
+        "system.capabilities" => json!({ "schema_version": "1", "domain": "population" }),
+        "system.schema" => json!({ "schema_version": "1", "operation": "population.build" }),
+        "system.validate" => json!({ "schema_version": "1", "operation": "psf.build", "request": { "schema_version": "1", "kind": "moffat", "fwhm": { "value": 0.6, "unit": "arcsec" }, "pixel_scale_arcsec": 0.2 } }),
+        "system.estimate" => json!({ "schema_version": "1", "operation": "population.build", "request": { "schema_version": "1", "isochrone": { "artifact_id": "sha256:..." }, "normalization": { "kind": "count", "value": 1000000 } } }),
+        "system.citations" => json!({ "schema_version": "1", "artifact_ids": [] }),
+        "data.list" => json!({ "schema_version": "1" }),
+        "data.import" => json!({ "schema_version": "1", "path": "/path/to/MIST_v1.2_vvcrit0.4_LSST" }),
+        "data.fetch" => json!({ "schema_version": "1", "photometric_system": "LSST", "rotation": 0.4 }),
+        "data.verify" => json!({ "schema_version": "1", "dataset_id": "mist-v1.2-vvcrit0.4-LSST" }),
+        "filters.list" => json!({ "schema_version": "1", "systems": ["LSST"] }),
+        "filters.inspect" => json!({ "schema_version": "1", "filters": ["LSST_g", "LSST_r", "LSST_i"] }),
+        "filters.convert" => json!({ "schema_version": "1", "filter": "LSST_i", "from": "AB", "to": "Vega", "values": [20.0, 22.0] }),
+        "imf.evaluate" => json!({ "schema_version": "1", "imf": { "kind": "kroupa" }, "masses": [0.1, 0.5, 1.0, 10.0] }),
+        "imf.integrate" => json!({ "schema_version": "1", "imf": { "kind": "kroupa" }, "m_min": 0.1, "m_max": 120.0, "moment": "mass" }),
+        "imf.sample" => json!({ "schema_version": "1", "imf": { "kind": "kroupa" }, "count": 10000, "m_min": 0.08, "m_max": 120, "execution": seed }),
+        "imf.build" => json!({ "schema_version": "1", "imf": { "kind": "kroupa" }, "target_initial_mass": { "value": 10000, "unit": "Msun" }, "execution": seed }),
+        "isochrone.import" => json!({
+            "schema_version": "1",
+            "format": "csv",
+            "path": "fixtures/lsst_feh_m1.00_10gyr_iso.csv",
+            "magnitude_columns": { "LSST_g": "LSST_g", "LSST_r": "LSST_r", "LSST_i": "LSST_i" },
+            "magnitude_system": "AB",
+            "eep_column": "EEP"
+        }),
+        "isochrone.mist" => json!({ "schema_version": "1", "log_age_yr": 10.0, "feh": -1.5, "photometric_systems": ["LSST"], "magnitude_system": "AB" }),
+        "isochrone.inspect" => json!({ "schema_version": "1", "artifact_id": "sha256:..." }),
+        "isochrone.integrated" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "imf": { "kind": "kroupa" }, "bands": ["LSST_g", "LSST_i"] }),
+        "population.build" => json!({
+            "schema_version": "1",
+            "isochrone": { "artifact_id": "sha256:..." },
+            "normalization": { "kind": "count", "value": 100000 },
+            "imf": { "kind": "kroupa" },
+            "distance": { "value": 5, "unit": "Mpc" },
+            "execution": seed
+        }),
+        "population.inspect" => json!({ "schema_version": "1", "artifact_id": "sha256:..." }),
+        "population.photometry" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "bands": ["LSST_g", "LSST_i"], "colors": [["LSST_g", "LSST_i"]] }),
+        "population.query" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "columns": ["initial_mass", "current_mass", "LSST_g", "LSST_i"], "page": { "limit": 10 } }),
+        "population.update" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "distance": { "value": 10, "unit": "Mpc" }, "extinction_mag": 0.1 }),
+        "population.phases" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "mode": "counts" }),
+        "source.build" => json!({
+            "schema_version": "1",
+            "population": { "artifact_id": "sha256:..." },
+            "spatial_model": { "kind": "sersic", "effective_radius": { "value": 250, "unit": "pc" }, "n": 0.8, "ellipticity": 0.3, "theta": { "value": 135, "unit": "deg" } },
+            "geometry": { "width": 701, "height": 701, "pixel_scale_arcsec": 0.2 },
+            "execution": seed
+        }),
+        "source.inspect" => json!({ "schema_version": "1", "artifact_id": "sha256:..." }),
+        "source.query" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "columns": ["x", "y", "LSST_i"], "page": { "limit": 10 } }),
         "spatial.grid-build" => json!({ "schema_version": "1", "weights_yx": [[0, 1], [2, 3]], "width": 2, "height": 2 }),
+        "spatial.sample" => json!({ "schema_version": "1", "distribution": { "kind": "uniform" }, "count": 100000, "geometry": { "width": 501, "height": 501 }, "execution": seed }),
+        "psf.build" => json!({ "schema_version": "1", "kind": "moffat", "fwhm": { "value": 0.6, "unit": "arcsec" }, "pixel_scale_arcsec": 0.2, "width": 41, "height": 41 }),
+        "image.histogram" => json!({ "schema_version": "1", "positions": { "artifact_id": "sha256:..." } }),
+        "image.convolve" => json!({ "schema_version": "1", "image": { "artifact_id": "sha256:..." }, "psf": { "artifact_id": "sha256:..." } }),
+        "image.preview" => json!({ "schema_version": "1", "image": { "artifact_id": "sha256:..." }, "stretch": "asinh", "colormap": "magma" }),
+        "image.rgb" => json!({ "schema_version": "1", "red": { "artifact_id": "sha256:..." }, "green": { "artifact_id": "sha256:..." }, "blue": { "artifact_id": "sha256:..." }, "q": 8.0, "stretch": 5.0 }),
+        "observe.ideal" => json!({ "schema_version": "1", "source": { "artifact_id": "sha256:..." }, "bandpass": "LSST_i", "psf": { "artifact_id": "sha256:..." }, "output_zpt": 27.0 }),
+        "observe.artificial" => json!({
+            "schema_version": "1",
+            "source": { "artifact_id": "sha256:..." },
+            "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4.0 },
+            "bandpass": "LSST_i",
+            "exposure_s": 900.0,
+            "sky_sb_mag_arcsec2": 21.0,
+            "psf": { "artifact_id": "sha256:..." },
+            "execution": seed
+        }),
+        "observation.inspect" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "statistics": true }),
+        "simulate.run" => json!({
+            "schema_version": "1",
+            "population": {
+                "isochrone": { "artifact_id": "sha256:..." },
+                "normalization": { "kind": "current_mass", "value": 1e6, "unit": "Msun" },
+                "imf": { "kind": "kroupa" },
+                "distance": { "value": 5, "unit": "Mpc" },
+                "mag_limit": { "magnitude": 29.0, "band": "LSST_i" }
+            },
+            "source": {
+                "spatial_model": { "kind": "sersic", "effective_radius": { "value": 250, "unit": "pc" }, "n": 0.8, "ellipticity": 0.3, "theta": { "value": 135, "unit": "deg" } },
+                "geometry": { "width": 701, "height": 701, "pixel_scale_arcsec": 0.2 }
+            },
+            "psf": { "kind": "moffat", "fwhm": { "value": 0.6, "unit": "arcsec" }, "width": 41, "height": 41 },
+            "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4.0 },
+            "observations": [
+                { "bandpass": "LSST_g", "exposure_s": 900, "sky_sb_mag_arcsec2": 22 },
+                { "bandpass": "LSST_i", "exposure_s": 1800, "sky_sb_mag_arcsec2": 20 }
+            ],
+            "render": { "kind": "artificial", "boundary": "wrap", "output_zpt": 27 },
+            "outputs": { "directory": "./out", "export_formats": ["fits", "png"] },
+            "execution": seed
+        }),
+        "artifact.list" => json!({ "schema_version": "1" }),
+        "artifact.inspect" => json!({ "schema_version": "1", "artifact_id": "sha256:..." }),
+        "artifact.export" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "destination": "out/image.fits", "format": "fits" }),
+        "job.submit" => json!({ "schema_version": "1", "operation": "imf.sample", "request": { "schema_version": "1", "count": 100000, "execution": seed } }),
+        "job.status" | "job.cancel" | "job.result" => json!({ "schema_version": "1", "job_id": "job-..." }),
         _ => json!({ "schema_version": "1" }),
     }
 }

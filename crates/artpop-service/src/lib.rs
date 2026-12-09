@@ -12,6 +12,7 @@
 pub mod codec;
 pub mod config;
 pub mod ops;
+pub mod recipe;
 pub mod registry;
 pub mod store;
 pub mod types;
@@ -205,13 +206,35 @@ pub fn parse_request<T: for<'de> serde::Deserialize<'de>>(v: Value, prefix: &str
 }
 
 fn process_peak_rss() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/self/status").ok()?;
-    s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).map(|kb| kb * 1024)
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/self/status")
+            && let Some(bytes) = s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).map(|kb| kb * 1024)
+        {
+            return Some(bytes);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: getrusage writes into a valid rusage struct for RUSAGE_SELF.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+            let rss = unsafe { usage.assume_init() }.ru_maxrss;
+            if rss > 0 {
+                // macOS reports ru_maxrss in bytes; Linux/BSD report KiB.
+                #[cfg(target_vendor = "apple")]
+                return Some(rss as u64);
+                #[cfg(not(target_vendor = "apple"))]
+                return Some(rss as u64 * 1024);
+            }
+        }
+    }
+    None
 }
 
 impl Service {
     pub fn new(config: ServiceConfig) -> Service {
-        let store = Store::new(config.artifact_root.clone());
+        let store = Store::with_options(config.artifact_root.clone(), config.cache_bytes, config.ephemeral);
         Service { config, store }
     }
 

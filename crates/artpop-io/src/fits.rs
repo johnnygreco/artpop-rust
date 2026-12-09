@@ -167,7 +167,7 @@ pub fn encode_header(width: usize, height: usize, keys: &[(&str, Key, &str)], ex
 /// bytes are identical to [`encode_image`] of the same image.
 pub struct ImageWriter {
     file: std::fs::File,
-    hasher: sha2::Sha256,
+    hasher: Option<sha2::Sha256>,
     swapped: Vec<u8>,
     data_bytes_written: usize,
     data_bytes_expected: usize,
@@ -175,15 +175,24 @@ pub struct ImageWriter {
 }
 
 impl ImageWriter {
-    /// Create `path` and write the header.
+    /// Create `path` and write the header (computing a running SHA-256 digest).
     pub fn create(path: &Path, width: usize, height: usize, keys: &[(&str, Key, &str)], extra_cards: &[String]) -> Result<ImageWriter> {
+        Self::create_with_digest(path, width, height, keys, extra_cards, true)
+    }
+
+    /// Create `path` and write the header, optionally skipping SHA-256 hashing
+    /// when the caller does not report a file digest (e.g. `simulate.run`).
+    pub fn create_with_digest(path: &Path, width: usize, height: usize, keys: &[(&str, Key, &str)], extra_cards: &[String], compute_digest: bool) -> Result<ImageWriter> {
         use sha2::Digest;
         use std::io::Write;
         let header = encode_header(width, height, keys, extra_cards)?;
         let mut file = std::fs::File::create(path).map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot create {}: {e}", path.display())))?;
         file.write_all(&header).map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot write {}: {e}", path.display())))?;
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&header);
+        let hasher = compute_digest.then(|| {
+            let mut h = sha2::Sha256::new();
+            h.update(&header);
+            h
+        });
         Ok(ImageWriter { file, hasher, swapped: Vec::new(), data_bytes_written: 0, data_bytes_expected: width * height * 8, path: path.to_path_buf() })
     }
 
@@ -196,20 +205,43 @@ impl ImageWriter {
             return Err(Error::internal("FITS pixel stream does not match the image shape."));
         }
         let ImageWriter { file, hasher, swapped, path, .. } = self;
-        swapped.clear();
-        swapped.resize(le.len(), 0);
+        if swapped.capacity() < le.len() {
+            *swapped = Vec::with_capacity(le.len());
+        }
+        // SAFETY: every byte in `0..le.len()` is overwritten below before any read.
+        unsafe { swapped.set_len(le.len()) };
         swapped.par_chunks_mut(8 << 15).zip(le.par_chunks(8 << 15)).for_each(|(dst, src)| {
             for (d, s) in dst.as_chunks_mut::<8>().0.iter_mut().zip(src.as_chunks::<8>().0) {
-                *d = [s[7], s[6], s[5], s[4], s[3], s[2], s[1], s[0]];
+                *d = u64::from_ne_bytes(*s).swap_bytes().to_ne_bytes();
             }
         });
-        let (written, ()) = rayon::join(|| file.write_all(swapped), || hasher.update(&*swapped));
-        written.map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot write {}: {e}", path.display())))?;
+        if let Some(h) = hasher {
+            let (written, ()) = rayon::join(|| file.write_all(swapped), || h.update(&*swapped));
+            written.map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot write {}: {e}", path.display())))?;
+        } else {
+            file.write_all(swapped).map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot write {}: {e}", path.display())))?;
+        }
         self.data_bytes_written += le.len();
         Ok(())
     }
 
-    /// Pad the data unit, flush, and return the SHA-256 hex digest of the file.
+    /// Append native-endian `f64` pixels directly (for zero-read in-memory
+    /// exports without copying through an intermediate byte buffer).
+    pub fn push_f64s(&mut self, values: &[f64]) -> Result<()> {
+        if cfg!(target_endian = "little") {
+            // SAFETY: f64 slice viewed as little-endian bytes on a little-endian host.
+            let le = unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 8) };
+            self.push_le_f64_bytes(le)
+        } else {
+            let mut le = Vec::with_capacity(values.len() * 8);
+            for v in values {
+                le.extend_from_slice(&v.to_le_bytes());
+            }
+            self.push_le_f64_bytes(&le)
+        }
+    }
+
+    /// Pad the data unit, flush, and return the SHA-256 hex digest (empty if disabled).
     pub fn finish(mut self) -> Result<String> {
         use sha2::Digest;
         use std::io::Write;
@@ -217,16 +249,27 @@ impl ImageWriter {
             return Err(Error::internal("FITS pixel stream ended before the image was complete."));
         }
         let pad = self.data_bytes_expected.div_ceil(RECORD) * RECORD - self.data_bytes_expected;
-        let zeros = vec![0u8; pad];
-        self.file.write_all(&zeros).map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot write {}: {e}", self.path.display())))?;
-        self.hasher.update(&zeros);
+        let zeros = [0u8; RECORD];
+        self.file.write_all(&zeros[..pad]).map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot write {}: {e}", self.path.display())))?;
         self.file.flush().map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot write {}: {e}", self.path.display())))?;
-        let mut hex = String::with_capacity(64);
-        for b in self.hasher.finalize() {
-            hex.push_str(&format!("{b:02x}"));
-        }
-        Ok(hex)
+        Ok(match self.hasher {
+            Some(mut h) => {
+                h.update(&zeros[..pad]);
+                hex_encode(&h.finalize())
+            }
+            None => String::new(),
+        })
     }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
 }
 
 /// Encode a 64-bit float primary image HDU with the given keys and verbatim

@@ -253,6 +253,9 @@ impl LazyPopulation {
 
 pub fn load_population(ctx: &Ctx, id: &str, pointer: &str) -> Result<Population> {
     let l = ctx.store().load(id, pointer, &["population"])?;
+    if let Some(rp) = crate::recipe::RecipePopulation::try_load(&l)? {
+        return rp.materialize();
+    }
     let filters: Vec<String> = l.meta("filters")?;
     let components: Vec<Component> = l.meta("components")?;
     let opt = |name: &str| -> Result<Option<Vec<f64>>> { if l.has(name) { Ok(Some(l.f64s(name)?)) } else { Ok(None) } };
@@ -283,15 +286,20 @@ pub fn load_population(ctx: &Ctx, id: &str, pointer: &str) -> Result<Population>
 // ---------------------------------------------------------------- positions
 
 pub fn positions_bundle(p: Positions, geometry: &Geometry, extra: Value) -> (Value, Vec<Member>) {
+    let outside = p.outside_count();
     let meta = json!({
         "geometry": geometry,
         "generated": p.generated,
         "retained": p.x.len(),
-        "outside": p.outside_count(),
+        "outside": outside,
         "sampling": extra,
     });
     let n = p.x.len();
-    let mut members = vec![Member::bools("inside", &p.inside)];
+    let mut members = Vec::new();
+    // Omit the inside mask when every retained position is inside.
+    if outside > 0 && p.inside.iter().any(|v| !*v) {
+        members.push(Member::bools("inside", &p.inside));
+    }
     if let Some(index) = &p.index
         && !is_identity(index)
     {
@@ -304,10 +312,15 @@ pub fn positions_bundle(p: Positions, geometry: &Geometry, extra: Value) -> (Val
 
 pub fn load_positions(ctx: &Ctx, id: &str, pointer: &str) -> Result<(Positions, Geometry)> {
     let l = ctx.store().load(id, pointer, &["positions"])?;
+    if let Some((recipe, geom, grid)) = crate::recipe::try_load_positions_recipe(&l)? {
+        let prep = recipe.prepare(grid.as_ref(), ctx.exec.max_grid_pixels)?;
+        let pos = recipe.materialize(&prep, &geom)?;
+        return Ok((pos, geom));
+    }
     let mut xy = l.f64s_many(&["x".into(), "y".into()])?.into_iter();
     let (x, y) = (xy.next().unwrap(), xy.next().unwrap());
     let index = if l.has("index") { Some(l.u64s("index")?) } else { None };
-    let inside = l.bools("inside")?;
+    let inside = if l.has("inside") { l.bools("inside")? } else { vec![true; x.len()] };
     if y.len() != x.len() || inside.len() != x.len() || index.as_ref().is_some_and(|v| v.len() != x.len()) {
         return Err(Error::new(ErrorCode::DataCorrupt, "Positions columns have inconsistent lengths."));
     }
@@ -376,7 +389,11 @@ impl SourceData {
 }
 
 pub fn source_bundle(s: SourceData) -> (Value, Vec<Member>) {
-    let mut members = vec![Member::bools("inside", &s.inside)];
+    let inside_count = s.inside.iter().filter(|v| **v).count();
+    let mut members = Vec::new();
+    if inside_count < s.inside.len() {
+        members.push(Member::bools("inside", &s.inside));
+    }
     if s.component.iter().any(|v| *v != 0) {
         members.push(Member::u32("component", &s.component));
     }
@@ -392,7 +409,7 @@ pub fn source_bundle(s: SourceData) -> (Value, Vec<Member>) {
         "bands": s.bands,
         "magnitude_system": s.magnitude_system,
         "num_stars": s.len(),
-        "inside": s.inside.iter().filter(|v| **v).count(),
+        "inside": inside_count,
         "labels": s.labels.as_ref().map(|l| &l.0),
         "smooth_components": s.smooth,
         "components": s.components,
@@ -454,6 +471,9 @@ pub fn load_source(ctx: &Ctx, id: &str, pointer: &str) -> Result<SourceData> {
 /// Load a source reading only the requested columns.
 pub fn load_source_with(ctx: &Ctx, id: &str, pointer: &str, load: &SourceLoad) -> Result<SourceData> {
     let l = ctx.store().load(id, pointer, &["source"])?;
+    if let Some(rs) = crate::recipe::RecipeSource::try_load(&l)? {
+        return rs.materialize(load, ctx.exec.max_grid_pixels);
+    }
     let bands: Vec<String> = l.meta("bands")?;
     let labels: Option<Labels> = l.meta("labels")?;
     let labels = match (labels, load.labels) {
@@ -470,12 +490,13 @@ pub fn load_source_with(ctx: &Ctx, id: &str, pointer: &str, load: &SourceLoad) -
     let x = cols.next().unwrap();
     let y = cols.next().unwrap();
     let mags: Vec<Vec<f64>> = wanted.iter().map(|w| if *w { cols.next().unwrap() } else { Vec::new() }).collect();
+    let inside = if l.has("inside") { l.bools("inside")? } else { vec![true; x.len()] };
     let s = SourceData {
         geometry: l.meta("geometry")?,
         magnitude_system: l.meta("magnitude_system")?,
         x,
         y,
-        inside: l.bools("inside")?,
+        inside,
         mags,
         component: if load.component { u32_or_zero(&l, "component", n)? } else { Vec::new() },
         star_index: if load.star_index { u64_or_identity(&l, "star_index", n)? } else { Vec::new() },

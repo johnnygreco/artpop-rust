@@ -7,34 +7,40 @@ A Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) 
 ## Quick start
 
 ```bash
-cargo build --release                      # needs Rust 1.99, a C/C++ compiler, CMake >= 3.5
+cargo build --release                      # needs Rust >= 1.88, a C/C++ compiler, CMake >= 3.5
 B=./target/release/artpop-rust
 
-$B operations                               # the 68 operations and their MCP tool names
-$B system schema --operation population.build --pretty
+$B operations                               # all 68 operations and their MCP tool names (filter by domain: `$B operations population`)
+$B population --help                        # list every operation in a domain
+$B population build --help                  # schema-driven fields, defaults, and runnable JSON example
+$B example simulate.run                     # print a ready-to-run JSON request for any operation
 
 # Import the bundled test isochrone, sample a population, place it, and observe it.
 ISO=$($B isochrone import --input examples/isochrone-import.json --get /result/isochrone_artifact_id)
 POP=$($B population build --input examples/population.json --set isochrone.artifact_id=$ISO \
-        --seed 000000000000002a --get /result/population_artifact_id)
+        --seed 42 --get /result/population_artifact_id)
 $B population photometry --set artifact_id=$POP --format text
 $B simulate run --input examples/simulate-artificial.json --set population.isochrone.artifact_id=$ISO \
         --set outputs.directory=out --format text          # FITS planes + PNG previews in ./out
 
 examples/run.sh                              # the same chain as a script
 
-# MCP over stdio (file access confined to the artifact/data directories and --allow-path roots)
+# Streaming batch session over one warm cached process (zero startup overhead; --ephemeral skips disk)
+$B --ephemeral batch --input -
+
+# MCP over stdio (auto-defaults schema_version, inline PNG previews, guided prompts, warm LRU cache)
 $B mcp serve --artifact-dir ./artifacts --data-dir ./models
+$B mcp config --artifact-dir ./artifacts --data-dir ./models   # ready-to-paste client JSON config
 
 # MIST grids are explicit data: fetch (verified, atomically published) or register a local copy.
 $B data fetch --set photometric_system=LSST --data-dir ./models
 ```
 
-Every command prints one JSON result envelope on stdout (`--format text` for a human summary). Diagnostics go to stderr. Exit codes are 0 for success, 2 for validation errors, 3 for missing data, 4 for resource limits, 5 for I/O or network errors, 6 for numerical failures, 7 for job conflicts, and 130 for cancellation. Producing operations return content-addressed artifact IDs (`sha256:…`) that later requests reference; files are written only by `artifact.export` and `simulate.run`. Stochastic operations require `execution.seed` (16 hex digits), and identical requests yield identical artifacts. MIST grids are never downloaded implicitly. Register one with `data import` or fetch it with `data fetch`; every read of a registered file is digest-verified. See [examples/](examples/) for complete requests.
+Every command prints one JSON result envelope on stdout (`--format text` for a human summary with elapsed time and peak RSS). Diagnostics go to stderr. Exit codes are 0 for success, 2 for validation errors, 3 for missing data, 4 for resource limits, 5 for I/O or network errors, 6 for numerical failures, 7 for job conflicts, and 130 for cancellation. Producing operations return content-addressed artifact IDs (`sha256:…`) that later requests reference; files are written only by `artifact.export` and `simulate.run`. Stochastic operations require `execution.seed` (16 hex digits in JSON; the CLI `--seed` flag also accepts integers like `--seed 42`, `0x` hex, or `--random-seed`), and identical requests yield identical artifacts. Use `--set KEY=JSON` to fill fields absent from `--input`, or `--override KEY=JSON` to explicitly replace template fields. MIST grids are never downloaded implicitly. Register one with `data import` or fetch it with `data fetch`; every read of a registered file is digest-verified. See [examples/](examples/) for complete requests.
 
 ## Verification
 
-- **Rust tests:** 97, covering unit, deviation-regression, workflow, coverage, CLI, and MCP-client tests (`cargo test --workspace`). Each of the 68 operations is exercised directly. Unit tests also pin the FITS encoder to CFITSIO's bytes and the parallel histogram, sums, samplers, and CSV parser to their sequential forms.
+- **Rust tests:** 107, covering unit, accuracy (`<= 2` ULP fastmath, bit-exact NEON ChaCha8, bit-exact fused detector noise, guide-table CDF/IMF, separable/sparse FFT, streaming populations), deviation-regression, workflow, bundle round-trip, coverage, CLI, and MCP-client tests (`cargo test --workspace`). Each of the 68 operations is exercised directly. Unit tests also pin the FITS encoder to CFITSIO's bytes and the parallel histogram, sums, samplers, and CSV parser to their sequential forms.
 - **Python reference comparisons:** 36 tests (`validation/`, run with `--require-rust`). These are the 5 original end-to-end workflows (histogram exactly equal, ideal image to 1.1e-15 relative L1, statistical noise, population, and grid checks), 4 comparator self-tests, and 27 extended checks: IMFs, isochrone integrals against a 50-digit oracle, magnitude limits and inversion, all SciPy interpolation kinds, all four PSF modes, wrap/fill convolution, smooth amplitudes, detector conversions, 164 filters and zero points, MIST selection bit-for-bit, and sampler statistics.
 - **MIST data:** a live `data.fetch` from mist.science reproduced the analysis grid byte for byte. MIST isochrones (on- and off-grid [Fe/H]) match ArtPop's `MISTIsochrone` exactly.
 - **Deliberate differences** from ArtPop (corrected defects, documented options) are listed with their regression tests in [IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md#deliberate-differences-from-artpop-012-rust-v1).
@@ -58,6 +64,32 @@ These are fresh-process workflow timings on a 4-vCPU AMD EPYC 7B13 VM. Rust time
 | MIST LSST 10 Gyr, 1e7 Msun fully sampled (2.3e7 stars) → photometry | 21.36 s | 3.300 s | 6.5× |
 
 The geometric-mean speedup is 9.9×, and peak memory was lower for Rust in every workflow. At 100k stars, most of ArtPop's time is its roughly 1.2 s of imports, so those rows mostly measure startup. The scale rows show compute and I/O costs. The last row is the compute-bound reference: without a magnitude cutoff ArtPop draws 2.3e7 stars and interpolates nine columns for each, which takes it 20 s; Rust spends 2.2 s building (half of it content-hashing and writing 2.2 GB of columns) that population and 0.6 s on its photometry.
+
+### Reproducible benchmarking & GitHub CI
+
+[`tools/perf_suite.py`](tools/perf_suite.py) provides an offline, zero-dependency benchmark harness (stdlib Python 3.10+ + bundled `fixtures/lsst_feh_m1.00_10gyr_iso.csv`) covering both end-to-end CLI workflows and core Rust compute kernels (`crates/artpop-core/examples/kernel_bench.rs`):
+
+```bash
+# One-command interleaved ABBA paired A/B benchmark against main (builds both commits cleanly)
+python3 tools/perf_suite.py ab-git --base-ref main --suite standard --repeat 6
+
+# Single-binary baseline (end-to-end workflows + 17 core kernels)
+cargo build --release --bin artpop-rust --example kernel_bench
+python3 tools/perf_suite.py run \
+  --bin ./target/release/artpop-rust \
+  --kernel-bin ./target/release/examples/kernel_bench \
+  --suite standard --repeat 6 --json perf-report.json --markdown perf-report.md
+```
+
+Why results are dependable across laptops and shared GitHub Actions runners:
+- **Interleaved ABBA pairing:** `ab` / `ab-git` alternates `base` and `head` runs on the same machine (balanced even repetitions, pinned `RAYON_NUM_THREADS`, `ARTPOP_*` env vars stripped), cancelling thermal and noisy-neighbor drift.
+- **Multi-metric isolation:** each sample runs in a fresh temporary directory (immediately deleted afterward) and captures wall time, in-process `elapsed_ms`, peak RSS (Linux `/proc/self/status` `VmHWM` free of Python's `vfork` RSS floor; macOS `wait4` `ru_maxrss`), artifact disk footprint, and load range.
+- **Scientific parity gate:** every sample validates output integrity, checks intra-head repeatability across repetitions, and cross-checks scientific outputs (and kernel checksums) between `base` and `head`.
+- **Statistically gated regression detection:** deterministic bootstrap 95% CIs on paired ratios gate wall time, in-process time, and peak RSS (`>15%`, 95% CI excluding `1.0×`, requiring `n >= 5` samples), distinguishing `faster`, `same`, `slower`, `noisy`, `inconclusive`, `insufficient`, and `REGRESSION`.
+
+GitHub Actions workflows:
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml): runs `clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, harness unit tests, and the `examples/run.sh` smoke test on Linux and macOS.
+- [`.github/workflows/perf.yml`](.github/workflows/perf.yml): on every PR to `main`, builds both the PR base and head release binaries on the same runner, executes interleaved ABBA A/B benchmarks, uploads `perf-report.json` / `perf-report.md` artifacts, writes the GitHub Job Summary, and posts/updates a sticky PR performance comment. On pushes to `main` (or manual `workflow_dispatch`), it records a baseline report (or compares against any optional `base_ref`).
 
 ## Side by side
 

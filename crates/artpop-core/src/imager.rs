@@ -7,9 +7,10 @@
 //! area in both paths (ArtPop 0.1.2 omits it for zero points).
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::fastmath;
 use crate::image::Image;
 use crate::mem;
-use crate::rng::{MAX_POISSON_MEAN, Seed, par_blocks, par_blocks_zip};
+use crate::rng::{BLOCK, MAX_POISSON_MEAN, PtrsParams, Seed};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -114,18 +115,20 @@ impl Instrument {
     /// Expected counts for each magnitude (ArtPop `mag_to_counts`).
     pub fn mag_to_counts(&self, mags: &[f64], band: &str, exptime: f64) -> Result<Vec<f64>> {
         crate::error::require_positive(exptime, "/exposure_s", "Exposure time")?;
-        match &self.calibration {
-            Calibration::Physical { bands, efficiency, .. } => {
-                let b = bands.iter().find(|b| b.name == band).ok_or_else(|| self.missing(band))?;
-                let area = self.area_cm2().unwrap();
-                let (dlam, lam_eff, eff) = (b.dlam_angstrom, b.lam_eff_angstrom, *efficiency);
-                Ok(mem::par_map_f64(mags, |m| (dlam / lam_eff) * fnu_from_ab(m) / H_ERG_S * area * exptime * eff))
-            }
-            Calibration::Instrumental { zero_points } => {
-                let z = zero_points.iter().find(|z| z.0 == band).ok_or_else(|| self.missing(band))?.1;
-                Ok(mem::par_map_f64(mags, |m| 10f64.powf(0.4 * (z - m)) * exptime))
-            }
-        }
+        let factor = self.count_factor(band, exptime)?;
+        let mut out = mem::zeroed_f64(mags.len());
+        out.par_chunks_mut(mem::PAR_CHUNK).zip(mags.par_chunks(mem::PAR_CHUNK)).for_each(|(o, m)| {
+            fastmath::pow10_neg04_scaled_slice(m, factor, o);
+        });
+        Ok(out)
+    }
+
+    /// Factor `F` such that `counts(m) = F * 10^(-0.4 * m)`, validated for
+    /// positive exposure time (useful for streaming deposition without
+    /// materializing a full counts array).
+    pub fn mag_count_scale(&self, band: &str, exptime: f64) -> Result<f64> {
+        crate::error::require_positive(exptime, "/exposure_s", "Exposure time")?;
+        self.count_factor(band, exptime)
     }
 
     /// Counts per pixel for a surface brightness in mag/arcsec^2.
@@ -193,24 +196,69 @@ pub fn sanitize_expected(img: &mut Image) -> Result<u64> {
 /// Poisson realization of `expected + sky` plus Gaussian read noise, drawn
 /// in pixel blocks from the streams `observe.shot_noise/<band>` and
 /// `observe.read_noise/<band>` (deterministic for any thread count).
+///
+/// Shot noise and read noise are fused into one pass over memory; pixels with
+/// `expected == 0.0` reuse precomputed sky PTRS/multiplication parameters.
+/// Every bit of the output is identical to the two-pass `rust-v1` definition.
 pub fn realize_counts(expected: &Image, sky: f64, read_noise: f64, seed: Seed, band: &str) -> Result<Image> {
     crate::error::require_nonnegative(sky, "/sky_sb_mag_arcsec2", "Sky counts")?;
-    if let Some(i) = expected.data.par_iter().with_min_len(mem::PAR_CHUNK).position_first(|e| e + sky > MAX_POISSON_MEAN) {
+    let sky_ptrs = (sky >= 10.0).then(|| PtrsParams::new_full(sky));
+    let sky_enlam = (sky > 0.0 && sky < 10.0).then(|| (-sky).exp());
+    let mut out = mem::zeroed_f64(expected.data.len());
+    let overflow: Vec<Option<usize>> = out
+        .par_chunks_mut(BLOCK)
+        .zip(expected.data.par_chunks(BLOCK))
+        .enumerate()
+        .map(|(k, (chunk, e))| {
+            let block = format!("block{k}");
+            let mut st_shot = seed.stream("observe.shot_noise", &[band, &block]);
+            let mut st_read = (read_noise > 0.0).then(|| seed.stream("observe.read_noise", &[band, &block]));
+            let draw_shot = |st: &mut crate::rng::Stream, ev: f64| -> Option<f64> {
+                let lam = ev + sky;
+                if lam > MAX_POISSON_MEAN {
+                    return None;
+                }
+                let n = if ev == 0.0 {
+                    if let Some(ref sp) = sky_ptrs {
+                        st.poisson_ptrs_precomputed(sp)
+                    } else if let Some(enlam) = sky_enlam {
+                        st.poisson_small(enlam)
+                    } else {
+                        0
+                    }
+                } else {
+                    st.poisson(lam)
+                };
+                Some(n as f64)
+            };
+            if let Some(ref mut sr) = st_read {
+                let pairs = chunk.len() / 2;
+                for p in 0..pairs {
+                    let i0 = 2 * p;
+                    let i1 = i0 + 1;
+                    let Some(s0) = draw_shot(&mut st_shot, e[i0]) else { return Some(k * BLOCK + i0) };
+                    let Some(s1) = draw_shot(&mut st_shot, e[i1]) else { return Some(k * BLOCK + i1) };
+                    let (z0, z1) = sr.normal_pair_uncached();
+                    chunk[i0] = s0 + read_noise * z0;
+                    chunk[i1] = s1 + read_noise * z1;
+                }
+                if chunk.len() % 2 == 1 {
+                    let last = chunk.len() - 1;
+                    let Some(s) = draw_shot(&mut st_shot, e[last]) else { return Some(k * BLOCK + last) };
+                    chunk[last] = s + read_noise * sr.normal();
+                }
+            } else {
+                for (i, (v, &ev)) in chunk.iter_mut().zip(e.iter()).enumerate() {
+                    let Some(s) = draw_shot(&mut st_shot, ev) else { return Some(k * BLOCK + i) };
+                    *v = s;
+                }
+            }
+            None
+        })
+        .collect();
+    if let Some(i) = overflow.into_iter().flatten().min() {
         return Err(Error::new(ErrorCode::ResourceLimit, "Expected counts exceed the Poisson sampler's supported range.")
             .with_details(serde_json::json!({ "mean": expected.data[i] + sky, "maximum": MAX_POISSON_MEAN })));
-    }
-    let mut out = mem::zeroed_f64(expected.data.len());
-    par_blocks_zip(seed, "observe.shot_noise", &[band], &mut out, &expected.data, |st, chunk, e| {
-        for (v, ev) in chunk.iter_mut().zip(e) {
-            *v = st.poisson(ev + sky) as f64;
-        }
-    });
-    if read_noise > 0.0 {
-        par_blocks(seed, "observe.read_noise", &[band], &mut out, |st, chunk| {
-            for v in chunk.iter_mut() {
-                *v += read_noise * st.normal();
-            }
-        });
     }
     Ok(Image { width: expected.width, height: expected.height, data: out })
 }
@@ -264,5 +312,33 @@ mod tests {
         let b = inst.sb_to_counts_per_pixel(21.0, "my_i", 100.0, 0.4).unwrap();
         assert!((b / a - 4.0).abs() < 1e-12);
         assert_eq!(inst.mag_to_counts(&[1.0], "LSST_i", 1.0).unwrap_err().code, ErrorCode::UnknownFilter);
+    }
+
+    #[test]
+    fn fused_realize_counts_is_bitwise_identical_to_two_pass() {
+        let mut st = Seed(42).stream("img", &[]);
+        let (w, h) = (257, 257); // spans 2 blocks with odd length
+        let data: Vec<f64> = (0..w * h).map(|i| if i % 3 == 0 { 0.0 } else { st.uniform() * 500.0 }).collect();
+        let expected = Image::new(w, h, data).unwrap();
+        for &sky in &[0.0, 3.5, 40627.39] {
+            for &rn in &[0.0, 4.0] {
+                let got = realize_counts(&expected, sky, rn, Seed(99), "LSST_i").unwrap();
+                // Reference two-pass implementation.
+                let mut want = vec![0.0; w * h];
+                crate::rng::par_blocks_zip(Seed(99), "observe.shot_noise", &["LSST_i"], &mut want, &expected.data, |s, ch, e| {
+                    for (v, ev) in ch.iter_mut().zip(e) {
+                        *v = s.poisson(ev + sky) as f64;
+                    }
+                });
+                if rn > 0.0 {
+                    crate::rng::par_blocks(Seed(99), "observe.read_noise", &["LSST_i"], &mut want, |s, ch| {
+                        for v in ch.iter_mut() {
+                            *v += rn * s.normal();
+                        }
+                    });
+                }
+                assert!(got.data.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "sky={sky} rn={rn}");
+            }
+        }
     }
 }

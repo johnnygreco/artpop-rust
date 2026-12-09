@@ -139,19 +139,19 @@ impl Binner {
     }
 
     #[inline(always)]
-    fn cell_centers(&self, x: f64, y: f64) -> Option<usize> {
+    fn xy_centers(&self, x: f64, y: f64) -> Option<(usize, usize)> {
         if x >= -0.5 && y >= -0.5 && x < self.w_f - 0.5 && y < self.h_f - 0.5 {
             // x + 0.5 is in [0, W): truncation equals floor (no libm call).
             let ix = (x + 0.5) as usize;
             let iy = (y + 0.5) as usize;
-            (ix < self.width && iy < self.height).then_some(iy * self.width + ix)
+            (ix < self.width && iy < self.height).then_some((ix, iy))
         } else {
             None
         }
     }
 
     #[inline(always)]
-    fn cell_legacy(&self, x: f64, y: f64) -> Option<usize> {
+    fn xy_legacy(&self, x: f64, y: f64) -> Option<(usize, usize)> {
         // ix = (int)((x - xmin) * normx), with the final-bin clamp.
         if x >= 0.0 && x < self.xmax && y >= 0.0 && y < self.ymax {
             let mut ix = ((x - 0.0) * self.normx) as usize;
@@ -162,11 +162,83 @@ impl Binner {
             if iy == self.height {
                 iy -= 1;
             }
-            Some(iy * self.width + ix)
+            Some((ix, iy))
         } else {
             None
         }
     }
+
+    #[inline(always)]
+    fn cell_centers(&self, x: f64, y: f64) -> Option<usize> {
+        self.xy_centers(x, y).map(|(ix, iy)| iy * self.width + ix)
+    }
+
+    #[inline(always)]
+    fn cell_legacy(&self, x: f64, y: f64) -> Option<usize> {
+        self.xy_legacy(x, y).map(|(ix, iy)| iy * self.width + ix)
+    }
+}
+
+/// Classify one block of stars into packed `(tile << 16) | local_idx` in `cells`
+/// while simultaneously accumulating per-tile star counts in `tile_counts`.
+/// Eliminates both the separate counting pass and any division by `tile_len`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn classify_tiled_block(
+    bin_xy: impl Fn(f64, f64) -> Option<(usize, usize)>,
+    width: usize,
+    tile_row_shift: u32,
+    tile_row_mask: usize,
+    start: usize,
+    chunk: &mut [std::mem::MaybeUninit<u32>],
+    tile_counts: &mut [u32],
+    xs: &[f64],
+    ys: &[f64],
+    weights: Option<&[f64]>,
+    selection: Option<&[bool]>,
+) -> Partial {
+    let n = chunk.len();
+    let (xs, ys) = (&xs[start..start + n], &ys[start..start + n]);
+    let ws = weights.map(|w| &w[start..start + n]);
+    let sel = selection.map(|s| &s[start..start + n]);
+    let mut p = Partial::default();
+    for k in 0..n {
+        if let Some(s) = sel
+            && !s[k]
+        {
+            chunk[k].write(NONE);
+            continue;
+        }
+        let (x, y) = (xs[k], ys[k]);
+        let w = match ws {
+            Some(w) => w[k],
+            None => 1.0,
+        };
+        p.selected += 1;
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() {
+            p.invalid += 1;
+            p.first_invalid.get_or_insert(start + k);
+            chunk[k].write(INVALID);
+            continue;
+        }
+        p.selected_signal += w;
+        match bin_xy(x, y) {
+            Some((ix, iy)) => {
+                let t = iy >> tile_row_shift;
+                let local = (iy & tile_row_mask) * width + ix;
+                chunk[k].write(((t as u32) << 16) | (local as u32));
+                tile_counts[t] += 1;
+                p.deposited += 1;
+                p.deposited_signal += w;
+            }
+            None => {
+                chunk[k].write(NONE);
+                p.outside += 1;
+                p.outside_signal += w;
+            }
+        }
+    }
+    p
 }
 
 /// Classify one block of stars into `cells` (NONE = skipped or outside,
@@ -236,6 +308,496 @@ struct Partial {
     first_invalid: Option<usize>,
 }
 
+/// Streaming / wave-chunked star depositor that accumulates arbitrary numbers
+/// of chunks into a row-major `f64` image with O(1) scratch memory (~7 MiB per
+/// wave) and output bitwise identical to a serial loop over all stars in order.
+pub struct Depositor {
+    convention: Coordinates,
+    binner: Binner,
+    img: Image,
+    stats: DepositStats,
+    /// Power-of-two number of image rows per cache-sized tile (when `width <= 65536`),
+    /// so tile index = `iy >> tile_row_shift` and local pixel index fits in `u16`.
+    tile_rows: usize,
+    tile_row_shift: u32,
+    tile_row_mask: usize,
+    tile_len: usize,
+    tiles: usize,
+    use_u16: bool,
+    // Reusable L3-resident wave buffers (allocated lazily on first large wave).
+    cells: Vec<u32>,
+    sorted_u16: Vec<u16>,
+    sorted_u32: Vec<u32>,
+    sorted_w: Vec<f64>,
+}
+
+/// Stars processed per wave inside [`Depositor`]; 2M stars keeps `cells` (8 MiB)
+/// and `sorted_u16` (4 MiB) = 12 MiB compact while avoiding excessive passes over
+/// the image buffer on multi-million-star runs.
+const WAVE_STARS: usize = 1 << 21; // 2,097,152 stars (32 * 65,536)
+const CLASSIFY_BLOCK: usize = 1 << 16;
+
+/// Compute largest power of two `<= x` (for `x >= 1`).
+#[inline]
+fn prev_pow2(x: usize) -> usize {
+    1usize << (usize::BITS - 1 - x.leading_zeros())
+}
+
+impl Depositor {
+    pub fn new(convention: Coordinates, width: usize, height: usize) -> Result<Depositor> {
+        if width == 0 || height == 0 {
+            return Err(Error::invalid("/shape", "Image dimensions must be positive."));
+        }
+        if convention == Coordinates::ArtPop012 && (width < 2 || height < 2) {
+            return Err(Error::invalid("/geometry", "The artpop-0.1.2 histogram convention needs width > 1 and height > 1."));
+        }
+        if (width * height) as u64 >= INVALID as u64 {
+            return Err(Error::new(ErrorCode::ResourceLimit, "Image is too large for 32-bit pixel indices."));
+        }
+        let mut img = Image::zeros(width, height);
+        mem::prefault(&mut img.data);
+        // Pick power-of-two `tile_rows` so `tile_rows * width <= 65_536` and
+        // `tiles <= 65_534`, enabling packed `(tile << 16) | local_idx` with
+        // zero divisions and a single fused classify+count pass.
+        let candidate_rows = prev_pow2((32_768 / width.max(1)).max(1));
+        let candidate_tiles = height.div_ceil(candidate_rows);
+        let use_u16 = width <= 65_536 && candidate_rows * width <= 65_536 && candidate_tiles <= 65_534;
+        let tile_rows = if use_u16 { candidate_rows } else { (32_768 / width).max(1) };
+        let tile_row_shift = tile_rows.trailing_zeros();
+        let tile_row_mask = tile_rows - 1;
+        let tile_len = tile_rows * width;
+        let tiles = height.div_ceil(tile_rows);
+        let stats = DepositStats { convention: convention.name(), reduction: "tiled-stable-input-order-v1", ..Default::default() };
+        Ok(Depositor {
+            convention,
+            binner: Binner::new(convention, width, height),
+            img,
+            stats,
+            tile_rows,
+            tile_row_shift,
+            tile_row_mask,
+            tile_len,
+            tiles,
+            use_u16,
+            cells: Vec::new(),
+            sorted_u16: Vec::new(),
+            sorted_u32: Vec::new(),
+            sorted_w: Vec::new(),
+        })
+    }
+
+    /// Accumulate a chunk of stars in input order.
+    pub fn push_chunk(&mut self, xs: &[f64], ys: &[f64], weights: Option<&[f64]>, selection: Option<&[bool]>, invalid: InvalidPolicy) -> Result<()> {
+        let n = xs.len();
+        if ys.len() != n || weights.is_some_and(|w| w.len() != n) || selection.is_some_and(|s| s.len() != n) {
+            return Err(Error::new(ErrorCode::ShapeMismatch, "x, y, weights, and selection must have equal lengths."));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        while offset < n {
+            let end = (offset + WAVE_STARS).min(n);
+            self.push_wave(
+                &xs[offset..end],
+                &ys[offset..end],
+                weights.map(|w| &w[offset..end]),
+                selection.map(|s| &s[offset..end]),
+                invalid,
+            )?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    fn push_wave(&mut self, xs: &[f64], ys: &[f64], weights: Option<&[f64]>, selection: Option<&[bool]>, invalid: InvalidPolicy) -> Result<()> {
+        use rayon::prelude::*;
+        let n = xs.len();
+        let global_base = self.stats.generated as usize;
+        let binner = self.binner;
+        let convention = self.convention;
+        let width = self.img.width;
+        let height = self.img.height;
+        let tiles = self.tiles;
+        let tile_len = self.tile_len;
+        let blocks = n.div_ceil(CLASSIFY_BLOCK);
+        // Fast fused path when packed `(tile << 16) | local` applies and the
+        // image + wave is large enough to benefit from tiled parallel reduction.
+        let tiled_packed = self.use_u16 && tiles > 1 && width * height >= (1 << 16) && n >= (1 << 16);
+
+        if self.cells.capacity() < n {
+            self.cells = mem::with_capacity(n);
+        }
+        // SAFETY: classify writes every slot in 0..n before any read.
+        let raw_slice: &mut [std::mem::MaybeUninit<u32>] = unsafe {
+            std::slice::from_raw_parts_mut(self.cells.as_mut_ptr() as *mut std::mem::MaybeUninit<u32>, n)
+        };
+        let mut counts = if tiled_packed { vec![0u32; blocks * tiles] } else { Vec::new() };
+        let partials: Vec<Partial> = if tiled_packed {
+            let shift = self.tile_row_shift;
+            let mask = self.tile_row_mask;
+            raw_slice
+                .par_chunks_mut(CLASSIFY_BLOCK)
+                .zip(counts.par_chunks_mut(tiles))
+                .enumerate()
+                .map(|(b, (chunk, cnt))| match convention {
+                    Coordinates::PixelCentersV1 => classify_tiled_block(|x, y| binner.xy_centers(x, y), width, shift, mask, b * CLASSIFY_BLOCK, chunk, cnt, xs, ys, weights, selection),
+                    Coordinates::ArtPop012 => classify_tiled_block(|x, y| binner.xy_legacy(x, y), width, shift, mask, b * CLASSIFY_BLOCK, chunk, cnt, xs, ys, weights, selection),
+                })
+                .collect()
+        } else {
+            raw_slice
+                .par_chunks_mut(CLASSIFY_BLOCK)
+                .enumerate()
+                .map(|(b, chunk)| match convention {
+                    Coordinates::PixelCentersV1 => classify_block(|x, y| binner.cell_centers(x, y), b * CLASSIFY_BLOCK, chunk, xs, ys, weights, selection),
+                    Coordinates::ArtPop012 => classify_block(|x, y| binner.cell_legacy(x, y), b * CLASSIFY_BLOCK, chunk, xs, ys, weights, selection),
+                })
+                .collect()
+        };
+        // SAFETY: every element in 0..n was initialized above.
+        unsafe { self.cells.set_len(n) };
+
+        let mut wave_deposited = 0u64;
+        let mut first_invalid = None;
+        for p in &partials {
+            self.stats.selected += p.selected;
+            self.stats.invalid += p.invalid;
+            self.stats.outside += p.outside;
+            self.stats.deposited += p.deposited;
+            wave_deposited += p.deposited;
+            self.stats.selected_signal += p.selected_signal;
+            self.stats.deposited_signal += p.deposited_signal;
+            self.stats.outside_signal += p.outside_signal;
+            first_invalid = first_invalid.or(p.first_invalid);
+        }
+        self.stats.generated += n as u64;
+        if let (Some(i), InvalidPolicy::Error) = (first_invalid, invalid) {
+            let row = global_base + i;
+            return Err(Error::nonfinite("/catalog", format!("Row {row} has a non-finite coordinate or weight."))
+                .with_details(serde_json::json!({ "row": row, "alternatives": ["invalid: drop"] })));
+        }
+        if wave_deposited == 0 {
+            return Ok(());
+        }
+
+        if tiled_packed {
+            let mut starts = vec![0usize; tiles + 1];
+            let mut offsets = vec![0usize; blocks * tiles];
+            for t in 0..tiles {
+                let mut o = starts[t];
+                for b in 0..blocks {
+                    offsets[b * tiles + t] = o;
+                    o += counts[b * tiles + t] as usize;
+                }
+                starts[t + 1] = o;
+            }
+            let total = starts[tiles];
+            if self.sorted_u16.capacity() < total {
+                self.sorted_u16 = mem::with_capacity(total);
+            }
+            unsafe { self.sorted_u16.set_len(total) };
+            if weights.is_some() {
+                if self.sorted_w.capacity() < total {
+                    self.sorted_w = mem::with_capacity(total);
+                }
+                unsafe { self.sorted_w.set_len(total) };
+            }
+            let sc = SyncPtr(self.sorted_u16.as_mut_ptr());
+            let sw = weights.map(|_| SyncPtr(self.sorted_w.as_mut_ptr()));
+            self.cells.par_chunks(CLASSIFY_BLOCK).enumerate().for_each(|(b, chunk)| {
+                let mut fill: Vec<usize> = offsets[b * tiles..(b + 1) * tiles].to_vec();
+                let w_block = weights.map(|w| &w[b * CLASSIFY_BLOCK..b * CLASSIFY_BLOCK + chunk.len()]);
+                match (&sw, w_block) {
+                    (Some(p), Some(wb)) => {
+                        for (k, &c) in chunk.iter().enumerate() {
+                            if c < INVALID {
+                                let t = (c >> 16) as usize;
+                                let pos = fill[t];
+                                fill[t] = pos + 1;
+                                unsafe {
+                                    sc.write(pos, c as u16);
+                                    p.write(pos, wb[k]);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for &c in chunk {
+                            if c < INVALID {
+                                let t = (c >> 16) as usize;
+                                let pos = fill[t];
+                                fill[t] = pos + 1;
+                                unsafe { sc.write(pos, c as u16) };
+                            }
+                        }
+                    }
+                }
+            });
+            let sorted_u16 = &self.sorted_u16;
+            let sorted_w = &self.sorted_w;
+            self.img.data.par_chunks_mut(tile_len).enumerate().for_each(|(t, tile)| {
+                let range = starts[t]..starts[t + 1];
+                if range.is_empty() {
+                    return;
+                }
+                if weights.is_some() {
+                    for (&c, &wv) in sorted_u16[range.clone()].iter().zip(&sorted_w[range]) {
+                        tile[c as usize] += wv;
+                    }
+                } else {
+                    for &c in &sorted_u16[range] {
+                        tile[c as usize] += 1.0;
+                    }
+                }
+            });
+            return Ok(());
+        }
+
+        // Small wave, tiny image, or ultra-wide (>65536 px) image fallback.
+        if wave_deposited < (1 << 18) || width * height < (1 << 18) || tiles <= 1 {
+            match weights {
+                Some(w) => {
+                    for (&c, &wv) in self.cells.iter().zip(w.iter()) {
+                        if c < INVALID {
+                            self.img.data[c as usize] += wv;
+                        }
+                    }
+                }
+                None => {
+                    for &c in &self.cells {
+                        if c < INVALID {
+                            self.img.data[c as usize] += 1.0;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut counts = vec![0u32; blocks * tiles];
+        counts.par_chunks_mut(tiles).zip(self.cells.par_chunks(CLASSIFY_BLOCK)).for_each(|(cnt, chunk)| {
+            for &c in chunk {
+                if c < INVALID {
+                    cnt[c as usize / tile_len] += 1;
+                }
+            }
+        });
+        let mut starts = vec![0usize; tiles + 1];
+        let mut offsets = vec![0usize; blocks * tiles];
+        for t in 0..tiles {
+            let mut o = starts[t];
+            for b in 0..blocks {
+                offsets[b * tiles + t] = o;
+                o += counts[b * tiles + t] as usize;
+            }
+            starts[t + 1] = o;
+        }
+        let total = starts[tiles];
+        if self.sorted_u32.capacity() < total {
+            self.sorted_u32 = mem::with_capacity(total);
+        }
+        unsafe { self.sorted_u32.set_len(total) };
+        if weights.is_some() {
+            if self.sorted_w.capacity() < total {
+                self.sorted_w = mem::with_capacity(total);
+            }
+            unsafe { self.sorted_w.set_len(total) };
+        }
+        let sc = SyncPtr(self.sorted_u32.as_mut_ptr());
+        let sw = weights.map(|_| SyncPtr(self.sorted_w.as_mut_ptr()));
+        self.cells.par_chunks(CLASSIFY_BLOCK).enumerate().for_each(|(b, chunk)| {
+            let mut fill: Vec<usize> = offsets[b * tiles..(b + 1) * tiles].to_vec();
+            let w_block = weights.map(|w| &w[b * CLASSIFY_BLOCK..b * CLASSIFY_BLOCK + chunk.len()]);
+            for (k, &c) in chunk.iter().enumerate() {
+                if c < INVALID {
+                    let t = c as usize / tile_len;
+                    let pos = fill[t];
+                    fill[t] = pos + 1;
+                    unsafe {
+                        sc.write(pos, c - (t * tile_len) as u32);
+                        if let (Some(p), Some(wb)) = (&sw, w_block) {
+                            p.write(pos, wb[k]);
+                        }
+                    }
+                }
+            }
+        });
+        let sorted_u32 = &self.sorted_u32;
+        let sorted_w = &self.sorted_w;
+        self.img.data.par_chunks_mut(tile_len).enumerate().for_each(|(t, tile)| {
+            let range = starts[t]..starts[t + 1];
+            if weights.is_some() {
+                for (&c, &wv) in sorted_u32[range.clone()].iter().zip(&sorted_w[range]) {
+                    tile[c as usize] += wv;
+                }
+            } else {
+                for &c in &sorted_u32[range] {
+                    tile[c as usize] += 1.0;
+                }
+            }
+        });
+        let _ = self.tile_rows;
+        Ok(())
+    }
+
+    pub fn finish(self) -> (Image, DepositStats) {
+        (self.img, self.stats)
+    }
+
+    /// Fused zero-allocation uniform RNG -> tiled histogram deposit: generates
+    /// `(x, y)` from ChaCha8 in registers and classifies straight into packed
+    /// `(tile << 16) | local_idx` without ever materializing `x` or `y` arrays.
+    /// Produces output bitwise identical to `sample_uniform` + `deposit`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deposit_uniform_stream(
+        convention: Coordinates,
+        width: usize,
+        height: usize,
+        gen_coords: Coordinates,
+        gen_width: usize,
+        gen_height: usize,
+        count: usize,
+        seed: crate::rng::Seed,
+        stage: &str,
+        keys: &[&str],
+    ) -> Result<(Image, DepositStats)> {
+        use rayon::prelude::*;
+        let mut dep = Depositor::new(convention, width, height)?;
+        if count == 0 {
+            return Ok(dep.finish());
+        }
+        if !dep.use_u16 || dep.tiles <= 1 || width * height < (1 << 16) || count < (1 << 16) {
+            let pos = crate::spatial::sample_uniform(count, (gen_width, gen_height), gen_coords, crate::spatial::Draws { seed, stage, keys });
+            dep.push_chunk(&pos.x, &pos.y, None, None, InvalidPolicy::Error)?;
+            return Ok(dep.finish());
+        }
+        let (x0, x1) = gen_coords.frame(gen_width);
+        let (y0, y1) = gen_coords.frame(gen_height);
+        let binner = dep.binner;
+        let shift = dep.tile_row_shift;
+        let mask = dep.tile_row_mask;
+        let tiles = dep.tiles;
+        let tile_len = dep.tile_len;
+        let n_blocks = count.div_ceil(CLASSIFY_BLOCK);
+        const WAVE_BLOCKS: usize = 32; // 2M stars per wave -> 12 MiB scratch total
+        let mut b0 = 0usize;
+        while b0 < n_blocks {
+            let b1 = (b0 + WAVE_BLOCKS).min(n_blocks);
+            let blocks_in_wave = b1 - b0;
+            let wave_n = (b1 * CLASSIFY_BLOCK).min(count) - b0 * CLASSIFY_BLOCK;
+            if dep.cells.capacity() < wave_n {
+                dep.cells = mem::with_capacity(wave_n);
+            }
+            let raw_slice: &mut [std::mem::MaybeUninit<u32>] = unsafe {
+                std::slice::from_raw_parts_mut(dep.cells.as_mut_ptr() as *mut std::mem::MaybeUninit<u32>, wave_n)
+            };
+            let mut counts = vec![0u32; blocks_in_wave * tiles];
+            let partials: Vec<Partial> = raw_slice
+                .par_chunks_mut(CLASSIFY_BLOCK)
+                .zip(counts.par_chunks_mut(tiles))
+                .enumerate()
+                .map(|(k, (chunk, cnt))| {
+                    let bi = b0 + k;
+                    let block = format!("block{bi}");
+                    let mut all: Vec<&str> = Vec::with_capacity(keys.len() + 1);
+                    all.extend_from_slice(keys);
+                    all.push(&block);
+                    let mut st = seed.stream(stage, &all);
+                    let mut p = Partial::default();
+                    let len = chunk.len();
+                    p.selected = len as u64;
+                    p.selected_signal = len as f64;
+                    match convention {
+                        Coordinates::PixelCentersV1 => {
+                            for slot in chunk.iter_mut() {
+                                let x = st.uniform_range(x0, x1);
+                                let y = st.uniform_range(y0, y1);
+                                if let Some((ix, iy)) = binner.xy_centers(x, y) {
+                                    let t = iy >> shift;
+                                    let local = (iy & mask) * width + ix;
+                                    slot.write(((t as u32) << 16) | (local as u32));
+                                    cnt[t] += 1;
+                                    p.deposited += 1;
+                                } else {
+                                    slot.write(NONE);
+                                    p.outside += 1;
+                                }
+                            }
+                        }
+                        Coordinates::ArtPop012 => {
+                            for slot in chunk.iter_mut() {
+                                let x = st.uniform_range(x0, x1);
+                                let y = st.uniform_range(y0, y1);
+                                if let Some((ix, iy)) = binner.xy_legacy(x, y) {
+                                    let t = iy >> shift;
+                                    let local = (iy & mask) * width + ix;
+                                    slot.write(((t as u32) << 16) | (local as u32));
+                                    cnt[t] += 1;
+                                    p.deposited += 1;
+                                } else {
+                                    slot.write(NONE);
+                                    p.outside += 1;
+                                }
+                            }
+                        }
+                    }
+                    p.deposited_signal = p.deposited as f64;
+                    p.outside_signal = p.outside as f64;
+                    p
+                })
+                .collect();
+            unsafe { dep.cells.set_len(wave_n) };
+            for p in &partials {
+                dep.stats.selected += p.selected;
+                dep.stats.outside += p.outside;
+                dep.stats.deposited += p.deposited;
+                dep.stats.selected_signal += p.selected_signal;
+                dep.stats.deposited_signal += p.deposited_signal;
+                dep.stats.outside_signal += p.outside_signal;
+            }
+            dep.stats.generated += wave_n as u64;
+            let mut starts = vec![0usize; tiles + 1];
+            let mut offsets = vec![0usize; blocks_in_wave * tiles];
+            for t in 0..tiles {
+                let mut o = starts[t];
+                for b in 0..blocks_in_wave {
+                    offsets[b * tiles + t] = o;
+                    o += counts[b * tiles + t] as usize;
+                }
+                starts[t + 1] = o;
+            }
+            let total = starts[tiles];
+            if total > 0 {
+                if dep.sorted_u16.capacity() < total {
+                    dep.sorted_u16 = mem::with_capacity(total);
+                }
+                unsafe { dep.sorted_u16.set_len(total) };
+                let sc = SyncPtr(dep.sorted_u16.as_mut_ptr());
+                dep.cells.par_chunks(CLASSIFY_BLOCK).enumerate().for_each(|(b, chunk)| {
+                    let mut fill: Vec<usize> = offsets[b * tiles..(b + 1) * tiles].to_vec();
+                    for &c in chunk {
+                        if c < INVALID {
+                            let t = (c >> 16) as usize;
+                            let pos = fill[t];
+                            fill[t] = pos + 1;
+                            unsafe { sc.write(pos, c as u16) };
+                        }
+                    }
+                });
+                let sorted_u16 = &dep.sorted_u16;
+                dep.img.data.par_chunks_mut(tile_len).enumerate().for_each(|(t, tile)| {
+                    let range = starts[t]..starts[t + 1];
+                    for &c in &sorted_u16[range] {
+                        tile[c as usize] += 1.0;
+                    }
+                });
+            }
+            b0 = b1;
+        }
+        Ok(dep.finish())
+    }
+}
+
 /// Accumulate weights into pixels.
 ///
 /// `pixel-centers-v1`: accept `[-0.5, W-0.5) x [-0.5, H-0.5)`, pixel index
@@ -244,10 +806,8 @@ struct Partial {
 /// the transposed histogram, i.e. also `[H, W]` row-major.
 ///
 /// Every pixel adds its stars in input order starting from zero, so the image
-/// is bitwise identical to a serial loop. Large inputs classify stars in
-/// parallel blocks, bucket them by cache-sized row tiles with a stable
-/// counting sort, and accumulate tiles in parallel. Diagnostic signal sums
-/// are reduced in fixed blocks (deterministic for any thread count).
+/// is bitwise identical to a serial loop. Large inputs are processed in
+/// L3-cache-sized waves using a stable `u16` tile-bucketed counting sort.
 #[allow(clippy::too_many_arguments)]
 pub fn deposit(
     convention: Coordinates,
@@ -259,143 +819,9 @@ pub fn deposit(
     selection: Option<&[bool]>,
     invalid: InvalidPolicy,
 ) -> Result<(Image, DepositStats)> {
-    use rayon::prelude::*;
-    let n = xs.len();
-    if ys.len() != n || weights.is_some_and(|w| w.len() != n) || selection.is_some_and(|s| s.len() != n) {
-        return Err(Error::new(ErrorCode::ShapeMismatch, "x, y, weights, and selection must have equal lengths."));
-    }
-    if convention == Coordinates::ArtPop012 && (width < 2 || height < 2) {
-        return Err(Error::invalid("/geometry", "The artpop-0.1.2 histogram convention needs width > 1 and height > 1."));
-    }
-    if (width * height) as u64 >= INVALID as u64 {
-        return Err(Error::new(ErrorCode::ResourceLimit, "Image is too large for 32-bit pixel indices."));
-    }
-    const BLOCK: usize = 1 << 16;
-    let binner = Binner::new(convention, width, height);
-    // Every element of `cells` is written by the classification below, so the
-    // buffer is allocated uninitialized (no memset pass over 4 bytes per star).
-    let mut raw: Vec<std::mem::MaybeUninit<u32>> = mem::with_capacity(n);
-    // SAFETY: MaybeUninit<u32> needs no initialization.
-    unsafe { raw.set_len(n) };
-    let partials: Vec<Partial> = raw
-        .par_chunks_mut(BLOCK)
-        .enumerate()
-        .map(|(b, chunk)| match convention {
-            Coordinates::PixelCentersV1 => classify_block(|x, y| binner.cell_centers(x, y), b * BLOCK, chunk, xs, ys, weights, selection),
-            Coordinates::ArtPop012 => classify_block(|x, y| binner.cell_legacy(x, y), b * BLOCK, chunk, xs, ys, weights, selection),
-        })
-        .collect();
-    // SAFETY: classify_block wrote every element of every chunk; MaybeUninit<u32>
-    // and u32 have identical layout.
-    let cells: Vec<u32> = unsafe {
-        let mut raw = std::mem::ManuallyDrop::new(raw);
-        Vec::from_raw_parts(raw.as_mut_ptr() as *mut u32, raw.len(), raw.capacity())
-    };
-    let mut st = DepositStats { generated: n as u64, convention: convention.name(), reduction: "tiled-stable-input-order-v1", ..Default::default() };
-    let mut first_invalid = None;
-    for p in &partials {
-        st.selected += p.selected;
-        st.invalid += p.invalid;
-        st.outside += p.outside;
-        st.deposited += p.deposited;
-        st.selected_signal += p.selected_signal;
-        st.deposited_signal += p.deposited_signal;
-        st.outside_signal += p.outside_signal;
-        first_invalid = first_invalid.or(p.first_invalid);
-    }
-    if let (Some(i), InvalidPolicy::Error) = (first_invalid, invalid) {
-        return Err(Error::nonfinite("/catalog", format!("Row {i} has a non-finite coordinate or weight."))
-            .with_details(serde_json::json!({ "row": i, "alternatives": ["invalid: drop"] })));
-    }
-    let mut img = Image::zeros(width, height);
-    // Tiles are accumulated by several threads at once: prefault the image.
-    mem::prefault(&mut img.data);
-    let w_of = |i: usize| weights.map_or(1.0, |w| w[i]);
-    if st.deposited < 1 << 18 || width * height < 1 << 18 {
-        for (i, c) in cells.iter().enumerate() {
-            if *c < INVALID {
-                img.data[*c as usize] += w_of(i);
-            }
-        }
-        return Ok((img, st));
-    }
-    // Stable counting sort of stars into row tiles of about 256 KiB. Every
-    // classification block counts its stars per tile, prefix sums give each
-    // (tile, block) pair its own window, and blocks scatter their stars (tile-
-    // local pixel index and weight) into those windows in parallel. Within a
-    // tile the order is block order then input order, i.e. input order, so the
-    // accumulation below adds exactly what a serial loop would add, in the
-    // same order, while reading the sorted arrays sequentially.
-    let tile_rows = (32_768 / width).max(1);
-    let tile_len = tile_rows * width;
-    let tiles = height.div_ceil(tile_rows);
-    let blocks = n.div_ceil(BLOCK);
-    let mut counts = vec![0u32; blocks * tiles];
-    counts.par_chunks_mut(tiles).zip(cells.par_chunks(BLOCK)).for_each(|(cnt, chunk)| {
-        for c in chunk {
-            if *c < INVALID {
-                cnt[*c as usize / tile_len] += 1;
-            }
-        }
-    });
-    let mut starts = vec![0usize; tiles + 1];
-    let mut offsets = vec![0usize; blocks * tiles];
-    for t in 0..tiles {
-        let mut o = starts[t];
-        for b in 0..blocks {
-            offsets[b * tiles + t] = o;
-            o += counts[b * tiles + t] as usize;
-        }
-        starts[t + 1] = o;
-    }
-    let total = starts[tiles];
-    // Scatter windows interleave across blocks, so these are written by all
-    // threads at once as well.
-    let mut sorted_cells: Vec<u32> = mem::zeroed_u32(total);
-    mem::prefault(&mut sorted_cells);
-    let mut sorted_weights: Option<Vec<f64>> = weights.map(|_| {
-        let mut w = mem::zeroed_f64(total);
-        mem::prefault(&mut w);
-        w
-    });
-    {
-        let sc = SyncPtr(sorted_cells.as_mut_ptr());
-        let sw = sorted_weights.as_mut().map(|v| SyncPtr(v.as_mut_ptr()));
-        cells.par_chunks(BLOCK).enumerate().for_each(|(b, chunk)| {
-            let mut fill: Vec<usize> = offsets[b * tiles..(b + 1) * tiles].to_vec();
-            for (k, c) in chunk.iter().enumerate() {
-                if *c < INVALID {
-                    let t = *c as usize / tile_len;
-                    let pos = fill[t];
-                    fill[t] += 1;
-                    // SAFETY: `pos` lies in the window reserved for (block b, tile t);
-                    // windows partition `0..total`, so no two threads write one slot.
-                    unsafe {
-                        sc.write(pos, *c - (t * tile_len) as u32);
-                        if let Some(p) = &sw {
-                            p.write(pos, w_of(b * BLOCK + k));
-                        }
-                    }
-                }
-            }
-        });
-    }
-    img.data.par_chunks_mut(tile_len).enumerate().for_each(|(t, tile)| {
-        let range = starts[t]..starts[t + 1];
-        match &sorted_weights {
-            Some(w) => {
-                for (c, wv) in sorted_cells[range.clone()].iter().zip(&w[range]) {
-                    tile[*c as usize] += wv;
-                }
-            }
-            None => {
-                for c in &sorted_cells[range] {
-                    tile[*c as usize] += 1.0;
-                }
-            }
-        }
-    });
-    Ok((img, st))
+    let mut dep = Depositor::new(convention, width, height)?;
+    dep.push_chunk(xs, ys, weights, selection, invalid)?;
+    Ok(dep.finish())
 }
 
 /// Overlap of a `model` image centered at `center` (pixel indices) within a

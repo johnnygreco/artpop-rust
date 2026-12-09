@@ -131,6 +131,7 @@ dependencies = [
  "artpop-core",
  "artpop-io",
  "indexmap",
+ "libc",
  "lzma-rust2",
  "rayon",
  "schemars",

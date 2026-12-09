@@ -12,7 +12,9 @@
 
 use crate::error::{Error, Result};
 use crate::rng::Seed;
+use rayon::prelude::*;
 use serde::Serialize;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Upstream reference mass for single-slope laws (`b = [301, 302]` in ArtPop).
 pub const SINGLE_SLOPE_REFERENCE_MASS: f64 = 301.0;
@@ -182,15 +184,69 @@ pub struct TabulatedInverse {
     pub m_max: f64,
     pub num_edges: usize,
     cdf: Vec<f64>,
-    mass: Vec<f64>,
-    /// `guide[g]` = number of CDF values `<= g / G` (search hint; exact results
-    /// are identical to a full binary search).
+    /// Packed `[cdf[j], mass[j], slope[j]]` per node so a single cache-line
+    /// fetch provides `x[j]`, `y[j]`, and `slope[j]` together.
+    nodes: Vec<[f64; 3]>,
+    /// Dense 131k-bucket guide table (512 KiB L2-resident; avg 0.76 CDF entries/bucket).
     guide: Vec<u32>,
+    guide_bins: usize,
 }
 
 pub const DEFAULT_NUM_EDGES: usize = 100_000;
 
+#[derive(PartialEq, Eq)]
+struct TabCacheKey {
+    slopes: Vec<u64>,
+    breaks: Vec<u64>,
+    m_min: u64,
+    m_max: u64,
+    num_edges: usize,
+}
+
+impl TabCacheKey {
+    fn of(imf: &Imf, m_min: f64, m_max: f64, num_edges: usize) -> TabCacheKey {
+        TabCacheKey {
+            slopes: imf.slopes.iter().map(|v| v.to_bits()).collect(),
+            breaks: imf.breaks.iter().map(|v| v.to_bits()).collect(),
+            m_min: m_min.to_bits(),
+            m_max: m_max.to_bits(),
+            num_edges,
+        }
+    }
+}
+
+type TabCache = Mutex<Vec<(TabCacheKey, Arc<TabulatedInverse>)>>;
+
+fn tab_cache() -> &'static TabCache {
+    static CACHE: OnceLock<TabCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 impl TabulatedInverse {
+    pub fn cached(imf: &Imf, m_min: f64, m_max: f64, num_edges: usize) -> Result<Arc<Self>> {
+        validate_mass_range(m_min, m_max)?;
+        if num_edges < 3 {
+            return Err(Error::invalid("/num_mass_edges", "The tabulated inverse needs at least 3 mass edges."));
+        }
+        let key = TabCacheKey::of(imf, m_min, m_max, num_edges);
+        if let Ok(mut guard) = tab_cache().lock()
+            && let Some(pos) = guard.iter().position(|(k, _)| *k == key)
+        {
+            let entry = guard.remove(pos);
+            let arc = Arc::clone(&entry.1);
+            guard.push(entry);
+            return Ok(arc);
+        }
+        let built = Arc::new(TabulatedInverse::new(imf, m_min, m_max, num_edges)?);
+        if let Ok(mut guard) = tab_cache().lock() {
+            if guard.len() >= 16 {
+                guard.remove(0);
+            }
+            guard.push((key, Arc::clone(&built)));
+        }
+        Ok(built)
+    }
+
     pub fn new(imf: &Imf, m_min: f64, m_max: f64, num_edges: usize) -> Result<Self> {
         validate_mass_range(m_min, m_max)?;
         if num_edges < 3 {
@@ -199,63 +255,202 @@ impl TabulatedInverse {
         let start = m_min.log10();
         let stop = m_max.log10();
         let step = (stop - start) / (num_edges - 1) as f64;
-        let mut edges: Vec<f64> = (0..num_edges).map(|i| 10f64.powf(start + i as f64 * step)).collect();
+        let mut edges: Vec<f64> = (0..num_edges).into_par_iter().with_min_len(4096).map(|i| 10f64.powf(start + i as f64 * step)).collect();
         edges[num_edges - 1] = 10f64.powf(stop);
         let n = num_edges - 1;
-        let mut mass = Vec::with_capacity(n);
+        // Evaluate midpoints and cell weights in parallel; accumulate exact
+        // sequential prefix sum afterwards (same floating-point addition order).
+        let (mass, weights): (Vec<f64>, Vec<f64>) = (0..n)
+            .into_par_iter()
+            .with_min_len(4096)
+            .map(|i| {
+                let mid = (edges[i + 1] + edges[i]) / 2.0;
+                let dm = edges[i + 1] - edges[i];
+                (mid, imf.raw(mid) * dm)
+            })
+            .unzip();
         let mut cdf = Vec::with_capacity(n);
         let mut acc = 0.0;
-        for i in 0..n {
-            let mid = (edges[i + 1] + edges[i]) / 2.0;
-            let dm = edges[i + 1] - edges[i];
-            acc += imf.raw(mid) * dm;
-            mass.push(mid);
+        let mut max = f64::NEG_INFINITY;
+        for &w in &weights {
+            acc += w;
+            if acc > max {
+                max = acc;
+            }
             cdf.push(acc);
         }
-        let max = cdf.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         if !(max > 0.0) || !max.is_finite() {
             return Err(Error::new(crate::error::ErrorCode::NumericalConvergence, "IMF CDF has no positive mass."));
         }
-        for c in &mut cdf {
-            *c /= max;
-        }
-        let g = cdf.len();
-        let guide = (0..=g).map(|k| cdf.partition_point(|v| *v <= k as f64 / g as f64) as u32).collect();
-        Ok(TabulatedInverse { m_min, m_max, num_edges, cdf, mass, guide })
+        cdf.par_chunks_mut(4096).for_each(|ch| {
+            for c in ch {
+                *c /= max;
+            }
+        });
+        let nodes: Vec<[f64; 3]> = (0..n)
+            .into_par_iter()
+            .with_min_len(4096)
+            .map(|j| {
+                let slope = if j + 1 < n { (mass[j + 1] - mass[j]) / (cdf[j + 1] - cdf[j]) } else { 0.0 };
+                [cdf[j], mass[j], slope]
+            })
+            .collect();
+        let guide_bins = 1usize << 17; // 131,072 buckets (512 KiB L2-resident; avg 0.76 CDF entries/bucket)
+        let inv_gb = 1.0 / guide_bins as f64;
+        let mut guide: Vec<u32> = (0..guide_bins + 1)
+            .into_par_iter()
+            .with_min_len(2048)
+            .map(|k| cdf.partition_point(|v| *v <= k as f64 * inv_gb) as u32)
+            .collect();
+        guide[guide_bins] = cdf.len() as u32;
+        Ok(TabulatedInverse { m_min, m_max, num_edges, cdf, nodes, guide, guide_bins })
     }
 
-    /// Number of CDF values `<= u`, using the guide table to bound the search.
-    #[inline]
+    /// Number of CDF values `<= u`, using the dense 131k-bucket guide table
+    /// where >85% of buckets contain 0 or 1 entry (nearly branchless).
+    #[inline(always)]
     fn count_le(&self, u: f64) -> usize {
-        let g = self.cdf.len();
+        let g = self.guide_bins;
+        let x = &self.cdf;
+        let n = x.len();
         let k = ((u * g as f64) as usize).min(g - 1);
-        // Widen by one bucket on each side so rounding of u*G or k/G can
-        // never exclude the answer: values <= (k-1)/G are <= u, and values
-        // > (k+2)/G are > u.
-        let lo = self.guide[k.saturating_sub(1)] as usize;
-        let hi = (self.guide[(k + 2).min(g)] as usize).min(g);
-        lo + self.cdf[lo..hi].partition_point(|v| *v <= u)
+        let mut lo = self.guide[k] as usize;
+        let hi = self.guide[k + 1] as usize;
+        if lo > 0 && x[lo - 1] > u {
+            lo -= 1;
+            while lo > 0 && x[lo - 1] > u {
+                lo -= 1;
+            }
+            return lo;
+        }
+        let span = hi - lo;
+        if span == 0 {
+            if hi < n && x[hi] <= u {
+                let hi2 = (self.guide[(k + 2).min(g)] as usize).min(n);
+                return hi + x[hi..hi2].partition_point(|v| *v <= u);
+            }
+            return lo;
+        }
+        if span == 1 {
+            if x[lo] > u {
+                return lo;
+            }
+            if hi < n && x[hi] <= u {
+                let hi2 = (self.guide[(k + 2).min(g)] as usize).min(n);
+                return hi + x[hi..hi2].partition_point(|v| *v <= u);
+            }
+            return lo + 1;
+        }
+        if span <= 4 && (hi == n || x[hi - 1] > u) {
+            let mut c = lo;
+            c += (x[lo] <= u) as usize;
+            c += (x[lo + 1] <= u) as usize;
+            if span > 2 {
+                c += (x[lo + 2] <= u) as usize;
+            }
+            if span > 3 {
+                c += (x[lo + 3] <= u) as usize;
+            }
+            return c;
+        }
+        if hi < n && x[hi] <= u {
+            let hi2 = (self.guide[(k + 2).min(g)] as usize).min(n);
+            hi + x[hi..hi2].partition_point(|v| *v <= u)
+        } else {
+            lo + x[lo..hi].partition_point(|v| *v <= u)
+        }
     }
 
     /// SciPy `interp1d(cdf, mass, fill_value=m_min)`, which uses
     /// `numpy.interp` for these inputs: exact node values, linear otherwise.
-    #[inline]
+    #[inline(always)]
     pub fn quantile(&self, u: f64) -> f64 {
         let x = &self.cdf;
-        let y = &self.mass;
         let n = x.len();
         if u < x[0] || u > x[n - 1] {
             return self.m_min;
         }
         if u == x[n - 1] {
-            return y[n - 1];
+            return self.nodes[n - 1][1];
         }
         let j = self.count_le(u) - 1;
-        if u == x[j] {
-            return y[j];
+        let [xj, yj, slope] = self.nodes[j];
+        if u == xj {
+            return yj;
         }
-        let slope = (y[j + 1] - y[j]) / (x[j + 1] - x[j]);
-        slope * (u - x[j]) + y[j]
+        slope * (u - xj) + yj
+    }
+
+    /// Batched 8-lane quantile lookup to exploit out-of-order memory-level
+    /// parallelism across L2 lookups; bitwise identical to [`Self::quantile`].
+    #[inline]
+    pub fn fill_from_stream(&self, st: &mut crate::rng::Stream, out: &mut [f64]) {
+        let x = &self.cdf;
+        let nodes = &self.nodes;
+        let guide = &self.guide;
+        let n = x.len();
+        let x0 = x[0];
+        let xlast = x[n - 1];
+        let g = self.guide_bins;
+        let gf = g as f64;
+        let (chunks, rem) = out.as_chunks_mut::<8>();
+        for dst in chunks {
+            let us = [
+                st.uniform(),
+                st.uniform(),
+                st.uniform(),
+                st.uniform(),
+                st.uniform(),
+                st.uniform(),
+                st.uniform(),
+                st.uniform(),
+            ];
+            let mut los = [0usize; 8];
+            let mut his = [0usize; 8];
+            for i in 0..8 {
+                let k = ((us[i] * gf) as usize).min(g - 1);
+                los[i] = guide[k] as usize;
+                his[i] = guide[k + 1] as usize;
+            }
+            let mut js = [0usize; 8];
+            for i in 0..8 {
+                let u = us[i];
+                if u < x0 || u >= xlast {
+                    js[i] = usize::MAX;
+                    continue;
+                }
+                let lo = los[i];
+                let hi = his[i];
+                // Fast check for 0- or 1-entry buckets (~85% of all draws)
+                // using a single branchless `c = lo + (u >= x[lo])` when safe.
+                let span = hi - lo;
+                let c = if lo > 0 && x[lo - 1] > u {
+                    self.count_le(u)
+                } else if span == 0 {
+                    if hi < n && x[hi] <= u { self.count_le(u) } else { lo }
+                } else if span == 1 {
+                    if hi < n && x[hi] <= u { self.count_le(u) } else { lo + (x[lo] <= u) as usize }
+                } else if span == 2 && (hi == n || x[hi] > u) {
+                    lo + (x[lo] <= u) as usize + (x[lo + 1] <= u) as usize
+                } else {
+                    self.count_le(u)
+                };
+                js[i] = c - 1;
+            }
+            for i in 0..8 {
+                let j = js[i];
+                if j == usize::MAX {
+                    dst[i] = if us[i] == xlast { nodes[n - 1][1] } else { self.m_min };
+                } else {
+                    let [xj, yj, slope] = nodes[j];
+                    let u = us[i];
+                    dst[i] = if u == xj { yj } else { slope * (u - xj) + yj };
+                }
+            }
+        }
+        for v in rem {
+            *v = self.quantile(st.uniform());
+        }
     }
 }
 
@@ -326,15 +521,16 @@ pub enum SamplingAlgorithm {
 }
 
 /// A configured inverse-CDF sampler.
+#[derive(Clone)]
 pub enum Sampler {
-    Tabulated(TabulatedInverse),
+    Tabulated(Arc<TabulatedInverse>),
     Analytic(AnalyticInverse),
 }
 
 impl Sampler {
     pub fn new(imf: &Imf, m_min: f64, m_max: f64, algorithm: SamplingAlgorithm, num_edges: usize) -> Result<Self> {
         Ok(match algorithm {
-            SamplingAlgorithm::TabulatedInverse => Sampler::Tabulated(TabulatedInverse::new(imf, m_min, m_max, num_edges)?),
+            SamplingAlgorithm::TabulatedInverse => Sampler::Tabulated(TabulatedInverse::cached(imf, m_min, m_max, num_edges)?),
             SamplingAlgorithm::AnalyticInverse => Sampler::Analytic(AnalyticInverse::new(imf, m_min, m_max)?),
         })
     }
@@ -347,14 +543,39 @@ impl Sampler {
         }
     }
 
+    /// Fill `out` with `out.len()` masses in parallel fixed-size blocks (deterministic).
+    pub fn sample_into(&self, out: &mut [f64], seed: Seed, stage: &str, keys: &[&str]) {
+        crate::rng::par_blocks(seed, stage, keys, out, |st, chunk| match self {
+            Sampler::Tabulated(t) => t.fill_from_stream(st, chunk),
+            Sampler::Analytic(a) => {
+                for v in chunk.iter_mut() {
+                    *v = a.quantile(st.uniform());
+                }
+            }
+        });
+    }
+
+    /// Fill a single logical block `block_idx` (length `<= rng::BLOCK`) into `out`.
+    pub fn sample_block(&self, seed: Seed, stage: &str, keys: &[&str], block_idx: usize, out: &mut [f64]) {
+        let block = format!("block{block_idx}");
+        let mut all: Vec<&str> = Vec::with_capacity(keys.len() + 1);
+        all.extend_from_slice(keys);
+        all.push(&block);
+        let mut st = seed.stream(stage, &all);
+        match self {
+            Sampler::Tabulated(t) => t.fill_from_stream(&mut st, out),
+            Sampler::Analytic(a) => {
+                for v in out.iter_mut() {
+                    *v = a.quantile(st.uniform());
+                }
+            }
+        }
+    }
+
     /// Draw `n` masses in parallel fixed-size blocks (deterministic).
     pub fn sample(&self, n: usize, seed: Seed, stage: &str, keys: &[&str]) -> Vec<f64> {
         let mut out = crate::mem::zeroed_f64(n);
-        crate::rng::par_blocks(seed, stage, keys, &mut out, |st, chunk| {
-            for v in chunk.iter_mut() {
-                *v = self.quantile(st.uniform());
-            }
-        });
+        self.sample_into(&mut out, seed, stage, keys);
         out
     }
 }
@@ -409,7 +630,8 @@ pub fn build_to_mass(
         let label = format!("batch{batches}");
         let mut k: Vec<&str> = keys.to_vec();
         k.push(&label);
-        masses.extend(sampler.sample(batch as usize, seed, stage, &k));
+        masses.resize(start + batch as usize, 0.0);
+        sampler.sample_into(&mut masses[start..], seed, stage, &k);
         draws += batch;
         if batches == 1 && masses.capacity() < masses.len() * 2 {
             // Reserve the expected final size from the first batch's mean
@@ -422,7 +644,7 @@ pub fn build_to_mass(
         }
         match policy {
             StoppingPolicy::WholeBatch => {
-                total += masses[start..].iter().sum::<f64>();
+                total += crate::image::pairwise_sum(&masses[start..]);
             }
             StoppingPolicy::NearestTarget => {
                 let mut cut = masses.len();

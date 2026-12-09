@@ -7,8 +7,9 @@
 //! of the provenance. The outside-frame policy is applied after every offset.
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::fastmath;
 use crate::mem;
-use crate::rng::{Seed, par_blocks, par_blocks2};
+use crate::rng::{Seed, par_blocks2};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -74,11 +75,57 @@ pub enum Model {
     Sum { terms: Vec<Model> },
 }
 
+#[derive(Clone, Copy)]
+enum SersicPower {
+    Half,         // n = 0.5 -> z^(1/n) = z^2
+    One,          // n = 1.0 -> z^(1/n) = sqrt(z^2)
+    Two,          // n = 2.0 -> z^(1/n) = sqrt(sqrt(z^2))
+    Four,         // n = 4.0 -> z^(1/n) = sqrt(sqrt(sqrt(z^2)))
+    General(f64), // 0.5 / n -> (z^2)^(0.5 / n)
+}
+
+#[derive(Clone, Copy)]
+enum PreparedKind {
+    Sersic {
+        x0: f64,
+        y0: f64,
+        amplitude: f64,
+        neg_bn: f64,
+        c_r: f64,
+        s_r: f64,
+        neg_s_b: f64,
+        c_b: f64,
+        pow: SersicPower,
+    },
+    Plummer {
+        x0: f64,
+        y0: f64,
+        amplitude: f64,
+        inv_a2: f64,
+    },
+    Constant {
+        amplitude: f64,
+    },
+    Ring {
+        x0: f64,
+        y0: f64,
+        amplitude: f64,
+        r_in2: f64,
+        r_out2: f64,
+    },
+    Gaussian {
+        x0: f64,
+        y0: f64,
+        amplitude: f64,
+        neg_inv_2s2: f64,
+    },
+    Sum,
+}
+
 pub struct PreparedModel<'a> {
+    #[allow(dead_code)]
     model: &'a Model,
-    bn: f64,
-    /// `theta.sin_cos()` of a Sérsic model, evaluated once.
-    sincos: (f64, f64),
+    kind: PreparedKind,
     children: Vec<PreparedModel<'a>>,
 }
 
@@ -136,19 +183,45 @@ impl Model {
     }
 
     fn prepare_inner(&self) -> Result<PreparedModel<'_>> {
-        let bn = match self {
-            Model::Sersic { n, .. } => crate::special::sersic_bn(*n)?,
-            _ => 0.0,
+        let (kind, children) = match *self {
+            Model::Sersic { x0, y0, amplitude, r_eff, n, ellip, theta } => {
+                let bn = crate::special::sersic_bn(n)?;
+                let (s, c) = theta.sin_cos();
+                let inv_r = 1.0 / r_eff;
+                let inv_b = 1.0 / ((1.0 - ellip) * r_eff);
+                let pow = if n == 1.0 {
+                    SersicPower::One
+                } else if n == 0.5 {
+                    SersicPower::Half
+                } else if n == 2.0 {
+                    SersicPower::Two
+                } else if n == 4.0 {
+                    SersicPower::Four
+                } else {
+                    SersicPower::General(0.5 / n)
+                };
+                (
+                    PreparedKind::Sersic { x0, y0, amplitude, neg_bn: -bn, c_r: c * inv_r, s_r: s * inv_r, neg_s_b: -s * inv_b, c_b: c * inv_b, pow },
+                    Vec::new(),
+                )
+            }
+            Model::Plummer { x0, y0, amplitude, scale_radius } => {
+                (PreparedKind::Plummer { x0, y0, amplitude, inv_a2: 1.0 / (scale_radius * scale_radius) }, Vec::new())
+            }
+            Model::Constant { amplitude } => (PreparedKind::Constant { amplitude }, Vec::new()),
+            Model::Ring { x0, y0, amplitude, r_in, width } => {
+                let r_out = r_in + width;
+                (PreparedKind::Ring { x0, y0, amplitude, r_in2: r_in * r_in, r_out2: r_out * r_out }, Vec::new())
+            }
+            Model::Gaussian { x0, y0, amplitude, sigma } => {
+                (PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2: -0.5 / (sigma * sigma) }, Vec::new())
+            }
+            Model::Sum { ref terms } => {
+                let children = terms.iter().map(|t| t.prepare_inner()).collect::<Result<_>>()?;
+                (PreparedKind::Sum, children)
+            }
         };
-        let sincos = match self {
-            Model::Sersic { theta, .. } => theta.sin_cos(),
-            _ => (0.0, 0.0),
-        };
-        let children = match self {
-            Model::Sum { terms } => terms.iter().map(|t| t.prepare_inner()).collect::<Result<_>>()?,
-            _ => Vec::new(),
-        };
-        Ok(PreparedModel { model: self, bn, sincos, children })
+        Ok(PreparedModel { model: self, kind, children })
     }
 
     /// Return a copy with every amplitude multiplied by `factor`.
@@ -170,29 +243,145 @@ impl Model {
     }
 }
 
+#[inline(always)]
+fn sersic_z_pow(z2: f64, pow: SersicPower) -> f64 {
+    match pow {
+        SersicPower::Half => z2,
+        SersicPower::One => z2.sqrt(),
+        SersicPower::Two => z2.sqrt().sqrt(),
+        SersicPower::Four => z2.sqrt().sqrt().sqrt(),
+        SersicPower::General(half_inv_n) => z2.powf(half_inv_n),
+    }
+}
+
 impl PreparedModel<'_> {
-    #[inline]
+    #[inline(always)]
     pub fn eval(&self, x: f64, y: f64) -> f64 {
-        match *self.model {
-            Model::Sersic { x0, y0, amplitude, r_eff, n, ellip, theta: _ } => {
-                let (s, c) = self.sincos;
-                let x_maj = ((x - x0) * c + (y - y0) * s).abs();
-                let x_min = (-(x - x0) * s + (y - y0) * c).abs();
-                let b = (1.0 - ellip) * r_eff;
-                let z = ((x_maj / r_eff).powf(2.0) + (x_min / b).powf(2.0)).powf(0.5);
-                amplitude * (-self.bn * (z.powf(1.0 / n) - 1.0)).exp()
+        match self.kind {
+            PreparedKind::Sersic { x0, y0, amplitude, neg_bn, c_r, s_r, neg_s_b, c_b, pow } => {
+                let dx = x - x0;
+                let dy = y - y0;
+                let u = dx.mul_add(c_r, dy * s_r);
+                let v = dx.mul_add(neg_s_b, dy * c_b);
+                let z2 = u.mul_add(u, v * v);
+                amplitude * fastmath::exp_f64(neg_bn * (sersic_z_pow(z2, pow) - 1.0))
             }
-            Model::Plummer { x0, y0, amplitude, scale_radius } => {
-                let r = ((x - x0).powi(2) + (y - y0).powi(2)).sqrt();
-                amplitude / (1.0 + (r / scale_radius).powi(2)).powi(2)
+            PreparedKind::Plummer { x0, y0, amplitude, inv_a2 } => {
+                let dx = x - x0;
+                let dy = y - y0;
+                let d = 1.0 + (dx * dx + dy * dy) * inv_a2;
+                amplitude / (d * d)
             }
-            Model::Constant { amplitude } => amplitude,
-            Model::Ring { x0, y0, amplitude, r_in, width } => {
-                let rr = (x - x0).powi(2) + (y - y0).powi(2);
-                if rr >= r_in * r_in && rr <= (r_in + width).powi(2) { amplitude } else { 0.0 }
+            PreparedKind::Constant { amplitude } => amplitude,
+            PreparedKind::Ring { x0, y0, amplitude, r_in2, r_out2 } => {
+                let dx = x - x0;
+                let dy = y - y0;
+                let rr = dx * dx + dy * dy;
+                if rr >= r_in2 && rr <= r_out2 { amplitude } else { 0.0 }
             }
-            Model::Gaussian { x0, y0, amplitude, sigma } => amplitude * (-((x - x0).powi(2) + (y - y0).powi(2)) / (2.0 * sigma * sigma)).exp(),
-            Model::Sum { .. } => self.children.iter().map(|c| c.eval(x, y)).sum(),
+            PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2 } => {
+                let dx = x - x0;
+                let dy = y - y0;
+                amplitude * fastmath::exp_f64((dx * dx + dy * dy) * neg_inv_2s2)
+            }
+            PreparedKind::Sum => self.children.iter().map(|c| c.eval(x, y)).sum(),
+        }
+    }
+
+    /// Evaluate an entire integer row `x = 0..out.len()` at fixed `y`,
+    /// hoisting all `y`-dependent terms out of the inner loop.
+    #[inline]
+    pub fn eval_row(&self, y: f64, out: &mut [f64]) {
+        match self.kind {
+            PreparedKind::Sersic { x0, y0, amplitude, neg_bn, c_r, s_r, neg_s_b, c_b, pow } => {
+                let dy = y - y0;
+                let u0 = dy * s_r - x0 * c_r;
+                let v0 = dy * c_b - x0 * neg_s_b;
+                match pow {
+                    SersicPower::One => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z = u.mul_add(u, v * v).sqrt();
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                        }
+                    }
+                    SersicPower::Half => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z2 = u.mul_add(u, v * v);
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z2 - 1.0));
+                        }
+                    }
+                    SersicPower::Two => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z = u.mul_add(u, v * v).sqrt().sqrt();
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                        }
+                    }
+                    SersicPower::Four => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z = u.mul_add(u, v * v).sqrt().sqrt().sqrt();
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                        }
+                    }
+                    SersicPower::General(half_inv_n) => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z2 = u.mul_add(u, v * v);
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z2.powf(half_inv_n) - 1.0));
+                        }
+                    }
+                }
+            }
+            PreparedKind::Plummer { x0, y0, amplitude, inv_a2 } => {
+                let dy = y - y0;
+                let base = 1.0 + dy * dy * inv_a2;
+                for (x, dst) in out.iter_mut().enumerate() {
+                    let dx = x as f64 - x0;
+                    let d = dx.mul_add(dx * inv_a2, base);
+                    *dst = amplitude / (d * d);
+                }
+            }
+            PreparedKind::Constant { amplitude } => out.fill(amplitude),
+            PreparedKind::Ring { x0, y0, amplitude, r_in2, r_out2 } => {
+                let dy = y - y0;
+                let dy2 = dy * dy;
+                for (x, dst) in out.iter_mut().enumerate() {
+                    let dx = x as f64 - x0;
+                    let rr = dx.mul_add(dx, dy2);
+                    *dst = if rr >= r_in2 && rr <= r_out2 { amplitude } else { 0.0 };
+                }
+            }
+            PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2 } => {
+                let dy = y - y0;
+                let y_term = dy * dy * neg_inv_2s2;
+                for (x, dst) in out.iter_mut().enumerate() {
+                    let dx = x as f64 - x0;
+                    *dst = amplitude * fastmath::exp_f64(dx.mul_add(dx * neg_inv_2s2, y_term));
+                }
+            }
+            PreparedKind::Sum => {
+                out.fill(0.0);
+                let mut tmp = vec![0.0; out.len()];
+                for child in &self.children {
+                    child.eval_row(y, &mut tmp);
+                    for (d, t) in out.iter_mut().zip(&tmp) {
+                        *d += t;
+                    }
+                }
+            }
         }
     }
 }
@@ -245,17 +434,59 @@ impl WeightGrid {
         Ok(WeightGrid { width, height, weights, total, positive_cells: positive })
     }
 
-    /// Evaluate a model at every integer pixel `(x, y)`.
+    /// Evaluate a model at every integer pixel `(x, y)` in parallel rows,
+    /// validating finiteness/nonnegativity and reducing row sums in one pass.
     pub fn from_model(model: &Model, width: usize, height: usize, max_pixels: u64) -> Result<WeightGrid> {
         let p = checked_pixels(width, height, max_pixels)?;
         let prepared = model.prepare()?;
         let mut weights = mem::zeroed_f64(p);
-        weights.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
-            for (x, w) in row.iter_mut().enumerate() {
-                *w = prepared.eval(x as f64, y as f64);
+        enum RowStatus {
+            Ok { total: f64, positive: usize },
+            NonFinite(usize),
+            Negative(usize),
+        }
+        let statuses: Vec<RowStatus> = weights
+            .par_chunks_mut(width)
+            .enumerate()
+            .map(|(y, row)| {
+                prepared.eval_row(y as f64, row);
+                let mut total = 0.0;
+                let mut positive = 0usize;
+                for (x, &w) in row.iter().enumerate() {
+                    if !w.is_finite() {
+                        return RowStatus::NonFinite(y * width + x);
+                    }
+                    if w < 0.0 {
+                        return RowStatus::Negative(y * width + x);
+                    }
+                    if w > 0.0 {
+                        positive += 1;
+                    }
+                    total += w;
+                }
+                RowStatus::Ok { total, positive }
+            })
+            .collect();
+        let mut total = 0.0;
+        let mut positive = 0usize;
+        for st in statuses {
+            match st {
+                RowStatus::Ok { total: rt, positive: rp } => {
+                    total += rt;
+                    positive += rp;
+                }
+                RowStatus::NonFinite(i) => {
+                    return Err(Error::nonfinite("/weights", format!("Grid weight at cell {i} (x={}, y={}) is not finite.", i % width, i / width)));
+                }
+                RowStatus::Negative(i) => {
+                    return Err(Error::invalid("/weights", format!("Grid weight at cell {i} (x={}, y={}) is negative.", i % width, i / width)));
+                }
             }
-        });
-        WeightGrid::from_weights(width, height, weights)
+        }
+        if !(total > 0.0) || !total.is_finite() {
+            return Err(Error::new(ErrorCode::ZeroWeightGrid, "Probability grid has no positive (finite) total weight."));
+        }
+        Ok(WeightGrid { width, height, weights, total, positive_cells: positive })
     }
 }
 
@@ -267,25 +498,46 @@ pub enum CategoricalMethod {
 }
 
 pub enum Categorical {
-    Cdf { cdf: Vec<f64>, last_positive: usize },
-    Alias { prob: Vec<f64>, alias: Vec<u32> },
+    Cdf {
+        cdf: Vec<f64>,
+        total: f64,
+        /// `guide[k]` = first index with `cdf[i] > (k / G) * total` (search
+        /// hint; draws are bitwise identical to full binary search).
+        guide: Vec<u32>,
+        guide_bins: usize,
+        last_positive: usize,
+    },
+    Alias {
+        prob: Vec<f64>,
+        alias: Vec<u32>,
+    },
 }
 
 impl Categorical {
     pub fn new(grid: &WeightGrid, method: CategoricalMethod) -> Categorical {
         match method {
             CategoricalMethod::Cdf => {
-                let mut cdf = Vec::with_capacity(grid.weights.len());
+                let n = grid.weights.len();
+                let mut cdf = mem::with_capacity(n);
                 let mut acc = 0.0;
                 let mut last_positive = 0;
-                for (i, w) in grid.weights.iter().enumerate() {
+                for (i, &w) in grid.weights.iter().enumerate() {
                     acc += w;
-                    if *w > 0.0 {
+                    if w > 0.0 {
                         last_positive = i;
                     }
                     cdf.push(acc);
                 }
-                Categorical::Cdf { cdf, last_positive }
+                let total = cdf[n - 1];
+                let guide_bins = n.clamp(1, 1 << 17); // up to 512 KiB guide table in L2/L3
+                let inv_g = total / guide_bins as f64;
+                let mut guide: Vec<u32> = (0..guide_bins + 1)
+                    .into_par_iter()
+                    .with_min_len(1024)
+                    .map(|k| cdf.partition_point(|c| *c <= k as f64 * inv_g) as u32)
+                    .collect();
+                guide[guide_bins] = n as u32;
+                Categorical::Cdf { cdf, total, guide, guide_bins, last_positive }
             }
             CategoricalMethod::Alias => {
                 let n = grid.weights.len();
@@ -319,12 +571,17 @@ impl Categorical {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn draw(&self, stream: &mut crate::rng::Stream) -> usize {
         match self {
-            Categorical::Cdf { cdf, last_positive } => {
-                let t = stream.uniform() * cdf[cdf.len() - 1];
-                cdf.partition_point(|c| *c <= t).min(*last_positive)
+            Categorical::Cdf { cdf, total, guide, guide_bins, last_positive } => {
+                let u = stream.uniform();
+                let t = u * *total;
+                let g = *guide_bins;
+                let k = ((u * g as f64) as usize).min(g - 1);
+                let lo = guide[k.saturating_sub(1)] as usize;
+                let hi = (guide[(k + 2).min(g)] as usize).min(cdf.len());
+                (lo + cdf[lo..hi].partition_point(|c| *c <= t)).min(*last_positive)
             }
             Categorical::Alias { prob, alias } => {
                 let n = prob.len();
@@ -436,23 +693,43 @@ pub struct Draws<'a> {
 #[allow(clippy::too_many_arguments)]
 pub fn sample_grid(grid: &WeightGrid, method: CategoricalMethod, count: usize, image: (usize, usize), offset: (f64, f64), coords: Coordinates, policy: OutsidePolicy, draws: Draws) -> Result<Positions> {
     let cat = Categorical::new(grid, method);
-    let sx = grid_shift(coords, grid.width, image.0);
-    let sy = grid_shift(coords, grid.height, image.1);
-    let mut cells: Vec<u32> = mem::zeroed_u32(count);
-    par_blocks(draws.seed, draws.stage, draws.keys, &mut cells, |st, chunk| {
-        for c in chunk.iter_mut() {
-            *c = cat.draw(st) as u32;
-        }
-    });
+    sample_categorical(&cat, (grid.width, grid.height), count, image, offset, coords, policy, draws)
+}
+
+/// Sample positions from a prebuilt [`Categorical`] table, computing `(x, y)`
+/// directly without an intermediate `cells` array.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_categorical(cat: &Categorical, grid_shape: (usize, usize), count: usize, image: (usize, usize), offset: (f64, f64), coords: Coordinates, policy: OutsidePolicy, draws: Draws) -> Result<Positions> {
+    let sx = grid_shift(coords, grid_shape.0, image.0) - offset.0;
+    let sy = grid_shift(coords, grid_shape.1, image.1) - offset.1;
+    let gw = grid_shape.0;
     let (mut xs, mut ys) = (mem::zeroed_f64(count), mem::zeroed_f64(count));
-    xs.par_chunks_mut(mem::PAR_CHUNK).zip(ys.par_chunks_mut(mem::PAR_CHUNK)).zip(cells.par_chunks(mem::PAR_CHUNK)).for_each(|((cx, cy), cc)| {
-        for ((x, y), k) in cx.iter_mut().zip(cy.iter_mut()).zip(cc) {
-            let k = *k as usize;
-            *x = (k % grid.width) as f64 - sx + offset.0;
-            *y = (k / grid.width) as f64 - sy + offset.1;
+    par_blocks2(draws.seed, draws.stage, draws.keys, &mut xs, &mut ys, |st, cx, cy| {
+        for (x, y) in cx.iter_mut().zip(cy.iter_mut()) {
+            let k = cat.draw(st);
+            *x = (k % gw) as f64 - sx;
+            *y = (k / gw) as f64 - sy;
         }
     });
     apply_outside(xs, ys, coords, image.0, image.1, policy)
+}
+
+/// Draw one logical block `block_idx` of categorical grid positions into `xs`/`ys`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_categorical_block(cat: &Categorical, grid_shape: (usize, usize), image: (usize, usize), offset: (f64, f64), coords: Coordinates, draws: Draws, block_idx: usize, xs: &mut [f64], ys: &mut [f64]) {
+    let sx = grid_shift(coords, grid_shape.0, image.0) - offset.0;
+    let sy = grid_shift(coords, grid_shape.1, image.1) - offset.1;
+    let gw = grid_shape.0;
+    let block = format!("block{block_idx}");
+    let mut all: Vec<&str> = Vec::with_capacity(draws.keys.len() + 1);
+    all.extend_from_slice(draws.keys);
+    all.push(&block);
+    let mut st = draws.seed.stream(draws.stage, &all);
+    for (x, y) in xs.iter_mut().zip(ys.iter_mut()) {
+        let k = cat.draw(&mut st);
+        *x = (k % gw) as f64 - sx;
+        *y = (k / gw) as f64 - sy;
+    }
 }
 
 /// Projected Plummer positions from the 3D radius `a / sqrt(u^(-2/3) - 1)`
@@ -463,18 +740,58 @@ pub fn sample_plummer(count: usize, scale_radius_pix: f64, image: (usize, usize)
         Coordinates::PixelCentersV1 => coords.model_center(image.0, image.1),
         Coordinates::ArtPop012 => (image.0 as f64 / 2.0, image.1 as f64 / 2.0),
     };
+    let (ox, oy) = (cx + offset.0, cy + offset.1);
     let (mut xs, mut ys) = (mem::zeroed_f64(count), mem::zeroed_f64(count));
     par_blocks2(draws.seed, draws.stage, draws.keys, &mut xs, &mut ys, |st, bx, by| {
-        for (x, y) in bx.iter_mut().zip(by.iter_mut()) {
-            let s = st.uniform();
-            let r = scale_radius_pix / (s.powf(-2.0 / 3.0) - 1.0).sqrt();
-            let phi = st.uniform_range(0.0, 2.0 * std::f64::consts::PI);
-            let theta = (2.0 * st.uniform() - 1.0).acos();
-            *x = r * phi.cos() * theta.sin() + cx + offset.0;
-            *y = r * phi.sin() * theta.sin() + cy + offset.1;
-        }
+        fill_plummer(st, scale_radius_pix, ox, oy, bx, by);
     });
     apply_outside(xs, ys, coords, image.0, image.1, policy)
+}
+
+#[inline]
+fn fill_plummer(st: &mut crate::rng::Stream, scale_radius_pix: f64, ox: f64, oy: f64, bx: &mut [f64], by: &mut [f64]) {
+    for (x, y) in bx.iter_mut().zip(by.iter_mut()) {
+        let s = st.uniform();
+        // s^(-2/3) = 1 / cbrt(s^2); avoids general powf while matching to ~1 ULP.
+        let r = scale_radius_pix / (1.0 / (s * s).cbrt() - 1.0).sqrt();
+        let phi = st.uniform_range(0.0, std::f64::consts::TAU);
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        // sin(acos(cos_t)) = sqrt(1 - cos_t^2), exact without acos/sin calls.
+        let cos_t = 2.0 * st.uniform() - 1.0;
+        let r_proj = r * (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        *x = r_proj * cos_phi + ox;
+        *y = r_proj * sin_phi + oy;
+    }
+}
+
+/// Draw one logical block `block_idx` of Plummer positions into `xs`/`ys`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_plummer_block(scale_radius_pix: f64, image: (usize, usize), offset: (f64, f64), coords: Coordinates, draws: Draws, block_idx: usize, xs: &mut [f64], ys: &mut [f64]) {
+    let (cx, cy) = match coords {
+        Coordinates::PixelCentersV1 => coords.model_center(image.0, image.1),
+        Coordinates::ArtPop012 => (image.0 as f64 / 2.0, image.1 as f64 / 2.0),
+    };
+    let block = format!("block{block_idx}");
+    let mut all: Vec<&str> = Vec::with_capacity(draws.keys.len() + 1);
+    all.extend_from_slice(draws.keys);
+    all.push(&block);
+    let mut st = draws.seed.stream(draws.stage, &all);
+    fill_plummer(&mut st, scale_radius_pix, cx + offset.0, cy + offset.1, xs, ys);
+}
+
+/// Draw one logical block `block_idx` of uniform positions into `xs`/`ys`.
+pub fn sample_uniform_block(image: (usize, usize), coords: Coordinates, draws: Draws, block_idx: usize, xs: &mut [f64], ys: &mut [f64]) {
+    let (x0, x1) = coords.frame(image.0);
+    let (y0, y1) = coords.frame(image.1);
+    let block = format!("block{block_idx}");
+    let mut all: Vec<&str> = Vec::with_capacity(draws.keys.len() + 1);
+    all.extend_from_slice(draws.keys);
+    all.push(&block);
+    let mut st = draws.seed.stream(draws.stage, &all);
+    for (x, y) in xs.iter_mut().zip(ys.iter_mut()) {
+        *x = st.uniform_range(x0, x1);
+        *y = st.uniform_range(y0, y1);
+    }
 }
 
 pub fn sample_uniform(count: usize, image: (usize, usize), coords: Coordinates, draws: Draws) -> Positions {
@@ -494,7 +811,7 @@ pub fn sample_uniform(count: usize, image: (usize, usize), coords: Coordinates, 
 /// Side of ArtPop's square Sérsic sampling grid: `2 ceil(r_pix * num_r_eff) + 1`.
 pub fn sersic_grid_side(r_eff_pix: f64, num_r_eff: f64) -> Result<usize> {
     let half = (r_eff_pix * num_r_eff).ceil();
-    if !half.is_finite() || half < 0.0 || half > 1.0e9 {
+    if !half.is_finite() || !(0.0..=1.0e9).contains(&half) {
         return Err(Error::new(ErrorCode::ResourceLimit, "Sérsic sampling grid is unreasonably large.")
             .with_details(serde_json::json!({ "r_eff_pixels": r_eff_pix, "num_r_eff": num_r_eff })));
     }
@@ -569,5 +886,31 @@ mod tests {
         let m = Model::Sersic { x0: 0.0, y0: 0.0, amplitude: 1.0, r_eff: 5.0, n: 1.5, ellip: 0.3, theta: 0.7 };
         let v = m.prepare().unwrap().eval(3.0, -2.0);
         assert!((v - 0.9832393233479823).abs() < 1e-12, "{v}");
+    }
+
+    #[test]
+    fn eval_row_matches_eval_and_cdf_guide_matches_binary_search() {
+        for n in [0.5, 0.8, 1.0, 2.0, 4.0] {
+            let m = Model::Sersic { x0: 30.0, y0: 30.0, amplitude: 2.5, r_eff: 8.0, n, ellip: 0.35, theta: 0.6 };
+            let p = m.prepare().unwrap();
+            let mut row = vec![0.0; 61];
+            p.eval_row(17.0, &mut row);
+            for (x, &v) in row.iter().enumerate() {
+                let ref_v = p.eval(x as f64, 17.0);
+                assert!((v - ref_v).abs() <= 1e-13 * ref_v.abs().max(1.0), "n={n} x={x}: {v} vs {ref_v}");
+            }
+        }
+        let m = Model::Sersic { x0: 100.0, y0: 100.0, amplitude: 1.0, r_eff: 25.0, n: 1.0, ellip: 0.3, theta: 0.5 };
+        let g = WeightGrid::from_model(&m, 201, 201, 1_000_000).unwrap();
+        let cat = Categorical::new(&g, CategoricalMethod::Cdf);
+        let Categorical::Cdf { ref cdf, total, last_positive, .. } = cat else { unreachable!() };
+        let mut st_a = Seed(77).stream("cdf", &[]);
+        let mut st_b = Seed(77).stream("cdf", &[]);
+        for _ in 0..200_000 {
+            let got = cat.draw(&mut st_a);
+            let t = st_b.uniform() * total;
+            let want = cdf.partition_point(|c| *c <= t).min(last_positive);
+            assert_eq!(got, want);
+        }
     }
 }

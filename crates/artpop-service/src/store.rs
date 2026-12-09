@@ -6,12 +6,20 @@
 //! metadata, inputs, producing operation, and member digests. Nothing
 //! time-dependent enters the ID. Writes go to a staging directory that is
 //! atomically renamed into place; identical content is deduplicated.
+//!
+//! Derived affine members (`((v + add1) + add2) * mul`) reference another
+//! member in the same artifact so calibrated images and expected-variance
+//! planes occupy zero extra disk space and zero extra RAM until streamed or
+//! materialized. A bounded in-process LRU cache accelerates multi-step
+//! `mcp serve`, `batch`, and `simulate.run` sessions with zero redundant I/O.
 
 use artpop_core::error::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub const BUNDLE_FORMAT: &str = "artpop-bundle-v1";
 pub const BUNDLE_MEDIA_TYPE: &str = "application/vnd.artpop.bundle+json";
@@ -36,6 +44,33 @@ impl DType {
     }
 }
 
+/// Exact pixel-wise affine transform `((v + add1) + add2) * mul` applied to a
+/// base f64 member in the same artifact (preserving exact IEEE-754 ordering).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AffineTransform {
+    pub add1: f64,
+    pub add2: f64,
+    pub mul: f64,
+}
+
+impl AffineTransform {
+    #[inline(always)]
+    pub fn apply(self, v: f64) -> f64 {
+        ((v + self.add1) + self.add2) * self.mul
+    }
+
+    #[inline]
+    pub fn apply_slice_in_place(self, data: &mut [f64]) {
+        use rayon::prelude::*;
+        let (a1, a2, m) = (self.add1, self.add2, self.mul);
+        data.par_chunks_mut(artpop_core::mem::PAR_CHUNK).for_each(|chunk| {
+            for v in chunk.iter_mut() {
+                *v = ((*v + a1) + a2) * m;
+            }
+        });
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemberInfo {
     pub name: String,
@@ -48,6 +83,18 @@ pub struct MemberInfo {
     pub bytes: u64,
     pub sha256: String,
     pub file: String,
+    /// When set, this f64 member is derived on the fly from `derived_from`
+    /// using `affine` rather than stored as a separate binary file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affine: Option<AffineTransform>,
+}
+
+impl MemberInfo {
+    pub fn is_derived(&self) -> bool {
+        self.derived_from.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +118,7 @@ pub struct Member {
     pub unit: Option<String>,
     pub media_type: Option<String>,
     pub bytes: Payload,
+    pub derived: Option<(String, AffineTransform)>,
 }
 
 /// Member payload: raw little-endian bytes, or owned f64 values written
@@ -78,6 +126,8 @@ pub struct Member {
 pub enum Payload {
     Bytes(Vec<u8>),
     F64(Vec<f64>),
+    F64Arc(Arc<Vec<f64>>),
+    Derived,
 }
 
 impl Payload {
@@ -86,6 +136,8 @@ impl Payload {
             Payload::Bytes(b) => b,
             // SAFETY: f64 values viewed as bytes; only constructed on little-endian hosts.
             Payload::F64(v) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) },
+            Payload::F64Arc(v) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) },
+            Payload::Derived => &[],
         }
     }
 
@@ -112,7 +164,19 @@ impl Member {
     /// Take ownership of the values (no copy on little-endian hosts).
     pub fn f64_owned(name: &str, values: Vec<f64>, shape: Vec<usize>, unit: Option<&str>) -> Member {
         let bytes = if cfg!(target_endian = "little") { Payload::F64(values) } else { Payload::Bytes(values.iter().flat_map(|v| v.to_le_bytes()).collect()) };
-        Member { name: name.into(), dtype: DType::F64, shape, unit: unit.map(String::from), media_type: None, bytes }
+        Member { name: name.into(), dtype: DType::F64, shape, unit: unit.map(String::from), media_type: None, bytes, derived: None }
+    }
+
+    /// Share an `Arc<Vec<f64>>` directly (zero copy on little-endian hosts).
+    pub fn f64_shared(name: &str, values: Arc<Vec<f64>>, shape: Vec<usize>, unit: Option<&str>) -> Member {
+        let bytes = if cfg!(target_endian = "little") { Payload::F64Arc(values) } else { Payload::Bytes(values.iter().flat_map(|v| v.to_le_bytes()).collect()) };
+        Member { name: name.into(), dtype: DType::F64, shape, unit: unit.map(String::from), media_type: None, bytes, derived: None }
+    }
+
+    /// Declare an f64 plane derived from `source` by an exact affine transform
+    /// (zero extra disk space and zero extra RAM).
+    pub fn derived_f64(name: &str, source: &str, shape: Vec<usize>, unit: Option<&str>, affine: AffineTransform) -> Member {
+        Member { name: name.into(), dtype: DType::F64, shape, unit: unit.map(String::from), media_type: None, bytes: Payload::Derived, derived: Some((source.into(), affine)) }
     }
 
     pub fn column(name: &str, values: &[f64], unit: Option<&str>) -> Member {
@@ -130,7 +194,7 @@ impl Member {
         for v in values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        Member { name: name.into(), dtype: DType::U64, shape: vec![values.len()], unit: None, media_type: None, bytes: bytes.into() }
+        Member { name: name.into(), dtype: DType::U64, shape: vec![values.len()], unit: None, media_type: None, bytes: bytes.into(), derived: None }
     }
 
     pub fn u32(name: &str, values: &[u32]) -> Member {
@@ -138,15 +202,15 @@ impl Member {
         for v in values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        Member { name: name.into(), dtype: DType::U32, shape: vec![values.len()], unit: None, media_type: None, bytes: bytes.into() }
+        Member { name: name.into(), dtype: DType::U32, shape: vec![values.len()], unit: None, media_type: None, bytes: bytes.into(), derived: None }
     }
 
     pub fn bools(name: &str, values: &[bool]) -> Member {
-        Member { name: name.into(), dtype: DType::U8, shape: vec![values.len()], unit: None, media_type: None, bytes: values.iter().map(|b| *b as u8).collect::<Vec<u8>>().into() }
+        Member { name: name.into(), dtype: DType::U8, shape: vec![values.len()], unit: None, media_type: None, bytes: values.iter().map(|b| *b as u8).collect::<Vec<u8>>().into(), derived: None }
     }
 
     pub fn file(name: &str, bytes: Vec<u8>, media_type: &str) -> Member {
-        Member { name: name.into(), dtype: DType::Bytes, shape: vec![bytes.len()], unit: None, media_type: Some(media_type.into()), bytes: bytes.into() }
+        Member { name: name.into(), dtype: DType::Bytes, shape: vec![bytes.len()], unit: None, media_type: Some(media_type.into()), bytes: bytes.into(), derived: None }
     }
 }
 
@@ -204,22 +268,133 @@ pub fn canonical_json(v: &Value) -> String {
     s
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let d = Sha256::digest(bytes);
-    let mut s = String::with_capacity(64);
-    for b in d {
-        s.push_str(&format!("{b:02x}"));
+#[inline]
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xf) as usize] as char);
     }
     s
 }
 
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&Sha256::digest(bytes))
+}
+
+#[derive(Clone)]
+enum CachedPayload {
+    Bytes(Arc<Vec<u8>>),
+    F64(Arc<Vec<f64>>),
+}
+
+impl CachedPayload {
+    fn byte_len(&self) -> usize {
+        match self {
+            CachedPayload::Bytes(b) => b.len(),
+            CachedPayload::F64(v) => v.len() * 8,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            CachedPayload::Bytes(b) => b,
+            CachedPayload::F64(v) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) },
+        }
+    }
+}
+
+struct CachedArtifact {
+    manifest: Arc<Manifest>,
+    members: HashMap<String, CachedPayload>,
+    total_bytes: usize,
+}
+
+struct MemCache {
+    budget: usize,
+    ephemeral: bool,
+    used: usize,
+    entries: HashMap<String, CachedArtifact>,
+    order: VecDeque<String>,
+}
+
+impl MemCache {
+    fn new(budget: usize, ephemeral: bool) -> MemCache {
+        MemCache { budget, ephemeral, used: 0, entries: HashMap::new(), order: VecDeque::new() }
+    }
+
+    fn get_manifest(&mut self, id: &str) -> Option<Arc<Manifest>> {
+        let m = self.entries.get(id).map(|e| Arc::clone(&e.manifest))?;
+        self.touch(id);
+        Some(m)
+    }
+
+    fn get_member(&mut self, id: &str, name: &str) -> Option<CachedPayload> {
+        let p = self.entries.get(id)?.members.get(name).cloned()?;
+        self.touch(id);
+        Some(p)
+    }
+
+    fn touch(&mut self, id: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == id) {
+            self.order.remove(pos);
+            self.order.push_back(id.to_string());
+        }
+    }
+
+    fn insert(&mut self, id: String, manifest: Arc<Manifest>, members: HashMap<String, CachedPayload>) {
+        if self.budget == 0 && !self.ephemeral {
+            return;
+        }
+        let total_bytes: usize = members.values().map(CachedPayload::byte_len).sum::<usize>() + 1024;
+        if !self.ephemeral && total_bytes > self.budget {
+            // Still cache the lightweight manifest without oversized payloads.
+            let m_only = CachedArtifact { manifest, members: HashMap::new(), total_bytes: 1024 };
+            self.insert_entry(id, m_only);
+            return;
+        }
+        self.insert_entry(id, CachedArtifact { manifest, members, total_bytes });
+    }
+
+    fn insert_entry(&mut self, id: String, entry: CachedArtifact) {
+        if let Some(old) = self.entries.remove(&id) {
+            self.used = self.used.saturating_sub(old.total_bytes);
+            if let Some(pos) = self.order.iter().position(|k| k == &id) {
+                self.order.remove(pos);
+            }
+        }
+        if !self.ephemeral {
+            while self.used + entry.total_bytes > self.budget {
+                let Some(evict) = self.order.pop_front() else { break };
+                if let Some(old) = self.entries.remove(&evict) {
+                    self.used = self.used.saturating_sub(old.total_bytes);
+                }
+            }
+        }
+        self.used += entry.total_bytes;
+        self.order.push_back(id.clone());
+        self.entries.insert(id, entry);
+    }
+
+    fn list_manifests(&self) -> Vec<Manifest> {
+        let mut out: Vec<Manifest> = self.entries.values().map(|e| (*e.manifest).clone()).collect();
+        out.sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
+        out
+    }
+}
+
 pub struct Store {
     pub root: PathBuf,
+    pub ephemeral: bool,
+    cache: Arc<Mutex<MemCache>>,
 }
 
 pub struct Loaded {
     pub manifest: Manifest,
     pub dir: PathBuf,
+    cache: Arc<Mutex<MemCache>>,
+    ephemeral: bool,
 }
 
 fn io_err(e: std::io::Error, what: &str, p: &Path) -> Error {
@@ -236,7 +411,11 @@ pub fn parse_artifact_id(id: &str, pointer: &str) -> Result<String> {
 
 impl Store {
     pub fn new(root: PathBuf) -> Store {
-        Store { root }
+        Store::with_options(root, 256 << 20, false)
+    }
+
+    pub fn with_options(root: PathBuf, cache_bytes: usize, ephemeral: bool) -> Store {
+        Store { root, ephemeral, cache: Arc::new(Mutex::new(MemCache::new(cache_bytes, ephemeral))) }
     }
 
     fn objects(&self) -> PathBuf {
@@ -247,26 +426,44 @@ impl Store {
         use rayon::prelude::*;
         for m in &bundle.members {
             let expected: usize = m.shape.iter().product::<usize>() * m.dtype.size();
-            if expected != m.bytes.len() {
+            if m.derived.is_none() && expected != m.bytes.len() {
                 return Err(Error::internal(format!("Member {} has {} bytes; shape implies {expected}.", m.name, m.bytes.len())));
             }
         }
-        // Members are independent: each is hashed and written to the staging
-        // directory in one parallel pass, so file writes overlap with the
-        // hashing of other members. Member file names depend only on the
-        // position, so staging can start before the artifact ID is known; if
-        // the content turns out to exist already, staging is discarded.
-        let staging = self.root.join("staging").join(format!("{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&staging).map_err(|e| io_err(e, "Cannot create staging directory", &staging))?;
+        let staging = if self.ephemeral { None } else { Some(self.root.join("staging").join(format!("{}", uuid::Uuid::new_v4().simple()))) };
+        if let Some(ref st) = staging {
+            std::fs::create_dir_all(st).map_err(|e| io_err(e, "Cannot create staging directory", st))?;
+        }
+
         let members: Vec<MemberInfo> = match bundle
             .members
             .par_iter()
             .enumerate()
             .map(|(i, m)| {
+                if let Some((ref src, affine)) = m.derived {
+                    let logical_bytes = (m.shape.iter().product::<usize>() * m.dtype.size()) as u64;
+                    return Ok(MemberInfo {
+                        name: m.name.clone(),
+                        dtype: m.dtype,
+                        shape: m.shape.clone(),
+                        unit: m.unit.clone(),
+                        media_type: m.media_type.clone(),
+                        bytes: logical_bytes,
+                        sha256: String::new(),
+                        file: String::new(),
+                        derived_from: Some(src.clone()),
+                        affine: Some(affine),
+                    });
+                }
                 let file = format!("m{i:03}.bin");
-                let p = staging.join(&file);
-                let (written, digest) = rayon::join(|| std::fs::write(&p, m.bytes.as_bytes()).map_err(|e| io_err(e, "Cannot write", &p)), || sha256_hex(m.bytes.as_bytes()));
-                written?;
+                let digest = if let Some(ref st) = staging {
+                    let p = st.join(&file);
+                    let (written, digest) = rayon::join(|| std::fs::write(&p, m.bytes.as_bytes()).map_err(|e| io_err(e, "Cannot write", &p)), || sha256_hex(m.bytes.as_bytes()));
+                    written?;
+                    digest
+                } else {
+                    sha256_hex(m.bytes.as_bytes())
+                };
                 Ok(MemberInfo {
                     name: m.name.clone(),
                     dtype: m.dtype,
@@ -276,16 +473,21 @@ impl Store {
                     bytes: m.bytes.len() as u64,
                     sha256: digest,
                     file,
+                    derived_from: None,
+                    affine: None,
                 })
             })
             .collect::<Result<Vec<MemberInfo>>>()
         {
             Ok(v) => v,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&staging);
+                if let Some(ref st) = staging {
+                    let _ = std::fs::remove_dir_all(st);
+                }
                 return Err(e);
             }
         };
+
         let identity = serde_json::json!({
             "schema_version": "1",
             "kind": bundle.kind,
@@ -295,7 +497,13 @@ impl Store {
             "created_by": bundle.created_by,
             "inputs": bundle.inputs,
             "metadata": bundle.metadata,
-            "members": members.iter().map(|m| serde_json::json!({ "name": m.name, "dtype": m.dtype, "shape": m.shape, "unit": m.unit, "sha256": m.sha256 })).collect::<Vec<_>>(),
+            "members": members.iter().map(|m| {
+                if let Some(ref src) = m.derived_from {
+                    serde_json::json!({ "name": m.name, "dtype": m.dtype, "shape": m.shape, "unit": m.unit, "derived_from": src, "affine": m.affine })
+                } else {
+                    serde_json::json!({ "name": m.name, "dtype": m.dtype, "shape": m.shape, "unit": m.unit, "sha256": m.sha256 })
+                }
+            }).collect::<Vec<_>>(),
         });
         let hex = sha256_hex(canonical_json(&identity).as_bytes());
         let id = format!("sha256:{hex}");
@@ -312,31 +520,54 @@ impl Store {
             members,
         };
         let dest = self.objects().join(&hex);
-        if dest.join("manifest.json").is_file() {
-            let _ = std::fs::remove_dir_all(&staging);
-        } else {
-            let mp = staging.join("manifest.json");
-            if let Err(e) = std::fs::write(&mp, serde_json::to_vec_pretty(&manifest).unwrap()) {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err(io_err(e, "Cannot write", &mp));
-            }
-            std::fs::create_dir_all(self.objects()).map_err(|e| io_err(e, "Cannot create", &self.objects()))?;
-            if let Err(e) = std::fs::rename(&staging, &dest) {
-                // Another writer may have published identical content first.
-                let _ = std::fs::remove_dir_all(&staging);
-                if !dest.join("manifest.json").is_file() {
-                    return Err(io_err(e, "Cannot publish artifact", &dest));
+        if let Some(ref st) = staging {
+            if dest.join("manifest.json").is_file() {
+                let _ = std::fs::remove_dir_all(st);
+            } else {
+                let mp = st.join("manifest.json");
+                if let Err(e) = std::fs::write(&mp, serde_json::to_vec_pretty(&manifest).unwrap()) {
+                    let _ = std::fs::remove_dir_all(st);
+                    return Err(io_err(e, "Cannot write", &mp));
+                }
+                std::fs::create_dir_all(self.objects()).map_err(|e| io_err(e, "Cannot create", &self.objects()))?;
+                if let Err(e) = std::fs::rename(st, &dest) {
+                    // Another writer may have published identical content first.
+                    let _ = std::fs::remove_dir_all(st);
+                    if !dest.join("manifest.json").is_file() {
+                        return Err(io_err(e, "Cannot publish artifact", &dest));
+                    }
                 }
             }
         }
-        let bytes = manifest.members.iter().map(|m| m.bytes).sum();
+        // Populate the bounded in-process cache without copying payload buffers.
+        let manifest_arc = Arc::new(manifest.clone());
+        let mut cached_members = HashMap::new();
+        for m in bundle.members {
+            match m.bytes {
+                Payload::Bytes(b) => {
+                    cached_members.insert(m.name, CachedPayload::Bytes(Arc::new(b)));
+                }
+                Payload::F64(v) => {
+                    cached_members.insert(m.name, CachedPayload::F64(Arc::new(v)));
+                }
+                Payload::F64Arc(v) => {
+                    cached_members.insert(m.name, CachedPayload::F64(v));
+                }
+                Payload::Derived => {}
+            }
+        }
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.insert(id.clone(), manifest_arc, cached_members);
+        }
+
+        let bytes = manifest.members.iter().filter(|m| !m.is_derived()).map(|m| m.bytes).sum();
         Ok((
             ArtifactRef {
                 artifact_id: id.clone(),
                 kind: manifest.kind.clone(),
                 uri: format!("artpop://artifacts/{id}/manifest"),
                 media_type: BUNDLE_MEDIA_TYPE.into(),
-                path: dest.display().to_string(),
+                path: if self.ephemeral { format!("memory://{hex}") } else { dest.display().to_string() },
                 bytes,
             },
             manifest,
@@ -346,6 +577,20 @@ impl Store {
     pub fn load(&self, id: &str, pointer: &str, expected_kinds: &[&str]) -> Result<Loaded> {
         let hex = parse_artifact_id(id, pointer)?;
         let dir = self.objects().join(&hex);
+        if let Ok(mut guard) = self.cache.lock()
+            && let Some(m) = guard.get_manifest(id)
+        {
+            if !expected_kinds.is_empty() && !expected_kinds.contains(&m.kind.as_str()) {
+                return Err(Error::invalid(pointer, format!("Artifact {id} is a '{}' artifact; expected {}.", m.kind, expected_kinds.join(" or ")))
+                    .with_details(serde_json::json!({ "received_kind": m.kind, "expected_kinds": expected_kinds })));
+            }
+            return Ok(Loaded { manifest: (*m).clone(), dir, cache: Arc::clone(&self.cache), ephemeral: self.ephemeral });
+        }
+        if self.ephemeral {
+            return Err(Error::new(ErrorCode::ArtifactNotFound, format!("Artifact {id} is not present in the ephemeral memory store."))
+                .at(pointer)
+                .with_details(serde_json::json!({ "artifact_id": id })));
+        }
         let mp = dir.join("manifest.json");
         let text = std::fs::read(&mp).map_err(|_| {
             Error::new(ErrorCode::ArtifactNotFound, format!("Artifact {id} is not present in the store at {}.", self.root.display()))
@@ -360,17 +605,21 @@ impl Store {
             return Err(Error::invalid(pointer, format!("Artifact {id} is a '{}' artifact; expected {}.", manifest.kind, expected_kinds.join(" or ")))
                 .with_details(serde_json::json!({ "received_kind": manifest.kind, "expected_kinds": expected_kinds })));
         }
-        Ok(Loaded { manifest, dir })
+        Ok(Loaded { manifest, dir, cache: Arc::clone(&self.cache), ephemeral: self.ephemeral })
     }
 
     pub fn list(&self) -> Result<Vec<Manifest>> {
+        if self.ephemeral {
+            return Ok(self.cache.lock().map(|g| g.list_manifests()).unwrap_or_default());
+        }
         let mut out = Vec::new();
         let Ok(rd) = std::fs::read_dir(self.objects()) else { return Ok(out) };
         for e in rd.flatten() {
             if let Ok(text) = std::fs::read(e.path().join("manifest.json"))
-                && let Ok(m) = serde_json::from_slice::<Manifest>(&text) {
-                    out.push(m);
-                }
+                && let Ok(m) = serde_json::from_slice::<Manifest>(&text)
+            {
+                out.push(m);
+            }
         }
         out.sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
         Ok(out)
@@ -383,8 +632,8 @@ impl Store {
             kind: m.kind.clone(),
             uri: format!("artpop://artifacts/{}/manifest", m.artifact_id),
             media_type: BUNDLE_MEDIA_TYPE.into(),
-            path: self.objects().join(hex).display().to_string(),
-            bytes: m.members.iter().map(|x| x.bytes).sum(),
+            path: if self.ephemeral { format!("memory://{hex}") } else { self.objects().join(hex).display().to_string() },
+            bytes: m.members.iter().filter(|x| !x.is_derived()).map(|x| x.bytes).sum(),
         }
     }
 }
@@ -401,9 +650,26 @@ impl Loaded {
         })
     }
 
-    /// Read a member, verifying its length and digest.
+    /// Read a member, verifying its length and digest (or serving directly from
+    /// the verified in-process cache).
     pub fn bytes(&self, name: &str) -> Result<Vec<u8>> {
         let info = self.info(name)?;
+        if info.is_derived() {
+            let v = self.f64s(name)?;
+            return Ok(if cfg!(target_endian = "little") {
+                unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) }.to_vec()
+            } else {
+                v.iter().flat_map(|x| x.to_le_bytes()).collect()
+            });
+        }
+        if let Ok(mut guard) = self.cache.lock()
+            && let Some(cached) = guard.get_member(&self.manifest.artifact_id, name)
+        {
+            return Ok(cached.as_bytes().to_vec());
+        }
+        if self.ephemeral {
+            return Err(Error::new(ErrorCode::ArtifactNotFound, format!("Ephemeral member '{name}' of {} was evicted.", self.manifest.artifact_id)));
+        }
         if info.file.contains('/') || info.file.contains('\\') || info.file.contains("..") {
             return Err(Error::new(ErrorCode::DataCorrupt, "Artifact member path escapes the bundle."));
         }
@@ -428,12 +694,28 @@ impl Loaded {
         if info.dtype != DType::F64 {
             return Err(Error::new(ErrorCode::DataCorrupt, format!("Member '{name}' has dtype {:?}, expected F64.", info.dtype)));
         }
+        if let (Some(src), Some(affine)) = (&info.derived_from, info.affine) {
+            let mut v = self.f64s(src)?;
+            affine.apply_slice_in_place(&mut v);
+            return Ok(v);
+        }
+        if let Ok(mut guard) = self.cache.lock()
+            && let Some(cached) = guard.get_member(&self.manifest.artifact_id, name)
+        {
+            return Ok(match cached {
+                CachedPayload::F64(v) => (*v).clone(),
+                CachedPayload::Bytes(b) => b.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect(),
+            });
+        }
+        if self.ephemeral {
+            return Err(Error::new(ErrorCode::ArtifactNotFound, format!("Ephemeral member '{name}' of {} was evicted.", self.manifest.artifact_id)));
+        }
         if info.file.contains('/') || info.file.contains('\\') || info.file.contains("..") || info.bytes % 8 != 0 {
             return Err(Error::new(ErrorCode::DataCorrupt, "Artifact member is malformed."));
         }
         // Read little-endian bytes directly into an f64 buffer (no second copy).
-        // The file is read in chunks and each chunk is hashed while the next
-        // one is being read, so verification overlaps the I/O.
+        // The file is read in 2 MiB chunks and each chunk is hashed while the
+        // next one is being read, so verification overlaps the I/O.
         let p = self.dir.join(&info.file);
         let mut out = artpop_core::mem::zeroed_f64((info.bytes / 8) as usize);
         {
@@ -441,7 +723,7 @@ impl Loaded {
             // SAFETY: f64 has no invalid bit patterns; the byte view covers exactly the buffer.
             let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 8) };
             let mut f = std::fs::File::open(&p).map_err(|e| io_err(e, "Cannot read", &p))?;
-            const CHUNK: usize = 8 << 20;
+            const CHUNK: usize = 2 << 20;
             let mut hasher = Sha256::new();
             let mut rest: &mut [u8] = bytes;
             let mut pending: &[u8] = &[];
@@ -454,11 +736,7 @@ impl Loaded {
                 rest = tail;
             }
             hasher.update(pending);
-            let digest = hasher.finalize();
-            let mut hex = String::with_capacity(64);
-            for b in digest {
-                hex.push_str(&format!("{b:02x}"));
-            }
+            let hex = hex_encode(&hasher.finalize());
             let mut extra = [0u8; 1];
             if f.read(&mut extra).map_err(|e| io_err(e, "Cannot read", &p))? != 0 || hex != info.sha256 {
                 return Err(Error::new(ErrorCode::DataCorrupt, format!("Member '{name}' of {} failed its length/digest check.", self.manifest.artifact_id)));
@@ -472,14 +750,60 @@ impl Loaded {
         Ok(out)
     }
 
-    /// Stream an f64 member's little-endian bytes to `sink` in chunks while
-    /// verifying its length and digest; the next chunk is read and the digest
-    /// updated concurrently with the sink. Returns an error if verification
-    /// fails (the caller must discard whatever the sink produced).
+    /// Stream an f64 member's little-endian bytes to `sink` in 2 MiB chunks while
+    /// verifying its length and digest (or directly from cache / applying an
+    /// affine transform on the fly for derived planes without materializing the
+    /// full derived image). Returns an error if verification fails.
     pub fn stream_f64_bytes(&self, name: &str, mut sink: impl FnMut(&[u8]) -> Result<()> + Send) -> Result<()> {
+        self.stream_f64_bytes_dyn(name, &mut sink)
+    }
+
+    fn stream_f64_bytes_dyn(&self, name: &str, sink: &mut (dyn FnMut(&[u8]) -> Result<()> + Send)) -> Result<()> {
         let info = self.info(name)?;
         if info.dtype != DType::F64 {
             return Err(Error::new(ErrorCode::DataCorrupt, format!("Member '{name}' has dtype {:?}, expected F64.", info.dtype)));
+        }
+        const CHUNK: usize = 2 << 20; // 2 MiB (262,144 f64s) — L2/L3 resident, tighter pipeline
+        if let (Some(src), Some(affine)) = (&info.derived_from, info.affine) {
+            let mut xform_buf: Vec<f64> = Vec::new();
+            return self.stream_f64_bytes_dyn(src, &mut |raw_le| {
+                let count = raw_le.len() / 8;
+                if xform_buf.len() < count {
+                    xform_buf.resize(count, 0.0);
+                }
+                let slice = &mut xform_buf[..count];
+                if cfg!(target_endian = "little") {
+                    // SAFETY: copy little-endian bytes directly into f64 scratch, then transform in parallel.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(raw_le.as_ptr(), slice.as_mut_ptr() as *mut u8, raw_le.len());
+                    }
+                    affine.apply_slice_in_place(slice);
+                    let out_bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, raw_le.len()) };
+                    sink(out_bytes)
+                } else {
+                    for (dst, ch) in slice.iter_mut().zip(raw_le.as_chunks::<8>().0) {
+                        *dst = affine.apply(f64::from_le_bytes(*ch));
+                    }
+                    let mut le = Vec::with_capacity(raw_le.len());
+                    for v in slice.iter() {
+                        le.extend_from_slice(&v.to_le_bytes());
+                    }
+                    sink(&le)
+                }
+            });
+        }
+        // Serve directly from in-process cache in chunks if present (zero disk read, zero SHA-256).
+        if let Ok(mut guard) = self.cache.lock()
+            && let Some(cached) = guard.get_member(&self.manifest.artifact_id, name)
+        {
+            drop(guard);
+            for chunk in cached.as_bytes().chunks(CHUNK) {
+                sink(chunk)?;
+            }
+            return Ok(());
+        }
+        if self.ephemeral {
+            return Err(Error::new(ErrorCode::ArtifactNotFound, format!("Ephemeral member '{name}' of {} was evicted.", self.manifest.artifact_id)));
         }
         if info.file.contains('/') || info.file.contains('\\') || info.file.contains("..") || info.bytes % 8 != 0 {
             return Err(Error::new(ErrorCode::DataCorrupt, "Artifact member is malformed."));
@@ -487,8 +811,14 @@ impl Loaded {
         use std::io::Read;
         let p = self.dir.join(&info.file);
         let mut f = std::fs::File::open(&p).map_err(|e| io_err(e, "Cannot read", &p))?;
-        const CHUNK: usize = 8 << 20;
         let total = info.bytes as usize;
+        if total == 0 {
+            let hex = sha256_hex(&[]);
+            if hex != info.sha256 {
+                return Err(Error::new(ErrorCode::DataCorrupt, format!("Member '{name}' of {} failed its length/digest check.", self.manifest.artifact_id)));
+            }
+            return Ok(());
+        }
         let mut cur = vec![0u8; CHUNK.min(total)];
         let mut next = vec![0u8; CHUNK.min(total)];
         let mut hasher = Sha256::new();
@@ -511,11 +841,7 @@ impl Loaded {
             cur_len = next_len;
         }
         let mut extra = [0u8; 1];
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for b in digest {
-            hex.push_str(&format!("{b:02x}"));
-        }
+        let hex = hex_encode(&hasher.finalize());
         if f.read(&mut extra).map_err(|e| io_err(e, "Cannot read", &p))? != 0 || hex != info.sha256 {
             return Err(Error::new(ErrorCode::DataCorrupt, format!("Member '{name}' of {} failed its length/digest check.", self.manifest.artifact_id)));
         }

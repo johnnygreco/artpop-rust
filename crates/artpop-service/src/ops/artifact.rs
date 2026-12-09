@@ -112,6 +112,10 @@ pub fn import(ctx: &Ctx, req: ImportRequest) -> Result<OpOutput> {
             let m: Manifest = serde_json::from_slice(&mtext).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Invalid manifest: {e}")))?;
             let mut members = Vec::new();
             for info in &m.members {
+                if let (Some(src), Some(affine)) = (&info.derived_from, info.affine) {
+                    members.push(Member::derived_f64(&info.name, src, info.shape.clone(), info.unit.as_deref(), affine));
+                    continue;
+                }
                 if info.file.contains('/') || info.file.contains('\\') || info.file.contains("..") {
                     return Err(Error::new(ErrorCode::DataCorrupt, "Bundle member path escapes the bundle."));
                 }
@@ -119,7 +123,7 @@ pub fn import(ctx: &Ctx, req: ImportRequest) -> Result<OpOutput> {
                 if b.len() as u64 != info.bytes || sha256_hex(&b) != info.sha256 {
                     return Err(Error::new(ErrorCode::DataCorrupt, format!("Member {} failed its digest check.", info.name)));
                 }
-                members.push(Member { name: info.name.clone(), dtype: info.dtype, shape: info.shape.clone(), unit: info.unit.clone(), media_type: info.media_type.clone(), bytes: b.into() });
+                members.push(Member { name: info.name.clone(), dtype: info.dtype, shape: info.shape.clone(), unit: info.unit.clone(), media_type: info.media_type.clone(), bytes: b.into(), derived: None });
             }
             let kind: &'static str = match m.kind.as_str() {
                 "isochrone" => "isochrone",
@@ -321,6 +325,7 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
         }
         ExportFormat::Csv => {
             let (names, cols): (Vec<String>, Vec<Column<'_>>);
+            let mut pop_storage: Option<artpop_core::population::Population> = None;
             let lazy_pop;
             let source;
             let positions;
@@ -328,6 +333,18 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
             let iso;
             match kind.as_str() {
                 "population" => {
+                    if let Some(rp) = crate::recipe::RecipePopulation::try_load(&l)? {
+                        let mut n = req.columns.clone();
+                        if n.is_empty() {
+                            n = vec!["star_id".into(), "component".into(), "initial_mass".into(), "current_mass".into()];
+                            n.extend(rp.filters.iter().cloned());
+                        }
+                        // Stream compact recipe populations directly to CSV in O(1) RAM!
+                        let digest = stream_recipe_population_csv(&dest, req.overwrite, &rp, &n, req.magnitude_frame)?;
+                        written_digest = Some(digest);
+                        let bytes = file_or_dir_bytes(&dest);
+                        return Ok(OpOutput::new(json!({ "artifact_id": req.artifact_id, "destination": dest, "format": req.format, "bytes": bytes, "sha256": written_digest, "details": { "rows": rp.num_stars, "columns": n } })));
+                    }
                     lazy_pop = LazyPopulation::load(ctx, &req.artifact_id, "/artifact_id")?;
                     let mut n = req.columns.clone();
                     if n.is_empty() {
@@ -336,6 +353,7 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
                     }
                     cols = n.iter().enumerate().map(|(i, c)| population_export_column(&lazy_pop, c, req.magnitude_frame, &format!("/columns/{i}"))).collect::<Result<_>>()?;
                     names = n;
+                    let _ = &mut pop_storage;
                 }
                 "source" => {
                     let mut n = req.columns.clone();
@@ -437,6 +455,9 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
             std::fs::create_dir_all(&staging).map_err(|e| Error::io(e.to_string()))?;
             std::fs::write(staging.join("manifest.json"), serde_json::to_vec_pretty(&l.manifest).unwrap()).map_err(|e| Error::io(e.to_string()))?;
             for m in &l.manifest.members {
+                if m.is_derived() {
+                    continue;
+                }
                 std::fs::write(staging.join(&m.file), l.bytes(&m.name)?).map_err(|e| Error::io(e.to_string()))?;
             }
             if dest.exists() {
@@ -505,6 +526,255 @@ fn file_or_dir_bytes(p: &Path) -> u64 {
         return p.metadata().map(|m| m.len()).unwrap_or(0);
     }
     std::fs::read_dir(p).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
+}
+
+/// Export an in-memory f64 image (optionally applying an exact affine transform
+/// on the fly in 2 MiB chunks) directly to FITS atomically, without reading
+/// from the artifact store.
+/// Export an in-memory f64 image slice (optionally applying an exact affine
+/// transform on the fly in 2 MiB chunks) directly to FITS atomically.
+#[allow(clippy::too_many_arguments)]
+pub fn export_fits_slice_in_memory(
+    dest: &Path,
+    overwrite: bool,
+    width: usize,
+    height: usize,
+    data: &[f64],
+    affine: Option<crate::store::AffineTransform>,
+    artifact_id: Option<&str>,
+    member: &str,
+    unit: &str,
+    meta: &Value,
+    compute_digest: bool,
+) -> Result<String> {
+    if dest.exists() && !overwrite {
+        return Err(Error::invalid("/destination", format!("{} exists; set overwrite to replace it.", dest.display())));
+    }
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p).map_err(|e| Error::io(e.to_string()))?;
+    }
+    use artpop_io::fits::Key;
+    let mut keys: Vec<(&str, Key, &str)> = vec![
+        ("BUNIT", Key::Str(fits_key_str(unit)), "pixel unit"),
+        ("PLANE", Key::Str(fits_key_str(member)), "artpop-rust plane"),
+    ];
+    if let Some(aid) = artifact_id {
+        keys.push(("ARTPOPID", Key::Str(aid.trim_start_matches("sha256:").to_string()), "artifact SHA-256"));
+    }
+    keys.push(("ARTPOPV", Key::Str(format!("artpop-rust {}", artpop_core::ENGINE_VERSION)), "engine"));
+    keys.push(("ALGPROF", Key::Str(artpop_core::ALGORITHM_PROFILE.into()), "algorithm profile"));
+    if let Some(b) = meta.get("bandpass").and_then(Value::as_str) {
+        keys.push(("BANDPASS", Key::Str(fits_key_str(b)), "filter"));
+    }
+    for (k, field, c) in [
+        ("ZPT", "zpt", "magnitude zero point"),
+        ("EXPTIME", "exposure_s", "exposure [s]"),
+        ("SKYCNTS", "sky_counts", "sky counts per pixel"),
+        ("CALIB", "calibration", "flux per count"),
+        ("RDNOISE", "read_noise", "read noise [e-]"),
+    ] {
+        if let Some(v) = meta.get(field).and_then(Value::as_f64) {
+            keys.push((k, Key::F64(v), c));
+        }
+    }
+    if let Some(c) = meta.pointer("/geometry/coordinates").and_then(Value::as_str) {
+        keys.push(("PIXCONV", Key::Str(c.into()), "pixel coordinate convention"));
+    }
+    let cards: Vec<String> = meta.get("fits_cards").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let tmp = tmp_path(dest);
+    let streamed = (|| -> Result<String> {
+        let mut writer = artpop_io::fits::ImageWriter::create_with_digest(&tmp, width, height, &keys, &cards, compute_digest)?;
+        const CHUNK_F64: usize = 1 << 18; // 2 MiB chunks (4 syscalls per 8 MiB plane)
+        match affine {
+            None => {
+                for ch in data.chunks(CHUNK_F64) {
+                    writer.push_f64s(ch)?;
+                }
+            }
+            Some(af) => {
+                let mut scratch = vec![0.0f64; CHUNK_F64.min(data.len())];
+                for ch in data.chunks(CHUNK_F64) {
+                    let s = &mut scratch[..ch.len()];
+                    s.copy_from_slice(ch);
+                    af.apply_slice_in_place(s);
+                    writer.push_f64s(s)?;
+                }
+            }
+        }
+        writer.finish()
+    })();
+    let digest = streamed.inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        Error::io(format!("Cannot publish {}: {e}", dest.display()))
+    })?;
+    Ok(digest)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_fits_in_memory(
+    dest: &Path,
+    overwrite: bool,
+    image: &artpop_core::image::Image,
+    affine: Option<crate::store::AffineTransform>,
+    artifact_id: Option<&str>,
+    member: &str,
+    unit: &str,
+    meta: &Value,
+    compute_digest: bool,
+) -> Result<String> {
+    export_fits_slice_in_memory(dest, overwrite, image.width, image.height, &image.data, affine, artifact_id, member, unit, meta, compute_digest)
+}
+
+/// Stream a recipe-backed population directly to CSV in O(1) RAM (no full
+/// catalog materialization).
+pub fn stream_recipe_population_csv(
+    dest: &Path,
+    overwrite: bool,
+    rp: &crate::recipe::RecipePopulation,
+    names: &[String],
+    frame: MagFrame,
+) -> Result<String> {
+    enum ColKind {
+        StarId,
+        Component,
+        InitialMass,
+        CurrentMass,
+        Eep,
+        LogL,
+        LogTeff,
+        Phase,
+        Band(usize),
+    }
+    let mut kinds = Vec::with_capacity(names.len());
+    for (i, c) in names.iter().enumerate() {
+        let ptr = format!("/columns/{i}");
+        kinds.push(match c.as_str() {
+            "star_id" => ColKind::StarId,
+            "component" => ColKind::Component,
+            "initial_mass" => ColKind::InitialMass,
+            "current_mass" | "star_mass" => ColKind::CurrentMass,
+            "eep" => {
+                if !rp.has_eep {
+                    return Err(Error::new(ErrorCode::DataMissing, "This population has no eep column.").at(&ptr));
+                }
+                ColKind::Eep
+            }
+            "log_L" => {
+                if !rp.isochrones.iter().all(|x| x.log_l.is_some()) {
+                    return Err(Error::new(ErrorCode::DataMissing, "This population has no log_L column.").at(&ptr));
+                }
+                ColKind::LogL
+            }
+            "log_Teff" => {
+                if !rp.isochrones.iter().all(|x| x.log_teff.is_some()) {
+                    return Err(Error::new(ErrorCode::DataMissing, "This population has no log_Teff column.").at(&ptr));
+                }
+                ColKind::LogTeff
+            }
+            "phase" => {
+                if !rp.has_eep {
+                    return Err(Error::new(ErrorCode::DataMissing, "Phases need EEP values.").at(&ptr));
+                }
+                ColKind::Phase
+            }
+            band => ColKind::Band(rp.filter_index(band, &ptr)?),
+        });
+    }
+    write_atomic_streaming(dest, overwrite, |out| {
+        let mut header = names.join(",");
+        header.push('\n');
+        out.push(header.as_bytes())?;
+        let mut global_star = 0u64;
+        for (ci, (comp, (rec, iso))) in rp.components.iter().zip(rp.recipes.iter().zip(&rp.isochrones)).enumerate() {
+            let mut iso_cols: Vec<&[f64]> = Vec::new();
+            let mut col_map: Vec<Option<usize>> = Vec::with_capacity(kinds.len());
+            for k in &kinds {
+                let idx = match *k {
+                    ColKind::CurrentMass => {
+                        let i = iso_cols.len();
+                        iso_cols.push(&iso.current_mass);
+                        Some(i)
+                    }
+                    ColKind::Eep | ColKind::Phase => {
+                        let i = iso_cols.len();
+                        iso_cols.push(iso.eep.as_deref().unwrap());
+                        Some(i)
+                    }
+                    ColKind::LogL => {
+                        let i = iso_cols.len();
+                        iso_cols.push(iso.log_l.as_deref().unwrap());
+                        Some(i)
+                    }
+                    ColKind::LogTeff => {
+                        let i = iso_cols.len();
+                        iso_cols.push(iso.log_teff.as_deref().unwrap());
+                        Some(i)
+                    }
+                    ColKind::Band(b) => {
+                        let i = iso_cols.len();
+                        iso_cols.push(&iso.mags[b]);
+                        Some(i)
+                    }
+                    _ => None,
+                };
+                col_map.push(idx);
+            }
+            let prep = (!iso_cols.is_empty()).then(|| artpop_core::isochrone::PreparedIsochrone::new(&iso.initial_mass, &iso_cols));
+            let mut br = Vec::new();
+            rec.recipe.stream_masses_ordered(iso, |ms| {
+                let len = ms.len();
+                let mut evals: Vec<Vec<f64>> = vec![Vec::new(); iso_cols.len()];
+                if let Some(ref pi) = prep {
+                    br.resize(len, 0);
+                    pi.brackets_into(ms, &mut br);
+                    for (idx, dst) in evals.iter_mut().enumerate() {
+                        dst.resize(len, 0.0);
+                        pi.eval_column_into(idx, ms, &br, dst);
+                    }
+                }
+                let star_ids: Vec<u64> = (global_star..global_star + len as u64).collect();
+                let comp_ids: Vec<u32> = vec![ci as u32; len];
+                global_star += len as u64;
+                // Apply apparent offsets to band columns in place.
+                for (k, mapped) in kinds.iter().zip(&col_map) {
+                    if let (ColKind::Band(b), Some(ei)) = (k, mapped)
+                        && frame == MagFrame::Apparent
+                    {
+                        let off = comp.distance_modulus() + comp.extinction[*b];
+                        for v in &mut evals[*ei] {
+                            *v += off;
+                        }
+                    }
+                }
+                let mut cols: Vec<Column<'_>> = Vec::with_capacity(kinds.len());
+                for (k, mapped) in kinds.iter().zip(&col_map) {
+                    cols.push(match k {
+                        ColKind::StarId => Column::u64s(&star_ids[..]),
+                        ColKind::Component => Column::u32s(&comp_ids[..]),
+                        ColKind::InitialMass => Column::f64s(ms),
+                        ColKind::Phase => {
+                            let eeps = &evals[mapped.unwrap()];
+                            Column::Str(eeps.iter().map(|e| artpop_core::population::phase_label(*e).to_string()).collect())
+                        }
+                        _ => Column::f64s(&evals[mapped.unwrap()][..]),
+                    });
+                }
+                // Format rows of this block in parallel and write without repeating the header.
+                let mut first = true;
+                artpop_io::csv::write_columns_to(names, &cols, |piece| {
+                    if first {
+                        first = false;
+                        return Ok(());
+                    }
+                    out.push(piece)
+                })
+            })?;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
