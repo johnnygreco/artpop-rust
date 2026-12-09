@@ -134,7 +134,7 @@ pub fn read_nearest_block(text: &str, log_age: f64) -> Result<(Header, Vec<f64>,
         }
         let start = *pos;
         let idx = *line_no;
-        let rel_end = bytes[start..].iter().position(|&b| b == b'\n').map_or(len - start, |k| k);
+        let rel_end = bytes[start..].iter().position(|&b| b == b'\n').unwrap_or(len - start);
         let end = start + rel_end;
         *pos = if end < len { end + 1 } else { len };
         *line_no += 1;
