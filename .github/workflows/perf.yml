@@ -1,0 +1,252 @@
+name: Performance
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Benchmark suite (quick, standard, full)"
+        required: false
+        default: "standard"
+        type: choice
+        options: [quick, standard, full]
+      repeat:
+        description: "Measured repetitions per workflow"
+        required: false
+        default: "5"
+        type: string
+      base_ref:
+        description: "Optional git ref/SHA to run A/B comparison against (leave empty for single-binary baseline)"
+        required: false
+        default: ""
+        type: string
+      fail_on_regression:
+        description: "Fail job on statistically significant regression (>15%)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: perf-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  benchmark:
+    name: Reproducible Performance Benchmark (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve benchmark parameters
+        id: cfg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          INPUT_SUITE: ${{ inputs.suite }}
+          INPUT_REPEAT: ${{ inputs.repeat }}
+          INPUT_FAIL_ON_REG: ${{ inputs.fail_on_regression }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "mode=ab" >> "$GITHUB_OUTPUT"
+            echo "base_sha=$PR_BASE_SHA" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$PR_HEAD_SHA" >> "$GITHUB_OUTPUT"
+            echo "suite=standard" >> "$GITHUB_OUTPUT"
+            echo "repeat=5" >> "$GITHUB_OUTPUT"
+            echo "fail_on_regression=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "$INPUT_BASE_REF" ]; then
+            RESOLVED_BASE=$(git rev-parse --verify "${INPUT_BASE_REF}^{commit}")
+            echo "mode=ab" >> "$GITHUB_OUTPUT"
+            echo "base_sha=$RESOLVED_BASE" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "suite=${INPUT_SUITE:-standard}" >> "$GITHUB_OUTPUT"
+            echo "repeat=${INPUT_REPEAT:-5}" >> "$GITHUB_OUTPUT"
+            echo "fail_on_regression=${INPUT_FAIL_ON_REG:-false}" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=run" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "suite=${INPUT_SUITE:-standard}" >> "$GITHUB_OUTPUT"
+            echo "repeat=${INPUT_REPEAT:-5}" >> "$GITHUB_OUTPUT"
+            echo "fail_on_regression=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+
+      - name: Ensure CMake is available (for vendored CFITSIO)
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y cmake
+          fi
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify perf harness unit tests
+        run: python3 -m unittest discover -s tools -p 'test_*.py' -v
+
+      - name: Build head release binary (and kernel_bench if present)
+        run: |
+          cargo build --release --bin artpop-rust
+          if [ -f crates/artpop-core/examples/kernel_bench.rs ]; then
+            cargo build --release --example kernel_bench
+          fi
+
+      - name: Extract base commit & build base release binary
+        if: steps.cfg.outputs.mode == 'ab'
+        env:
+          BASE_SHA: ${{ steps.cfg.outputs.base_sha }}
+          BASE_DIR: ${{ runner.temp }}/artpop-base
+          BASE_TARGET: ${{ runner.temp }}/target-base
+        run: |
+          trap 'rm -rf "$BASE_DIR"' EXIT
+          rm -rf "$BASE_DIR"
+          mkdir -p "$BASE_DIR"
+          git archive "$BASE_SHA" | tar -x -C "$BASE_DIR"
+          (
+            cd "$BASE_DIR"
+            cargo build --release --target-dir "$BASE_TARGET" --bin artpop-rust
+            if [ -f crates/artpop-core/examples/kernel_bench.rs ]; then
+              cargo build --release --target-dir "$BASE_TARGET" --example kernel_bench
+            fi
+          )
+
+      - name: Run interleaved ABBA A/B benchmark
+        if: steps.cfg.outputs.mode == 'ab'
+        env:
+          BASE_SHA: ${{ steps.cfg.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.cfg.outputs.head_sha }}
+          SUITE: ${{ steps.cfg.outputs.suite }}
+          REPEAT: ${{ steps.cfg.outputs.repeat }}
+          FAIL_ON_REG: ${{ steps.cfg.outputs.fail_on_regression }}
+          BASE_TARGET: ${{ runner.temp }}/target-base
+        run: |
+          THREADS=$(nproc)
+          ARGS=(
+            ab
+            --base-bin "$BASE_TARGET/release/artpop-rust"
+            --head-bin ./target/release/artpop-rust
+            --base-ref "${BASE_SHA:0:7}"
+            --head-ref "${HEAD_SHA:0:7}"
+            --suite "$SUITE"
+            --warmup 1
+            --repeat "$REPEAT"
+            --threads "$THREADS"
+            --max-time-regression-pct 15
+            --max-rss-regression-pct 15
+            --json perf-report.json
+            --markdown perf-report.md
+          )
+          if [ "$FAIL_ON_REG" = "true" ]; then
+            ARGS+=(--fail-on-regression)
+          fi
+          if [ -f "$BASE_TARGET/release/examples/kernel_bench" ]; then
+            ARGS+=(--base-kernel-bin "$BASE_TARGET/release/examples/kernel_bench")
+          fi
+          if [ -f ./target/release/examples/kernel_bench ]; then
+            ARGS+=(--head-kernel-bin ./target/release/examples/kernel_bench)
+          fi
+          python3 tools/perf_suite.py "${ARGS[@]}"
+
+      - name: Run single-binary baseline benchmark
+        if: steps.cfg.outputs.mode == 'run'
+        env:
+          HEAD_SHA: ${{ steps.cfg.outputs.head_sha }}
+          SUITE: ${{ steps.cfg.outputs.suite }}
+          REPEAT: ${{ steps.cfg.outputs.repeat }}
+        run: |
+          THREADS=$(nproc)
+          ARGS=(
+            run
+            --bin ./target/release/artpop-rust
+            --ref "${HEAD_SHA:0:7}"
+            --suite "$SUITE"
+            --warmup 1
+            --repeat "$REPEAT"
+            --threads "$THREADS"
+            --json perf-report.json
+            --markdown perf-report.md
+          )
+          if [ -f ./target/release/examples/kernel_bench ]; then
+            ARGS+=(--kernel-bin ./target/release/examples/kernel_bench)
+          fi
+          python3 tools/perf_suite.py "${ARGS[@]}"
+
+      - name: Write GitHub Job Summary
+        if: always()
+        run: |
+          if [ -f perf-report.md ]; then
+            cat perf-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload performance report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report-${{ github.run_id }}
+          path: |
+            perf-report.json
+            perf-report.md
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Post or update sticky PR performance comment
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('perf-report.md')) {
+              core.warning('perf-report.md not found; skipping PR comment.');
+              return;
+            }
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = fs.readFileSync('perf-report.md', 'utf8') +
+              `\n<sub>Generated by [Performance workflow](${runUrl}) · Full raw metrics in \`perf-report-${context.runId}\` artifact.</sub>\n`;
+            const marker = '<!-- artpop-rust-perf-report -->';
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100,
+              });
+              const existing = comments.find(c => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number,
+                  body,
+                });
+              }
+            } catch (err) {
+              core.warning(`Skipping PR comment (likely read-only fork token): ${err.message}`);
+            }
