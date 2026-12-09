@@ -28,16 +28,42 @@ struct Opts {
 }
 
 fn parse_opts() -> Opts {
+    let usage = "Usage: kernel_bench [--json] [--iters N] [--warmup W] [--filter SUBSTR]";
     let mut opts = Opts { json: false, iters: 7, warmup: 2, filter: None };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => opts.json = true,
-            "--iters" => opts.iters = args.next().and_then(|v| v.parse().ok()).unwrap_or(7).max(1),
-            "--warmup" => opts.warmup = args.next().and_then(|v| v.parse().ok()).unwrap_or(2),
-            "--filter" => opts.filter = args.next(),
+            "--iters" => {
+                let raw = args.next().unwrap_or_else(|| {
+                    eprintln!("--iters requires a positive integer. {usage}");
+                    std::process::exit(2);
+                });
+                let n: usize = raw.parse().unwrap_or(0);
+                if n == 0 {
+                    eprintln!("Invalid --iters '{raw}' (must be >= 1). {usage}");
+                    std::process::exit(2);
+                }
+                opts.iters = n;
+            }
+            "--warmup" => {
+                let raw = args.next().unwrap_or_else(|| {
+                    eprintln!("--warmup requires a non-negative integer. {usage}");
+                    std::process::exit(2);
+                });
+                opts.warmup = raw.parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid --warmup '{raw}' (must be >= 0). {usage}");
+                    std::process::exit(2);
+                });
+            }
+            "--filter" => {
+                opts.filter = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("--filter requires a substring argument. {usage}");
+                    std::process::exit(2);
+                }));
+            }
             other => {
-                eprintln!("Unknown argument '{other}'. Usage: kernel_bench [--json] [--iters N] [--warmup W] [--filter SUBSTR]");
+                eprintln!("Unknown argument '{other}'. {usage}");
                 std::process::exit(2);
             }
         }

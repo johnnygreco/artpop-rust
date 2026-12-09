@@ -14,9 +14,9 @@ on:
         type: choice
         options: [quick, standard, full]
       repeat:
-        description: "Measured repetitions per workflow"
+        description: "Measured repetitions per workflow (even integer >= 6 recommended)"
         required: false
-        default: "5"
+        default: "6"
         type: string
       base_ref:
         description: "Optional git ref/SHA to run A/B comparison against (leave empty for single-binary baseline)"
@@ -31,7 +31,7 @@ on:
 
 concurrency:
   group: perf-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -64,26 +64,39 @@ jobs:
           INPUT_FAIL_ON_REG: ${{ inputs.fail_on_regression }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
+            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              BASE_SHA=$(git rev-parse --verify HEAD^1)
+            else
+              BASE_SHA="$PR_BASE_SHA"
+            fi
             echo "mode=ab" >> "$GITHUB_OUTPUT"
-            echo "base_sha=$PR_BASE_SHA" >> "$GITHUB_OUTPUT"
+            echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
             echo "head_sha=$PR_HEAD_SHA" >> "$GITHUB_OUTPUT"
             echo "suite=standard" >> "$GITHUB_OUTPUT"
-            echo "repeat=5" >> "$GITHUB_OUTPUT"
+            echo "repeat=6" >> "$GITHUB_OUTPUT"
             echo "fail_on_regression=false" >> "$GITHUB_OUTPUT"
-          elif [ -n "$INPUT_BASE_REF" ]; then
-            RESOLVED_BASE=$(git rev-parse --verify "${INPUT_BASE_REF}^{commit}")
-            echo "mode=ab" >> "$GITHUB_OUTPUT"
-            echo "base_sha=$RESOLVED_BASE" >> "$GITHUB_OUTPUT"
-            echo "head_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-            echo "suite=${INPUT_SUITE:-standard}" >> "$GITHUB_OUTPUT"
-            echo "repeat=${INPUT_REPEAT:-5}" >> "$GITHUB_OUTPUT"
-            echo "fail_on_regression=${INPUT_FAIL_ON_REG:-false}" >> "$GITHUB_OUTPUT"
           else
-            echo "mode=run" >> "$GITHUB_OUTPUT"
-            echo "head_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-            echo "suite=${INPUT_SUITE:-standard}" >> "$GITHUB_OUTPUT"
-            echo "repeat=${INPUT_REPEAT:-5}" >> "$GITHUB_OUTPUT"
-            echo "fail_on_regression=false" >> "$GITHUB_OUTPUT"
+            REPEAT="${INPUT_REPEAT:-6}"
+            if ! [[ "$REPEAT" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Invalid repeat '$REPEAT' (must be a positive integer)"
+              exit 2
+            fi
+            if [ -n "$INPUT_BASE_REF" ]; then
+              RESOLVED_BASE=$(git rev-parse --verify "${INPUT_BASE_REF}^{commit}" 2>/dev/null \
+                || git rev-parse --verify "origin/${INPUT_BASE_REF}^{commit}")
+              echo "mode=ab" >> "$GITHUB_OUTPUT"
+              echo "base_sha=$RESOLVED_BASE" >> "$GITHUB_OUTPUT"
+              echo "head_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+              echo "suite=${INPUT_SUITE:-standard}" >> "$GITHUB_OUTPUT"
+              echo "repeat=$REPEAT" >> "$GITHUB_OUTPUT"
+              echo "fail_on_regression=${INPUT_FAIL_ON_REG:-false}" >> "$GITHUB_OUTPUT"
+            else
+              echo "mode=run" >> "$GITHUB_OUTPUT"
+              echo "head_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+              echo "suite=${INPUT_SUITE:-standard}" >> "$GITHUB_OUTPUT"
+              echo "repeat=$REPEAT" >> "$GITHUB_OUTPUT"
+              echo "fail_on_regression=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Install Rust toolchain (from rust-toolchain.toml)

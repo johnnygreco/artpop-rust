@@ -140,10 +140,32 @@ def binary_info(binary: Path, label: str, ref: str | None = None) -> dict[str, A
 
 
 def make_env(threads: int | None) -> dict[str, str]:
-    env = os.environ.copy()
+    # Strip ARTPOP_* overrides (e.g. ARTPOP_EPHEMERAL=1) so developer shell state
+    # cannot contaminate multi-process benchmark runs.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ARTPOP_")}
     if threads is not None:
         env["RAYON_NUM_THREADS"] = str(threads)
     return env
+
+
+def resolve_step_rss_bytes(env_out: dict[str, Any], wait4_rss: int) -> int:
+    """Return child peak RSS in bytes.
+
+    On Linux, Python's `vfork`/`posix_spawn` inherits the harness's own RSS (~20-30 MiB)
+    into `wait4` `ru_maxrss`, placing an artificial floor under small child processes.
+    `artpop-rust` reports kernel `/proc/self/status` `VmHWM` (reset on `execve`) in
+    `metrics.process_peak_rss_bytes`, so prefer it on Linux and fall back to `wait4`.
+    On macOS, `wait4` `ru_maxrss` has no parent floor and works uniformly across all commits.
+    """
+    if sys.platform == "linux":
+        reported = env_out.get("metrics", {}).get("process_peak_rss_bytes")
+        if isinstance(reported, (int, float)) and reported > 0:
+            return int(reported)
+    return wait4_rss
+
+
+def rss_method_label() -> str:
+    return "Linux `VmHWM` (`wait4` fallback)" if sys.platform == "linux" else "`wait4` `ru_maxrss`"
 
 
 # ------------------------------------------------------------ process runners
@@ -185,7 +207,7 @@ class CliRunner:
         if env_out.get("status") != "completed":
             raise RuntimeError(f"{op} did not complete: {env_out}")
         inproc = float(env_out.get("metrics", {}).get("elapsed_ms", 0.0))
-        rss = rusage_rss_bytes(rusage.ru_maxrss)
+        rss = resolve_step_rss_bytes(env_out, rusage_rss_bytes(rusage.ru_maxrss))
         self.wall_ms += wall
         self.inproc_ms += inproc
         self.peak_rss_bytes = max(self.peak_rss_bytes, rss)
@@ -250,10 +272,11 @@ def run_batch_case(
     )
     assert proc.stdin and proc.stdout and proc.stderr
     inproc = 0.0
+    reported_peak_rss = 0
     step_list: list[dict[str, Any]] = []
 
     def send(op: str, **req: Any) -> dict[str, Any]:
-        nonlocal inproc
+        nonlocal inproc, reported_peak_rss
         line_in = (json.dumps({"operation": op, "request": {"schema_version": "1", **req}}) + "\n").encode()
         st0 = time.perf_counter()
         proc.stdin.write(line_in)
@@ -272,6 +295,10 @@ def run_batch_case(
             raise RuntimeError(f"batch {op} failed: {env_out}")
         el = float(env_out.get("metrics", {}).get("elapsed_ms", 0.0))
         inproc += el
+        if sys.platform == "linux":
+            rep = env_out.get("metrics", {}).get("process_peak_rss_bytes")
+            if isinstance(rep, (int, float)) and rep > 0:
+                reported_peak_rss = max(reported_peak_rss, int(rep))
         step_list.append({"op": op, "wall_ms": round((time.perf_counter() - st0) * 1000.0, 3), "inproc_ms": round(el, 3)})
         return env_out
 
@@ -282,10 +309,11 @@ def run_batch_case(
     rc = os.waitstatus_to_exitcode(status)
     if rc != 0:
         raise RuntimeError(f"batch failed (rc={rc}): {proc.stderr.read().decode(errors='replace')}")
+    wait4_rss = rusage_rss_bytes(rusage.ru_maxrss)
     return {
         "wall_ms": wall,
         "inproc_ms": inproc,
-        "peak_rss_bytes": rusage_rss_bytes(rusage.ru_maxrss),
+        "peak_rss_bytes": reported_peak_rss if (sys.platform == "linux" and reported_peak_rss > 0) else wait4_rss,
         "artifact_bytes": dir_bytes(art_dir),
         "output_bytes": dir_bytes(out_dir),
         "checks": checks,
@@ -435,26 +463,39 @@ def _execute_case_in_dir(case: str, binary: Path, work_dir: Path, env: dict[str,
     }
 
 
-def verify_scientific_parity(case: str, base_checks: dict[str, Any], head_checks: dict[str, Any]) -> dict[str, Any]:
+def verify_scientific_parity(
+    case: str,
+    base_checks: dict[str, Any],
+    head_checks: dict[str, Any],
+    head_samples_checks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Cross-check scientific outputs between `base` and `head` binaries.
 
-    Because both binaries implement `rust-v1` with identical seeds, deterministic
-    scalars must match tightly (1e-9 relative / 1e-6 mag; 2% tolerance only for
-    spatial models whose internal RNG stream key depends on intermediate artifact IDs).
+    Tolerances:
+      - `population_1m`, `pop_10m_6band`, `uniform_hist_10m`: <= 1e-7 relative
+      - `sky_counts` (analytic): <= 1e-9 relative
+      - Spatial/rendered totals (`sersic_ideal_1m`, `artificial_2k`, `simulate_run_2m_3band`,
+        `batch_artificial_2k`): <= 1e-3 relative
+
+    Also verifies every numeric key present in `base_checks` exists in `head_checks`
+    (no silent skips) and, when `head_samples_checks` is provided, confirms head outputs
+    are deterministic across repetitions. Returns a structured result without raising so
+    callers can still write full benchmark reports on parity failure.
     """
     diffs: dict[str, float] = {}
+    failures: list[str] = []
     for k, bv in base_checks.items():
-        if k not in head_checks or not isinstance(bv, (int, float)):
+        if not isinstance(bv, (int, float)):
+            continue
+        if k not in head_checks or not isinstance(head_checks[k], (int, float)):
+            failures.append(f"{case}.{k}: missing or non-numeric in head (base={bv})")
             continue
         hv = head_checks[k]
-        if bv == 0:
-            rel = abs(hv - bv)
-        else:
-            rel = abs(hv - bv) / abs(bv)
+        if not (math.isfinite(bv) and math.isfinite(hv)):
+            failures.append(f"{case}.{k}: non-finite value (base={bv}, head={hv})")
+            continue
+        rel = abs(hv - bv) if bv == 0 else abs(hv - bv) / abs(bv)
         diffs[k] = rel
-        # Deterministic photometry/histogram scalars agree to <=1e-7 (typically ~1e-14);
-        # analytical sky_counts matches to <=1e-9; spatial/rendered totals agree to <=1e-3
-        # across minor floating-point order or fast-math differences.
         if case in ("population_1m", "pop_10m_6band", "uniform_hist_10m"):
             tol = 1e-7
         elif k == "sky_counts":
@@ -462,8 +503,28 @@ def verify_scientific_parity(case: str, base_checks: dict[str, Any], head_checks
         else:
             tol = 1e-3
         if rel > tol:
-            raise AssertionError(f"Scientific parity failed for {case}.{k}: base={bv} vs head={hv} (rel={rel:.3e} > {tol})")
-    return {"max_rel_diff": max(diffs.values()) if diffs else 0.0, "fields": diffs}
+            failures.append(f"{case}.{k}: base={bv} vs head={hv} (rel={rel:.3e} > {tol:.0e})")
+
+    if head_samples_checks and len(head_samples_checks) > 1:
+        ref = head_samples_checks[0]
+        for idx, sc in enumerate(head_samples_checks[1:], start=1):
+            for k, rv in ref.items():
+                if not isinstance(rv, (int, float)):
+                    continue
+                sv = sc.get(k)
+                if not isinstance(sv, (int, float)) or not math.isfinite(sv):
+                    failures.append(f"{case}.{k}: sample {idx} missing/non-finite ({sv})")
+                    continue
+                rel = abs(sv - rv) if rv == 0 else abs(sv - rv) / abs(rv)
+                if rel > 1e-12:
+                    failures.append(f"{case}.{k}: non-deterministic head sample {idx} ({sv} vs {rv}, rel={rel:.3e})")
+
+    return {
+        "ok": not failures,
+        "max_rel_diff": max(diffs.values()) if diffs else 0.0,
+        "fields": diffs,
+        "failures": failures,
+    }
 
 
 # ------------------------------------------------------------ statistical math
@@ -517,40 +578,81 @@ def summarize_samples(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def paired_ratio_ci(base_vals: list[float], head_vals: list[float], n_boot: int = 2000, seed: int = 2026) -> dict[str, float]:
+MIN_STAT_SAMPLES = 5
+KERNEL_CHECKSUM_TOL = 1e-3
+
+
+def paired_ratio_ci(base_vals: list[float], head_vals: list[float], n_boot: int = 2000, seed: int = 2026) -> dict[str, Any]:
     """Paired speedup `base / head` with deterministic bootstrap 95% CI.
 
     Values > 1.0 mean `head` is faster (or uses less memory) than `base`.
     """
     assert len(base_vals) == len(head_vals) and len(base_vals) > 0
     ratios = [b / h if h > 0 else float("inf") for b, h in zip(base_vals, head_vals)]
-    med = statistics.median(ratios)
-    if len(ratios) == 1:
-        return {"median": med, "ci95_low": med, "ci95_high": med}
-    rng = random.Random(seed)
     n = len(ratios)
+    med = statistics.median(ratios)
+    if n == 1:
+        return {"n": 1, "median": med, "ci95_low": med, "ci95_high": med}
+    rng = random.Random(seed)
     boots = sorted(statistics.median(ratios[rng.randrange(n)] for _ in range(n)) for _ in range(n_boot))
     return {
+        "n": n,
         "median": med,
         "ci95_low": quantile(boots, 0.025),
         "ci95_high": quantile(boots, 0.975),
     }
 
 
-def classify_delta(ratio_ci: dict[str, float], max_regression_pct: float) -> str:
-    """Classify a `base / head` ratio (>1 improved, <1 regressed)."""
+def classify_delta(ratio_ci: dict[str, Any], max_regression_pct: float) -> str:
+    """Classify a `base / head` ratio (>1 improved, <1 regressed).
+
+    Requires `n >= 5` samples before emitting statistically gated verdicts
+    (`regression`, `slower`, `faster`, `same`); otherwise returns `insufficient`.
+    """
+    n = ratio_ci.get("n")
+    if n is not None and n < MIN_STAT_SAMPLES:
+        return "insufficient"
     med = ratio_ci["median"]
     lo = ratio_ci["ci95_low"]
     hi = ratio_ci["ci95_high"]
     reg_threshold = 1.0 / (1.0 + max_regression_pct / 100.0)
-    imp_threshold = 1.0 + 0.05  # >=5% clear improvement
+    slow_threshold = 1.0 / 1.05  # >=5% clear slowdown (below regression gate)
+    imp_threshold = 1.05         # >=5% clear speedup
     if med < reg_threshold and hi < 1.0:
         return "regression"
+    if med < slow_threshold and hi < 1.0:
+        return "slower"
     if med > imp_threshold and lo > 1.0:
         return "faster"
     if lo < 0.92 and hi > 1.08:
         return "noisy"
+    if med < slow_threshold or med > imp_threshold:
+        return "inconclusive"
     return "same"
+
+
+def combine_workflow_status(
+    wall_status: str,
+    inproc_status: str,
+    rss_status: str,
+    parity_ok: bool,
+) -> tuple[str, list[str]]:
+    """Combine per-dimension statuses into one workflow status + regressed dimensions."""
+    if not parity_ok:
+        return "parity_fail", []
+    reg_dims = [
+        dim
+        for dim, st in (("wall", wall_status), ("inproc", inproc_status), ("rss", rss_status))
+        if st == "regression"
+    ]
+    if reg_dims:
+        return "regression", reg_dims
+    for cand in ("slower", "noisy", "inconclusive", "insufficient"):
+        if cand in (wall_status, inproc_status):
+            return cand, []
+    if "faster" in (wall_status, inproc_status):
+        return "faster", []
+    return "same", []
 
 
 def run_kernel_bench(kernel_bin: Path, env: dict[str, str], iters: int, warmup: int) -> dict[str, Any]:
@@ -567,6 +669,7 @@ def compare_kernel_reports(base_k: dict[str, Any], head_k: dict[str, Any], max_r
     rows = []
     ratios = []
     regressions = []
+    checksum_failures = []
     for hk in head_k["kernels"]:
         kid = hk["id"]
         if kid not in b_map:
@@ -577,16 +680,32 @@ def compare_kernel_reports(base_k: dict[str, Any], head_k: dict[str, Any], max_r
         m = min(len(bs), len(hs))
         ci = paired_ratio_ci(bs[:m], hs[:m])
         status = classify_delta(ci, max_regression_pct)
-        if status == "regression":
+        checksum_rel_diff = None
+        checksum_ok = True
+        if "checksum" in bk or "checksum" in hk:
+            bc_raw = bk.get("checksum")
+            hc_raw = hk.get("checksum")
+            if not isinstance(bc_raw, (int, float)) or not isinstance(hc_raw, (int, float)):
+                checksum_ok = False
+                checksum_failures.append(f"{kid}: null/non-numeric checksum (base={bc_raw}, head={hc_raw})")
+            else:
+                bc = float(bc_raw)
+                hc = float(hc_raw)
+                if not (math.isfinite(bc) and math.isfinite(hc)):
+                    checksum_ok = False
+                    checksum_failures.append(f"{kid}: non-finite checksum (base={bc}, head={hc})")
+                else:
+                    checksum_rel_diff = abs(hc - bc) / abs(bc) if bc != 0 else abs(hc - bc)
+                    if checksum_rel_diff > KERNEL_CHECKSUM_TOL:
+                        checksum_ok = False
+                        checksum_failures.append(
+                            f"{kid}: checksum mismatch base={bc:.6g} vs head={hc:.6g} (rel={checksum_rel_diff:.3e} > {KERNEL_CHECKSUM_TOL:.0e})"
+                        )
+        if not checksum_ok:
+            status = "parity_fail"
+        elif status == "regression":
             regressions.append(kid)
         ratios.append(ci["median"])
-        checksum_rel_diff = None
-        if "checksum" in bk and "checksum" in hk:
-            bc = float(bk["checksum"])
-            hc = float(hk["checksum"])
-            if not (math.isfinite(bc) and math.isfinite(hc)):
-                raise AssertionError(f"Non-finite kernel checksum for {kid}: base={bc}, head={hc}")
-            checksum_rel_diff = abs(hc - bc) / abs(bc) if bc != 0 else abs(hc - bc)
         rows.append({
             "id": kid,
             "label": hk["label"],
@@ -595,11 +714,13 @@ def compare_kernel_reports(base_k: dict[str, Any], head_k: dict[str, Any], max_r
             "speedup": ci,
             "status": status,
             "checksum_rel_diff": checksum_rel_diff,
+            "checksum_ok": checksum_ok,
         })
     return {
         "rows": rows,
         "geomean_speedup": statistics.geometric_mean(ratios) if ratios else None,
         "regressions": regressions,
+        "checksum_failures": checksum_failures,
     }
 
 
@@ -615,11 +736,17 @@ def fmt_bytes(b: int) -> str:
     return f"{b} B"
 
 
-def status_badge(status: str) -> str:
+def status_badge(status: str, reg_metrics: list[str] | None = None) -> str:
+    if status == "regression" and reg_metrics:
+        return f"REGRESSION ({'/'.join(reg_metrics)})"
     return {
         "faster": "faster",
         "same": "same",
+        "slower": "slower",
         "noisy": "noisy",
+        "inconclusive": "inconclusive",
+        "insufficient": "low-n",
+        "parity_fail": "PARITY FAIL",
         "regression": "REGRESSION",
     }.get(status, status)
 
@@ -628,6 +755,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     mode = report["mode"]
     lines = [STICKY_MARKER]
     host = report["host"]
+    rss_src = report.get("rss_method") or rss_method_label()
     if mode == "ab":
         base_ref = report["base"].get("ref") or "base"
         head_ref = report["head"].get("ref") or "head"
@@ -639,7 +767,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
         lines.append(
             f"- **Method:** interleaved ABBA paired runs (`warmup={report['warmup']}`, `repeat={report['repeat']}`), "
-            f"isolated fresh temp directory per sample, exact `wait4` peak RSS, 95% bootstrap CI"
+            f"isolated fresh temp directory per sample, peak RSS via {rss_src}, 95% bootstrap CI (`n≥{MIN_STAT_SAMPLES}`)"
         )
         lines.append(
             f"- **Binaries:** base `{report['base']['sha256'][:12]}` ({fmt_bytes(report['base']['size_bytes'])}) vs "
@@ -650,11 +778,17 @@ def render_markdown(report: dict[str, Any]) -> str:
         gm = report["summary"]
         wf_regs = gm.get("regressions", [])
         k_regs = gm.get("kernel_regressions", [])
+        p_fails = gm.get("parity_failures", [])
+        kp_fails = gm.get("kernel_parity_failures", [])
         noisy_cases = gm.get("noisy_cases", [])
-        if wf_regs:
+        if p_fails or kp_fails:
+            verdict = f"PARITY FAIL ({len(p_fails)} workflow(s), {len(kp_fails)} kernel(s))"
+        elif wf_regs:
             verdict = f"REGRESSION ({len(wf_regs)} workflow(s): {', '.join(wf_regs)})"
         elif k_regs:
             verdict = f"KERNEL REGRESSION ({len(k_regs)} kernel(s): {', '.join(k_regs)})"
+        elif report["repeat"] < MIN_STAT_SAMPLES:
+            verdict = f"INSUFFICIENT SAMPLES (repeat={report['repeat']} < {MIN_STAT_SAMPLES})"
         else:
             verdict = "PASS"
         thresholds = report.get("thresholds", {})
@@ -664,9 +798,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"**Summary:** **{gm['geomean_wall_speedup']:.2f}×** geomean wall speedup "
             f"(**{gm['geomean_inproc_speedup']:.2f}×** in-process) · "
             f"**{gm['geomean_rss_reduction']:.2f}×** geomean peak RSS reduction · "
-            f"Thresholds: `>{t_thr:g}%` time / `>{r_thr:g}%` RSS (95% CI excluding 1.0×) · "
+            f"Thresholds: `>{t_thr:g}%` wall/in-process or `>{r_thr:g}%` RSS (95% CI excluding 1.0×, `n≥{MIN_STAT_SAMPLES}`) · "
             f"Verdict: **{verdict}**"
         )
+        if p_fails or kp_fails:
+            all_pf = [*p_fails, *kp_fails]
+            lines.append(f"> **Parity failures:** {'; '.join(all_pf[:6])}")
         if noisy_cases:
             lines.append(
                 f"> **Noise notice:** elevated variance observed in {', '.join(f'`{c}`' for c in noisy_cases)} "
@@ -679,7 +816,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
         lines.append("### End-to-End Workflows")
         lines.append("")
-        lines.append("| Workflow | Base Wall | Head Wall | Speedup (95% CI) | In-Proc Speedup | Base RSS | Head RSS | Mem Ratio | Artifact Disk | Status |")
+        lines.append("| Workflow | Base Wall | Head Wall | Wall Speedup (95% CI) | In-Proc Speedup (95% CI) | Base RSS | Head RSS | Mem Ratio | Artifact Disk | Status |")
         lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
         for name, c in report["cases"].items():
             bw = c["base"]["wall_ms"]["median"]
@@ -692,11 +829,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             ba = c["base"]["artifact_bytes"]
             ha = c["head"]["artifact_bytes"]
             disk_str = f"{fmt_bytes(ba)} → {fmt_bytes(ha)}"
-            st = status_badge(c["status"])
+            st = status_badge(c["status"], c.get("regression_metrics"))
             lines.append(
                 f"| `{name}` | {bw:.1f} ms | {hw:.1f} ms | "
                 f"**{ws['median']:.2f}×** ({ws['ci95_low']:.2f}–{ws['ci95_high']:.2f}×) | "
-                f"{ips['median']:.2f}× | {br / (1 << 20):.1f} MiB | {hr / (1 << 20):.1f} MiB | "
+                f"**{ips['median']:.2f}×** ({ips['ci95_low']:.2f}–{ips['ci95_high']:.2f}×) | "
+                f"{br / (1 << 20):.1f} MiB | {hr / (1 << 20):.1f} MiB | "
                 f"**{rr:.2f}×** | {disk_str} | {st} |"
             )
 
@@ -704,35 +842,44 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("<details>")
         lines.append("<summary>Sample spread, load averages, and scientific parity checks</summary>")
         lines.append("")
-        lines.append("| Workflow | Base CV% | Head CV% | Load Range | Max Scientific Rel Diff |")
-        lines.append("| --- | ---: | ---: | --- | ---: |")
+        lines.append("| Workflow | Base CV% | Head CV% | Load Range | Max Scientific Rel Diff | Parity |")
+        lines.append("| --- | ---: | ---: | --- | ---: | --- |")
         for name, c in report["cases"].items():
             bcv = c["base"]["wall_ms"]["cv_pct"]
             hcv = c["head"]["wall_ms"]["cv_pct"]
             loads = [x for lr in (c["base"]["load_range"], c["head"]["load_range"]) if lr for x in lr]
             lstr = f"{min(loads):.2f}–{max(loads):.2f}" if loads else "n/a"
-            mdiff = c.get("parity", {}).get("max_rel_diff", 0.0)
-            lines.append(f"| `{name}` | {bcv:.1f}% | {hcv:.1f}% | {lstr} | {mdiff:.2e} |")
+            par = c.get("parity", {})
+            mdiff = par.get("max_rel_diff", 0.0)
+            p_ok = "ok" if par.get("ok", True) else "FAIL"
+            lines.append(f"| `{name}` | {bcv:.1f}% | {hcv:.1f}% | {lstr} | {mdiff:.2e} | {p_ok} |")
         lines.append("")
         lines.append("</details>")
 
         if report.get("kernels_ab"):
             kab = report["kernels_ab"]
+            gm_k = f"**{kab['geomean_speedup']:.2f}×**" if kab.get("geomean_speedup") is not None else "n/a"
             lines.append("")
-            lines.append(f"### Core Kernels (geomean **{kab['geomean_speedup']:.2f}×**)")
+            lines.append(f"### Core Kernels (geomean {gm_k})")
             lines.append("")
-            lines.append("| Kernel | Base | Head | Speedup (95% CI) | Status |")
-            lines.append("| --- | ---: | ---: | ---: | --- |")
-            for row in kab["rows"]:
-                sp = row["speedup"]
-                lines.append(
-                    f"| `{row['id']}` | {row['base_median_ms']:.2f} ms | {row['head_median_ms']:.2f} ms | "
-                    f"**{sp['median']:.2f}×** ({sp['ci95_low']:.2f}–{sp['ci95_high']:.2f}×) | {status_badge(row['status'])} |"
-                )
+            if kab["rows"]:
+                lines.append("| Kernel | Base | Head | Speedup (95% CI) | Checksum Diff | Status |")
+                lines.append("| --- | ---: | ---: | ---: | ---: | --- |")
+                for row in kab["rows"]:
+                    sp = row["speedup"]
+                    cd = row.get("checksum_rel_diff")
+                    cd_str = f"{cd:.1e}" if isinstance(cd, (int, float)) else ("FAIL" if not row.get("checksum_ok", True) else "n/a")
+                    lines.append(
+                        f"| `{row['id']}` | {row['base_median_ms']:.2f} ms | {row['head_median_ms']:.2f} ms | "
+                        f"**{sp['median']:.2f}×** ({sp['ci95_low']:.2f}–{sp['ci95_high']:.2f}×) | {cd_str} | {status_badge(row['status'])} |"
+                    )
+            else:
+                lines.append("_No overlapping kernel IDs between base and head._")
         elif report.get("head_kernels"):
             hk = report["head_kernels"]
+            reason = report.get("base_kernel_note") or "base predates `kernel_bench`"
             lines.append("")
-            lines.append("### Core Kernels (Head baseline — base predates `kernel_bench`)")
+            lines.append(f"### Core Kernels (Head baseline — {reason})")
             lines.append("")
             lines.append("| Kernel | Median | Min | IQR | ns / item |")
             lines.append("| --- | ---: | ---: | ---: | ---: |")
@@ -748,7 +895,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
         lines.append(
             f"- **Binary:** `{report['binary']['sha256'][:12]}` ({fmt_bytes(report['binary']['size_bytes'])}) · "
-            f"`warmup={report['warmup']}`, `repeat={report['repeat']}`"
+            f"`warmup={report['warmup']}`, `repeat={report['repeat']}`, peak RSS via {rss_src}"
         )
         lines.append("")
         lines.append("### End-to-End Workflows")
@@ -792,7 +939,25 @@ def resolve_cases(suite: str, explicit: list[str] | None) -> list[str]:
     return list(explicit) if explicit else list(SUITES[suite])
 
 
+def _validate_run_args(args: argparse.Namespace) -> None:
+    if args.repeat < 1:
+        raise SystemExit(f"error: --repeat must be >= 1 (got {args.repeat})")
+    if args.warmup < 0:
+        raise SystemExit(f"error: --warmup must be >= 0 (got {args.warmup})")
+    for attr in ("bin", "base_bin", "head_bin", "kernel_bin", "base_kernel_bin", "head_kernel_bin"):
+        val = getattr(args, attr, None)
+        if val is not None and not val.is_file():
+            raise SystemExit(f"error: --{attr.replace('_', '-')} not found: {val}")
+
+
+def _write_json(path: Path | None, report: dict[str, Any]) -> None:
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, indent=2) + "\n")
+
+
 def cmd_run(args: argparse.Namespace) -> int:
+    _validate_run_args(args)
     cases = resolve_cases(args.suite, args.cases)
     threads = args.threads or os.cpu_count() or 1
     env = make_env(threads)
@@ -801,6 +966,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "mode": "single",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": host_metadata(),
+        "rss_method": rss_method_label(),
         "threads": threads,
         "warmup": args.warmup,
         "repeat": args.repeat,
@@ -808,32 +974,34 @@ def cmd_run(args: argparse.Namespace) -> int:
         "cases": {},
     }
     work_root = args.work_dir
-    for case in cases:
-        for _ in range(args.warmup):
-            execute_case(case, args.bin, work_root, env)
-        samples = [execute_case(case, args.bin, work_root, env) for _ in range(args.repeat)]
-        summary = summarize_samples(samples)
-        report["cases"][case] = summary
-        print(
-            f"{case:24s} wall={summary['wall_ms']['median']:7.1f} ms (cv {summary['wall_ms']['cv_pct']:4.1f}%)  "
-            f"inproc={summary['inproc_ms']['median']:7.1f} ms  rss={summary['peak_rss_bytes']['median'] / (1 << 20):5.1f} MiB",
-            flush=True,
-        )
-    if args.kernel_bin and args.kernel_bin.is_file():
-        report["kernels"] = run_kernel_bench(args.kernel_bin, env, iters=max(args.repeat, 5), warmup=max(args.warmup, 1))
+    try:
+        for case in cases:
+            for _ in range(args.warmup):
+                execute_case(case, args.bin, work_root, env)
+            samples = [execute_case(case, args.bin, work_root, env) for _ in range(args.repeat)]
+            summary = summarize_samples(samples)
+            report["cases"][case] = summary
+            _write_json(args.json, report)
+            print(
+                f"{case:24s} wall={summary['wall_ms']['median']:7.1f} ms (cv {summary['wall_ms']['cv_pct']:4.1f}%)  "
+                f"inproc={summary['inproc_ms']['median']:7.1f} ms  rss={summary['peak_rss_bytes']['median'] / (1 << 20):5.1f} MiB",
+                flush=True,
+            )
+        if args.kernel_bin is not None:
+            report["kernels"] = run_kernel_bench(args.kernel_bin, env, iters=max(args.repeat, 6), warmup=max(args.warmup, 1))
+    finally:
+        _write_json(args.json, report)
     md = render_markdown(report)
-    if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(report, indent=2) + "\n")
     if args.markdown:
         args.markdown.parent.mkdir(parents=True, exist_ok=True)
         args.markdown.write_text(md)
     else:
-        print("\n" + md)
+        print("\n" + md, end="")
     return 0
 
 
 def cmd_ab(args: argparse.Namespace) -> int:
+    _validate_run_args(args)
     cases = resolve_cases(args.suite, args.cases)
     threads = args.threads or os.cpu_count() or 1
     env = make_env(threads)
@@ -842,6 +1010,7 @@ def cmd_ab(args: argparse.Namespace) -> int:
         "mode": "ab",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": host_metadata(),
+        "rss_method": rss_method_label(),
         "threads": threads,
         "warmup": args.warmup,
         "repeat": args.repeat,
@@ -858,127 +1027,166 @@ def cmd_ab(args: argparse.Namespace) -> int:
     inproc_speedups: list[float] = []
     rss_ratios: list[float] = []
     regressions: list[str] = []
+    parity_failures: list[str] = []
     noisy_cases: list[str] = []
     work_root = args.work_dir
 
-    for case in cases:
-        if case == "batch_artificial_2k":
-            if not supports_streaming_batch(args.base_bin, env):
-                reason = "base binary does not support streaming batch"
-                report["skipped_cases"][case] = reason
-                print(f"{case:24s} SKIPPED ({reason})", flush=True)
-                continue
-            if not supports_streaming_batch(args.head_bin, env):
-                reason = "head binary does not support streaming batch"
-                report["skipped_cases"][case] = reason
-                print(f"{case:24s} SKIPPED ({reason})", flush=True)
-                continue
+    try:
+        for case in cases:
+            if case == "batch_artificial_2k":
+                if not supports_streaming_batch(args.base_bin, env):
+                    reason = "base binary does not support streaming batch"
+                    report["skipped_cases"][case] = reason
+                    print(f"{case:24s} SKIPPED ({reason})", flush=True)
+                    continue
+                if not supports_streaming_batch(args.head_bin, env):
+                    reason = "head binary does not support streaming batch"
+                    report["skipped_cases"][case] = reason
+                    print(f"{case:24s} SKIPPED ({reason})", flush=True)
+                    continue
 
-        # Warmup both binaries before measured interleaved repetitions.
-        for _ in range(args.warmup):
-            execute_case(case, args.base_bin, work_root, env)
-            execute_case(case, args.head_bin, work_root, env)
+            # Warmup both binaries before measured interleaved repetitions.
+            for _ in range(args.warmup):
+                execute_case(case, args.base_bin, work_root, env)
+                execute_case(case, args.head_bin, work_root, env)
 
-        base_samples: list[dict[str, Any]] = []
-        head_samples: list[dict[str, Any]] = []
-        for i in range(args.repeat):
-            # ABBA alternating order cancels drift & thermal skew.
-            order = ("base", "head") if i % 2 == 0 else ("head", "base")
-            for which in order:
-                b = args.base_bin if which == "base" else args.head_bin
-                res = execute_case(case, b, work_root, env)
-                if which == "base":
-                    base_samples.append(res)
-                else:
-                    head_samples.append(res)
+            base_samples: list[dict[str, Any]] = []
+            head_samples: list[dict[str, Any]] = []
+            for i in range(args.repeat):
+                # ABBA alternating order cancels drift & thermal skew.
+                order = ("base", "head") if i % 2 == 0 else ("head", "base")
+                for which in order:
+                    b = args.base_bin if which == "base" else args.head_bin
+                    res = execute_case(case, b, work_root, env)
+                    if which == "base":
+                        base_samples.append(res)
+                    else:
+                        head_samples.append(res)
 
-        parity = verify_scientific_parity(case, base_samples[0]["checks"], head_samples[0]["checks"])
-        b_sum = summarize_samples(base_samples)
-        h_sum = summarize_samples(head_samples)
-        wall_ci = paired_ratio_ci([s["wall_ms"] for s in base_samples], [s["wall_ms"] for s in head_samples])
-        inproc_ci = paired_ratio_ci([s["inproc_ms"] for s in base_samples], [s["inproc_ms"] for s in head_samples])
-        rss_ci = paired_ratio_ci([float(s["peak_rss_bytes"]) for s in base_samples], [float(s["peak_rss_bytes"]) for s in head_samples])
+            parity = verify_scientific_parity(
+                case,
+                base_samples[0]["checks"],
+                head_samples[0]["checks"],
+                head_samples_checks=[s["checks"] for s in head_samples],
+            )
+            if not parity["ok"]:
+                parity_failures.extend(parity["failures"])
+            b_sum = summarize_samples(base_samples)
+            h_sum = summarize_samples(head_samples)
+            wall_ci = paired_ratio_ci([s["wall_ms"] for s in base_samples], [s["wall_ms"] for s in head_samples])
+            inproc_ci = paired_ratio_ci([s["inproc_ms"] for s in base_samples], [s["inproc_ms"] for s in head_samples])
+            rss_ci = paired_ratio_ci([float(s["peak_rss_bytes"]) for s in base_samples], [float(s["peak_rss_bytes"]) for s in head_samples])
 
-        time_status = classify_delta(inproc_ci, args.max_time_regression_pct)
-        rss_status = classify_delta(rss_ci, args.max_rss_regression_pct)
-        status = "regression" if (time_status == "regression" or rss_status == "regression") else time_status
-        if status == "regression":
-            regressions.append(case)
-        if status == "noisy" or b_sum["wall_ms"]["cv_pct"] > 10.0 or h_sum["wall_ms"]["cv_pct"] > 10.0:
-            noisy_cases.append(case)
+            wall_status = classify_delta(wall_ci, args.max_time_regression_pct)
+            inproc_status = classify_delta(inproc_ci, args.max_time_regression_pct)
+            rss_status = classify_delta(rss_ci, args.max_rss_regression_pct)
+            status, reg_metrics = combine_workflow_status(wall_status, inproc_status, rss_status, parity["ok"])
+            if status == "regression":
+                regressions.append(f"{case}({'/'.join(reg_metrics)})")
+            if status == "noisy" or b_sum["wall_ms"]["cv_pct"] > 10.0 or h_sum["wall_ms"]["cv_pct"] > 10.0:
+                noisy_cases.append(case)
 
-        wall_speedups.append(wall_ci["median"])
-        inproc_speedups.append(inproc_ci["median"])
-        rss_ratios.append(rss_ci["median"])
+            wall_speedups.append(wall_ci["median"])
+            inproc_speedups.append(inproc_ci["median"])
+            rss_ratios.append(rss_ci["median"])
 
-        report["cases"][case] = {
-            "label": CASE_LABELS.get(case, case),
-            "base": b_sum,
-            "head": h_sum,
-            "wall_speedup": wall_ci,
-            "inproc_speedup": inproc_ci,
-            "rss_ratio": rss_ci,
-            "time_status": time_status,
-            "rss_status": rss_status,
-            "status": status,
-            "parity": parity,
+            report["cases"][case] = {
+                "label": CASE_LABELS.get(case, case),
+                "base": b_sum,
+                "head": h_sum,
+                "wall_speedup": wall_ci,
+                "inproc_speedup": inproc_ci,
+                "rss_ratio": rss_ci,
+                "wall_status": wall_status,
+                "inproc_status": inproc_status,
+                "rss_status": rss_status,
+                "regression_metrics": reg_metrics,
+                "status": status,
+                "parity": parity,
+            }
+            _write_json(args.json, report)
+            print(
+                f"{case:24s} base={b_sum['wall_ms']['median']:7.1f}ms -> head={h_sum['wall_ms']['median']:7.1f}ms "
+                f"({wall_ci['median']:5.2f}x wall, {inproc_ci['median']:5.2f}x inproc)  "
+                f"rss {b_sum['peak_rss_bytes']['median'] / (1 << 20):5.1f} -> {h_sum['peak_rss_bytes']['median'] / (1 << 20):5.1f} MiB "
+                f"({rss_ci['median']:5.2f}x)  [{status_badge(status, reg_metrics)}]",
+                flush=True,
+            )
+
+        kernel_regressions: list[str] = []
+        kernel_parity_failures: list[str] = []
+        if args.base_kernel_bin is not None and args.head_kernel_bin is not None:
+            # Verify base kernel_bench speaks JSON before interleaved A/B; legacy commits
+            # (e.g. before --json support) print plain text -> fall back to head-only baseline.
+            base_supports_json = True
+            try:
+                probe_k = run_kernel_bench(args.base_kernel_bin, env, iters=1, warmup=0)
+                if not isinstance(probe_k, dict) or "kernels" not in probe_k:
+                    base_supports_json = False
+            except (json.JSONDecodeError, subprocess.CalledProcessError) as exc:
+                base_supports_json = False
+                print(f"Note: base kernel_bench does not support --json ({exc}); recording head-only kernel baseline.", flush=True)
+
+            if base_supports_json:
+                # Run balanced even interleaved rounds (>= 6) so kernel A/B cancels host drift
+                # and meets the n >= 5 statistical CI gate.
+                rounds = max(args.repeat, 6)
+                if rounds % 2 == 1:
+                    rounds += 1
+                b_samples: dict[str, list[float]] = {}
+                h_samples: dict[str, list[float]] = {}
+                b_ck: dict[str, Any] = {}
+                h_ck: dict[str, Any] = {}
+                labels: dict[str, str] = {}
+                for i in range(rounds):
+                    order = ("base", "head") if i % 2 == 0 else ("head", "base")
+                    for which in order:
+                        kbin = args.base_kernel_bin if which == "base" else args.head_kernel_bin
+                        kres = run_kernel_bench(kbin, env, iters=3, warmup=1)
+                        target = b_samples if which == "base" else h_samples
+                        ck_map = b_ck if which == "base" else h_ck
+                        for k in kres["kernels"]:
+                            labels[k["id"]] = k["label"]
+                            target.setdefault(k["id"], []).append(k["median_ms"])
+                            if "checksum" in k and k["id"] not in ck_map:
+                                ck_map[k["id"]] = k["checksum"]
+                bk_agg = {"kernels": [{"id": kid, "label": labels[kid], "median_ms": statistics.median(vals), "samples_ms": vals, **({"checksum": b_ck[kid]} if kid in b_ck else {})} for kid, vals in b_samples.items()]}
+                hk_agg = {"kernels": [{"id": kid, "label": labels[kid], "median_ms": statistics.median(vals), "samples_ms": vals, **({"checksum": h_ck[kid]} if kid in h_ck else {})} for kid, vals in h_samples.items()]}
+                report["kernels_ab"] = compare_kernel_reports(bk_agg, hk_agg, args.max_time_regression_pct)
+                kernel_regressions = report["kernels_ab"]["regressions"]
+                kernel_parity_failures = report["kernels_ab"]["checksum_failures"]
+            else:
+                report["base_kernel_note"] = "base `kernel_bench` predates `--json` support"
+                report["head_kernels"] = run_kernel_bench(args.head_kernel_bin, env, iters=max(args.repeat, 6), warmup=max(args.warmup, 1))
+        elif args.head_kernel_bin is not None:
+            report["head_kernels"] = run_kernel_bench(args.head_kernel_bin, env, iters=max(args.repeat, 6), warmup=max(args.warmup, 1))
+
+        report["summary"] = {
+            "geomean_wall_speedup": statistics.geometric_mean(wall_speedups) if wall_speedups else 1.0,
+            "geomean_inproc_speedup": statistics.geometric_mean(inproc_speedups) if inproc_speedups else 1.0,
+            "geomean_rss_reduction": statistics.geometric_mean(rss_ratios) if rss_ratios else 1.0,
+            "regressions": regressions,
+            "kernel_regressions": kernel_regressions,
+            "parity_failures": parity_failures,
+            "kernel_parity_failures": kernel_parity_failures,
+            "noisy_cases": noisy_cases,
         }
-        print(
-            f"{case:24s} base={b_sum['wall_ms']['median']:7.1f}ms -> head={h_sum['wall_ms']['median']:7.1f}ms "
-            f"({wall_ci['median']:5.2f}x wall, {inproc_ci['median']:5.2f}x inproc)  "
-            f"rss {b_sum['peak_rss_bytes']['median'] / (1 << 20):5.1f} -> {h_sum['peak_rss_bytes']['median'] / (1 << 20):5.1f} MiB "
-            f"({rss_ci['median']:5.2f}x)  [{status}]",
-            flush=True,
-        )
+    finally:
+        _write_json(args.json, report)
 
-    kernel_regressions: list[str] = []
-    if args.base_kernel_bin and args.base_kernel_bin.is_file() and args.head_kernel_bin and args.head_kernel_bin.is_file():
-        # Run interleaved rounds of kernel_bench so kernel A/B also cancels host drift.
-        rounds = max(args.repeat, 3)
-        b_samples: dict[str, list[float]] = {}
-        h_samples: dict[str, list[float]] = {}
-        b_ck: dict[str, float] = {}
-        h_ck: dict[str, float] = {}
-        labels: dict[str, str] = {}
-        for i in range(rounds):
-            order = ("base", "head") if i % 2 == 0 else ("head", "base")
-            for which in order:
-                kbin = args.base_kernel_bin if which == "base" else args.head_kernel_bin
-                kres = run_kernel_bench(kbin, env, iters=3, warmup=1)
-                target = b_samples if which == "base" else h_samples
-                ck_map = b_ck if which == "base" else h_ck
-                for k in kres["kernels"]:
-                    labels[k["id"]] = k["label"]
-                    target.setdefault(k["id"], []).append(k["median_ms"])
-                    if "checksum" in k and k["id"] not in ck_map:
-                        ck_map[k["id"]] = k["checksum"]
-        bk_agg = {"kernels": [{"id": kid, "label": labels[kid], "median_ms": statistics.median(vals), "samples_ms": vals, **({"checksum": b_ck[kid]} if kid in b_ck else {})} for kid, vals in b_samples.items()]}
-        hk_agg = {"kernels": [{"id": kid, "label": labels[kid], "median_ms": statistics.median(vals), "samples_ms": vals, **({"checksum": h_ck[kid]} if kid in h_ck else {})} for kid, vals in h_samples.items()]}
-        report["kernels_ab"] = compare_kernel_reports(bk_agg, hk_agg, args.max_time_regression_pct)
-        kernel_regressions = report["kernels_ab"]["regressions"]
-    elif args.head_kernel_bin and args.head_kernel_bin.is_file():
-        report["head_kernels"] = run_kernel_bench(args.head_kernel_bin, env, iters=max(args.repeat, 5), warmup=max(args.warmup, 1))
-
-    report["summary"] = {
-        "geomean_wall_speedup": statistics.geometric_mean(wall_speedups) if wall_speedups else 1.0,
-        "geomean_inproc_speedup": statistics.geometric_mean(inproc_speedups) if inproc_speedups else 1.0,
-        "geomean_rss_reduction": statistics.geometric_mean(rss_ratios) if rss_ratios else 1.0,
-        "regressions": regressions,
-        "kernel_regressions": kernel_regressions,
-        "noisy_cases": noisy_cases,
-    }
     md = render_markdown(report)
-    if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(report, indent=2) + "\n")
     if args.markdown:
         args.markdown.parent.mkdir(parents=True, exist_ok=True)
         args.markdown.write_text(md)
     else:
-        print("\n" + md)
+        print("\n" + md, end="")
 
-    if args.fail_on_regression and regressions:
-        print(f"Performance regression detected in: {', '.join(regressions)}", file=sys.stderr)
+    if (parity_failures or kernel_parity_failures) and not getattr(args, "allow_parity_diff", False):
+        print(f"Scientific parity failure(s): {'; '.join([*parity_failures, *kernel_parity_failures])}", file=sys.stderr)
+        return 1
+    if args.fail_on_regression and (regressions or kernel_regressions):
+        all_regs = [*regressions, *(f"kernel:{k}" for k in kernel_regressions)]
+        print(f"Performance regression detected in: {', '.join(all_regs)}", file=sys.stderr)
         return 1
     return 0
 
@@ -1009,13 +1217,20 @@ def _cargo_build_release(src_dir: Path, target_dir: Path, offline: bool) -> tupl
 
 
 def cmd_ab_git(args: argparse.Namespace) -> int:
+    _validate_run_args(args)
     base_sha = subprocess.check_output(
         ["git", "rev-parse", "--verify", f"{args.base_ref}^{{commit}}"],
         cwd=REPO_ROOT,
         text=True,
     ).strip()
     head_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True).strip()
-    dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO_ROOT, text=True).strip())
+    dirty = bool(
+        subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=REPO_ROOT,
+            text=True,
+        ).strip()
+    )
     head_label = f"{head_sha}-dirty" if dirty else head_sha
     base_label = f"{args.base_ref} ({base_sha[:7]})" if args.base_ref != base_sha[:7] else base_sha[:7]
 
@@ -1049,6 +1264,7 @@ def cmd_ab_git(args: argparse.Namespace) -> int:
         max_time_regression_pct=args.max_time_regression_pct,
         max_rss_regression_pct=args.max_rss_regression_pct,
         fail_on_regression=args.fail_on_regression,
+        allow_parity_diff=args.allow_parity_diff,
         json=args.json,
         markdown=args.markdown,
     )
@@ -1077,7 +1293,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--suite", choices=list(SUITES), default="standard")
     r.add_argument("--cases", nargs="+", choices=list(ALL_CASES))
     r.add_argument("--warmup", type=int, default=1)
-    r.add_argument("--repeat", type=int, default=5)
+    r.add_argument("--repeat", type=int, default=6)
     r.add_argument("--threads", type=int, help="Pin RAYON_NUM_THREADS (default: all logical CPUs)")
     r.add_argument("--work-dir", type=Path, help="Optional parent directory for per-sample temporary workspaces")
     r.add_argument("--json", type=Path, help="Write raw JSON report to this path")
@@ -1094,12 +1310,13 @@ def build_parser() -> argparse.ArgumentParser:
     ab.add_argument("--suite", choices=list(SUITES), default="standard")
     ab.add_argument("--cases", nargs="+", choices=list(ALL_CASES))
     ab.add_argument("--warmup", type=int, default=1)
-    ab.add_argument("--repeat", type=int, default=5)
+    ab.add_argument("--repeat", type=int, default=6)
     ab.add_argument("--threads", type=int, help="Pin RAYON_NUM_THREADS (default: all logical CPUs)")
     ab.add_argument("--work-dir", type=Path, help="Optional parent directory for per-sample temporary workspaces")
     ab.add_argument("--max-time-regression-pct", type=float, default=15.0)
     ab.add_argument("--max-rss-regression-pct", type=float, default=15.0)
     ab.add_argument("--fail-on-regression", action="store_true")
+    ab.add_argument("--allow-parity-diff", action="store_true", help="Report parity failures without exiting non-zero")
     ab.add_argument("--json", type=Path, help="Write raw JSON report to this path")
     ab.add_argument("--markdown", type=Path, help="Write Markdown report to this path")
     ab.set_defaults(func=cmd_ab)
@@ -1112,12 +1329,13 @@ def build_parser() -> argparse.ArgumentParser:
     abg.add_argument("--suite", choices=list(SUITES), default="standard")
     abg.add_argument("--cases", nargs="+", choices=list(ALL_CASES))
     abg.add_argument("--warmup", type=int, default=1)
-    abg.add_argument("--repeat", type=int, default=5)
+    abg.add_argument("--repeat", type=int, default=6)
     abg.add_argument("--threads", type=int, help="Pin RAYON_NUM_THREADS (default: all logical CPUs)")
     abg.add_argument("--work-dir", type=Path, help="Optional parent directory for per-sample temporary workspaces")
     abg.add_argument("--max-time-regression-pct", type=float, default=15.0)
     abg.add_argument("--max-rss-regression-pct", type=float, default=15.0)
     abg.add_argument("--fail-on-regression", action="store_true")
+    abg.add_argument("--allow-parity-diff", action="store_true", help="Report parity failures without exiting non-zero")
     abg.add_argument("--json", type=Path, help="Write raw JSON report to this path")
     abg.add_argument("--markdown", type=Path, help="Write Markdown report to this path")
     abg.set_defaults(func=cmd_ab_git)

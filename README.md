@@ -71,21 +71,21 @@ The geometric-mean speedup is 9.9×, and peak memory was lower for Rust in every
 
 ```bash
 # One-command interleaved ABBA paired A/B benchmark against main (builds both commits cleanly)
-python3 tools/perf_suite.py ab-git --base-ref main --suite standard --repeat 5
+python3 tools/perf_suite.py ab-git --base-ref main --suite standard --repeat 6
 
 # Single-binary baseline (end-to-end workflows + 17 core kernels)
 cargo build --release --bin artpop-rust --example kernel_bench
 python3 tools/perf_suite.py run \
   --bin ./target/release/artpop-rust \
   --kernel-bin ./target/release/examples/kernel_bench \
-  --suite standard --repeat 5 --json perf-report.json --markdown perf-report.md
+  --suite standard --repeat 6 --json perf-report.json --markdown perf-report.md
 ```
 
 Why results are dependable across laptops and shared GitHub Actions runners:
-- **Interleaved ABBA pairing:** `ab` / `ab-git` alternates `base` and `head` runs on the same machine with pinned `RAYON_NUM_THREADS`, cancelling thermal and noisy-neighbor drift.
-- **Multi-metric isolation:** each sample runs in a fresh temporary directory (immediately deleted afterward) and captures wall time, in-process `elapsed_ms`, exact child peak RSS (`wait4`), artifact disk footprint, and load range.
-- **Scientific parity gate:** every sample validates output integrity, and A/B runs cross-check scientific outputs between `base` and `head`.
-- **Statistically gated regression detection:** deterministic bootstrap 95% CIs on paired ratios flag a `REGRESSION` only when both the median exceeds the threshold (`>15%`) and the 95% CI excludes `1.0×`.
+- **Interleaved ABBA pairing:** `ab` / `ab-git` alternates `base` and `head` runs on the same machine (balanced even repetitions, pinned `RAYON_NUM_THREADS`, `ARTPOP_*` env vars stripped), cancelling thermal and noisy-neighbor drift.
+- **Multi-metric isolation:** each sample runs in a fresh temporary directory (immediately deleted afterward) and captures wall time, in-process `elapsed_ms`, peak RSS (Linux `/proc/self/status` `VmHWM` free of Python's `vfork` RSS floor; macOS `wait4` `ru_maxrss`), artifact disk footprint, and load range.
+- **Scientific parity gate:** every sample validates output integrity, checks intra-head repeatability across repetitions, and cross-checks scientific outputs (and kernel checksums) between `base` and `head`.
+- **Statistically gated regression detection:** deterministic bootstrap 95% CIs on paired ratios gate wall time, in-process time, and peak RSS (`>15%`, 95% CI excluding `1.0×`, requiring `n >= 5` samples), distinguishing `faster`, `same`, `slower`, `noisy`, `inconclusive`, `insufficient`, and `REGRESSION`.
 
 GitHub Actions workflows:
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml): runs `clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, harness unit tests, and the `examples/run.sh` smoke test on Linux and macOS.
