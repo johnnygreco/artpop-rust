@@ -656,6 +656,30 @@ fn text_summary(v: &Value) -> String {
         }
     }
     if let Some(r) = v.get("result").and_then(Value::as_object) {
+        if op == "data.list" {
+            if let Some(dd) = r.get("data_dir").and_then(Value::as_str) {
+                s.push_str(&format!("\n  {:<28} {dd}", "data_dir"));
+            }
+            if let Some(dv) = r.get("default_mist_version").and_then(Value::as_str) {
+                s.push_str(&format!("\n  {:<28} {dv}", "default_mist_version"));
+            }
+            let reg = r.get("registered").and_then(Value::as_array);
+            let n_reg = reg.map_or(0, Vec::len);
+            s.push_str(&format!("\n  {:<28} ({n_reg})", "registered"));
+            if let Some(arr) = reg {
+                for d in arr {
+                    let id = d["dataset_id"].as_str().unwrap_or("?");
+                    let ver = d["version"].as_str().unwrap_or("?");
+                    let files = d["files"].as_u64().unwrap_or(0);
+                    let complete = d["complete"].as_bool().unwrap_or(false);
+                    s.push_str(&format!("\n    - {id}  (v{ver}, {files} files, {})", if complete { "complete" } else { "partial" }));
+                }
+            }
+            if let Some(rem) = r.get("available_remote").and_then(Value::as_array) {
+                s.push_str(&format!("\n  {:<28} {} remote grids (use --format json for full list)", "available_remote", rem.len()));
+            }
+            return s;
+        }
         for (k, val) in r.iter().take(28) {
             let t = match val {
                 Value::String(st) => st.clone(),
@@ -1410,11 +1434,24 @@ fn run_clean_cli(g: &Global, dry_run: bool) -> i32 {
     let staging_dir = cfg.artifact_root.join("staging");
     let mut removed_objects = 0usize;
     let mut reclaimed_bytes = 0u64;
-    for sub in [&objects_dir, &staging_dir] {
+    let mut by_kind: std::collections::BTreeMap<String, (usize, u64)> = std::collections::BTreeMap::new();
+    for (sub_name, sub) in [("objects", &objects_dir), ("staging", &staging_dir)] {
         if let Ok(rd) = std::fs::read_dir(sub) {
             for e in rd.flatten() {
                 let p = e.path();
                 let sz = if p.is_dir() { dir_size_recursive(&p) } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
+                let kind = if sub_name == "staging" {
+                    "staging".to_string()
+                } else {
+                    std::fs::read(p.join("manifest.json"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|v| v.get("kind").and_then(Value::as_str).map(String::from))
+                        .unwrap_or_else(|| "unknown".to_string())
+                };
+                let entry = by_kind.entry(kind).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(sz);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
                 removed_objects += 1;
                 if !dry_run {
@@ -1427,11 +1464,16 @@ fn run_clean_cli(g: &Global, dry_run: bool) -> i32 {
             }
         }
     }
+    let by_kind_json: serde_json::Map<String, Value> = by_kind
+        .iter()
+        .map(|(k, (count, bytes))| (k.clone(), json!({ "count": count, "bytes": bytes })))
+        .collect();
     let summary = json!({
         "dry_run": dry_run,
         "artifact_root": cfg.artifact_root,
         "removed_entries": removed_objects,
         "reclaimed_bytes": reclaimed_bytes,
+        "by_kind": by_kind_json,
     });
     let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && g.get.is_none() && !g.pretty);
     if want_text {
@@ -1442,6 +1484,9 @@ fn run_clean_cli(g: &Global, dry_run: bool) -> i32 {
             fmt_bytes(reclaimed_bytes),
             cfg.artifact_root.display()
         );
+        for (kind, (count, bytes)) in &by_kind {
+            println!("  {kind:<16} {count:>4} entries  ({})", fmt_bytes(*bytes));
+        }
     } else if g.pretty || std::io::stdout().is_terminal() {
         println!("{}", serde_json::to_string_pretty(&summary).unwrap());
     } else {

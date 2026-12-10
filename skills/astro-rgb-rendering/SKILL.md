@@ -24,7 +24,7 @@ Presentation-grade astronomical composites follow **Rector et al. (2007, 2017)**
    - `{"kind": "stars", "percentile_low": 25.0, "percentile_high": 90.0}` — anchors neutral white on the median color of typical isolated star peaks (not the brightest red giants). Best default for star fields and clusters.
    - `{"kind": "region", "x": cx, "y": cy, "radius": r, "median_size": 15}` — median-filters the cluster core before integrating so unresolved typical stars set the white point without being skewed by bright giants.
    - `{"kind": "percentile", "q": 99.0}` — good for sparse galaxy fields.
-   - Combine with mild `scales` (e.g. `[0.96, 1.0, 1.04]`) for subtle warm/cool artistic tint (applied *after* white balancing).
+   - Combine with mild `scales` (e.g. `[0.96, 1.0, 1.04]` on 3-band calls, or per-band `scale` inside `bands` for N-band calls) for subtle warm/cool artistic tint (applied *after* white balancing).
 5. **Malin diffuse-light HDR compression (`hdr_diffuse_strength`, `hdr_diffuse_scale`):**
    - For crowded globular cluster cores or bright galaxy bulges, set `hdr_diffuse_strength: 0.5`–`0.8` and `hdr_diffuse_scale: 25`–`40` (output pixels).
    - Builds a smooth median+Gaussian model of ONLY the unresolved diffuse glow and divides luminance by `(1 + model / ref)^strength`, resolving dense cores into crisp pinpoint stars without flattening star contrast.

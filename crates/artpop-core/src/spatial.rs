@@ -73,6 +73,22 @@ pub enum Model {
     Ring { x0: f64, y0: f64, amplitude: f64, r_in: f64, width: f64 },
     /// Circular Gaussian.
     Gaussian { x0: f64, y0: f64, amplitude: f64, sigma: f64 },
+    /// Exponential logarithmic-spiral disk (pixel units, `theta` counterclockwise in radians).
+    Spiral {
+        x0: f64,
+        y0: f64,
+        amplitude: f64,
+        scale_radius: f64,
+        arms: usize,
+        pitch_deg: f64,
+        arm_contrast: f64,
+        ellip: f64,
+        theta: f64,
+        #[serde(default)]
+        inner_taper: f64,
+        #[serde(default)]
+        clumpiness: f64,
+    },
     /// Sum of terms (bounded expression tree, no executable code).
     Sum { terms: Vec<Model> },
 }
@@ -132,6 +148,20 @@ enum PreparedKind {
         amplitude: f64,
         neg_inv_2s2: f64,
     },
+    Spiral {
+        x0: f64,
+        y0: f64,
+        amplitude: f64,
+        arms: f64,
+        winding: f64,
+        arm_contrast: f64,
+        inv_taper2: f64,
+        clumpiness: f64,
+        c_r: f64,
+        s_r: f64,
+        neg_s_b: f64,
+        c_b: f64,
+    },
     Sum,
 }
 
@@ -188,6 +218,39 @@ impl Model {
             Model::Gaussian { x0, y0, amplitude, sigma } => {
                 finite(&[("x0", *x0), ("y0", *y0), ("amplitude", *amplitude)])?;
                 crate::error::require_positive(*sigma, &format!("{path}/sigma"), "Gaussian sigma")?;
+            }
+            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness } => {
+                finite(&[
+                    ("x0", *x0),
+                    ("y0", *y0),
+                    ("amplitude", *amplitude),
+                    ("scale_radius", *scale_radius),
+                    ("pitch_deg", *pitch_deg),
+                    ("arm_contrast", *arm_contrast),
+                    ("ellip", *ellip),
+                    ("theta", *theta),
+                    ("inner_taper", *inner_taper),
+                    ("clumpiness", *clumpiness),
+                ])?;
+                crate::error::require_positive(*scale_radius, &format!("{path}/scale_radius"), "Spiral scale_radius")?;
+                if *arms == 0 || *arms > 12 {
+                    return Err(Error::invalid(&format!("{path}/arms"), "Spiral arms must be between 1 and 12."));
+                }
+                if !(*pitch_deg > 2.0 && *pitch_deg <= 60.0) {
+                    return Err(Error::invalid(&format!("{path}/pitch_deg"), "Spiral pitch_deg must lie in (2, 60]."));
+                }
+                if !(0.0..=1.0).contains(arm_contrast) {
+                    return Err(Error::invalid(&format!("{path}/arm_contrast"), "Spiral arm_contrast must lie in [0, 1]."));
+                }
+                if !(0.0..1.0).contains(ellip) {
+                    return Err(Error::invalid(&format!("{path}/ellip"), "Ellipticity must satisfy 0 <= ellip < 1."));
+                }
+                if *inner_taper < 0.0 {
+                    return Err(Error::invalid(&format!("{path}/inner_taper"), "Spiral inner_taper must be nonnegative."));
+                }
+                if *clumpiness < 0.0 {
+                    return Err(Error::invalid(&format!("{path}/clumpiness"), "Spiral clumpiness must be nonnegative."));
+                }
             }
             Model::Sum { terms } => {
                 if terms.is_empty() || terms.len() > 64 {
@@ -254,6 +317,30 @@ impl Model {
             Model::Gaussian { x0, y0, amplitude, sigma } => {
                 (PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2: -0.5 / (sigma * sigma) }, Vec::new())
             }
+            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness } => {
+                let (s, c) = theta.sin_cos();
+                let inv_r = 1.0 / scale_radius;
+                let inv_b = 1.0 / ((1.0 - ellip) * scale_radius);
+                let winding = 1.0 / pitch_deg.to_radians().tan();
+                let inv_taper2 = if inner_taper > 0.0 { 1.0 / (inner_taper * inner_taper) } else { 0.0 };
+                (
+                    PreparedKind::Spiral {
+                        x0,
+                        y0,
+                        amplitude,
+                        arms: arms as f64,
+                        winding,
+                        arm_contrast,
+                        inv_taper2,
+                        clumpiness,
+                        c_r: c * inv_r,
+                        s_r: s * inv_r,
+                        neg_s_b: -s * inv_b,
+                        c_b: c * inv_b,
+                    },
+                    Vec::new(),
+                )
+            }
             Model::Sum { ref terms } => {
                 let children = terms.iter().map(|t| t.prepare_inner()).collect::<Result<_>>()?;
                 (PreparedKind::Sum, children)
@@ -271,7 +358,8 @@ impl Model {
             | Model::King { amplitude, .. }
             | Model::Constant { amplitude }
             | Model::Ring { amplitude, .. }
-            | Model::Gaussian { amplitude, .. } => *amplitude *= factor,
+            | Model::Gaussian { amplitude, .. }
+            | Model::Spiral { amplitude, .. } => *amplitude *= factor,
             Model::Sum { terms } => {
                 for t in terms {
                     *t = t.scaled(factor);
@@ -280,6 +368,30 @@ impl Model {
         }
         m
     }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_spiral_uv(u: f64, v: f64, amplitude: f64, arms: f64, winding: f64, arm_contrast: f64, inv_taper2: f64, clumpiness: f64) -> f64 {
+    let r2 = u.mul_add(u, v * v);
+    let r = r2.sqrt();
+    let phi = v.atan2(u);
+    let psi = arms * (phi - winding * (1.0 + 4.0 * r).ln());
+    let c1 = psi.cos();
+    let c2 = 2.0 * c1 * c1 - 1.0;
+    let arm = (1.0 + arm_contrast * (0.72 * c1 + 0.28 * c2)).max(0.0);
+    let mut rad = fastmath::exp_f64(-r);
+    if inv_taper2 > 0.0 {
+        rad *= 1.0 - 0.75 * fastmath::exp_f64(-r2 * inv_taper2);
+    }
+    let clump = if clumpiness > 0.0 {
+        let ridge = c1.max(0.0);
+        let knot = 0.5 * (1.0 + (7.0 * phi + 2.3 * r).sin() * (13.0 * phi - 1.7 * r).cos());
+        1.0 + clumpiness * ridge * ridge * knot
+    } else {
+        1.0
+    };
+    amplitude * rad * arm * clump
 }
 
 #[inline(always)]
@@ -335,6 +447,13 @@ impl PreparedModel<'_> {
                 let dx = x - x0;
                 let dy = y - y0;
                 amplitude * fastmath::exp_f64((dx * dx + dy * dy) * neg_inv_2s2)
+            }
+            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, c_r, s_r, neg_s_b, c_b } => {
+                let dx = x - x0;
+                let dy = y - y0;
+                let u = dx.mul_add(c_r, dy * s_r);
+                let v = dx.mul_add(neg_s_b, dy * c_b);
+                eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness)
             }
             PreparedKind::Sum => self.children.iter().map(|c| c.eval(x, y)).sum(),
         }
@@ -439,6 +558,17 @@ impl PreparedModel<'_> {
                 for (x, dst) in out.iter_mut().enumerate() {
                     let dx = x as f64 - x0;
                     *dst = amplitude * fastmath::exp_f64(dx.mul_add(dx * neg_inv_2s2, y_term));
+                }
+            }
+            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, c_r, s_r, neg_s_b, c_b } => {
+                let dy = y - y0;
+                let u0 = dy * s_r - x0 * c_r;
+                let v0 = dy * c_b - x0 * neg_s_b;
+                for (x, dst) in out.iter_mut().enumerate() {
+                    let xf = x as f64;
+                    let u = xf.mul_add(c_r, u0);
+                    let v = xf.mul_add(neg_s_b, v0);
+                    *dst = eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness);
                 }
             }
             PreparedKind::Sum => {

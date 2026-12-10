@@ -1,6 +1,7 @@
 //! PSF generation and import.
 
-use crate::codec::{image_member, read_image};
+use crate::codec::{image_member, image_member_owned, read_image};
+use crate::ops::image::load_psf;
 use crate::types::{ArtifactInput, Quantity};
 use crate::{Ctx, OpOutput};
 use artpop_core::error::{Error, ErrorCode, Result};
@@ -57,6 +58,100 @@ pub struct BuildRequest {
     /// Relative tolerance of `integrate` quadrature (Moffat).
     #[serde(default = "rel_tol")]
     pub integration_rel_tol: f64,
+}
+
+/// An inline analytic PSF build request OR an existing imported PSF artifact (`"sha256:..."` or `{"artifact_id": "..."}`).
+/// Custom `Deserialize` branches on string / `artifact_id` so invalid fields keep exact JSON paths.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PsfSpec {
+    Artifact(ArtifactInput),
+    Build(BuildRequest),
+}
+
+impl<'de> Deserialize<'de> for PsfSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let v = Value::deserialize(deserializer)?;
+        let is_artifact = v.is_string() || v.as_object().is_some_and(|m| m.contains_key("artifact_id"));
+        if is_artifact {
+            ArtifactInput::deserialize(v).map(PsfSpec::Artifact).map_err(serde::de::Error::custom)
+        } else {
+            BuildRequest::deserialize(v).map(PsfSpec::Build).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+/// Resolve an artifact or inline analytic PSF specification into `(psf_id, kernel, metadata)` and stage summary.
+pub fn resolve_psf_spec(
+    ctx: &Ctx,
+    spec: PsfSpec,
+    default_pixel_scale: Option<f64>,
+    retain_psf: bool,
+    pointer: &str,
+    artifacts: &mut Vec<crate::store::ArtifactRef>,
+) -> Result<((String, Image, Value), Value)> {
+    match spec {
+        PsfSpec::Artifact(a) => {
+            let (k, meta) = load_psf(ctx, &a.artifact_id, &format!("{pointer}/artifact_id"))?;
+            if let (Some(psf_ps), Some(geom_ps)) = (meta.get("pixel_scale_arcsec").and_then(Value::as_f64), default_pixel_scale)
+                && psf_ps > 0.0
+                && geom_ps > 0.0
+                && ((psf_ps - geom_ps).abs() / geom_ps) > 0.02
+            {
+                ctx.warn(
+                    "PSF_PIXEL_SCALE_MISMATCH",
+                    format!(
+                        "PSF {} pixel scale ({psf_ps:.5}\"/px) differs from source geometry ({geom_ps:.5}\"/px); use psf.transform (bin_factor) if this is an oversampled kernel.",
+                        a.artifact_id
+                    ),
+                );
+            }
+            let stage = json!({ "psf_artifact_id": a.artifact_id, "width": k.width, "height": k.height, "kind": meta.get("kind") });
+            Ok(((a.artifact_id, k, meta), stage))
+        }
+        PsfSpec::Build(mut p) => {
+            if p.pixel_scale_arcsec.is_none() {
+                p.pixel_scale_arcsec = default_pixel_scale;
+            }
+            let fwhm_pix = crate::units::fwhm_pixels(&p.fwhm, p.pixel_scale_arcsec, &format!("{pointer}/fwhm"))?;
+            let profile = match p.kind {
+                PsfKind::Gaussian => Profile::gaussian_from_fwhm(fwhm_pix),
+                PsfKind::Moffat => Profile::moffat_from_fwhm(fwhm_pix, p.alpha),
+            };
+            if p.width as u64 * p.height as u64 > 25_000_000 {
+                return Err(Error::new(ErrorCode::ResourceLimit, "PSF kernel is too large.").at(&format!("{pointer}/width")));
+            }
+            let opts = KernelOptions { mode: p.mode, factor: p.factor, rel_tol: p.integration_rel_tol, ..Default::default() };
+            let (k, info) = kernel(&profile, p.width, p.height, &opts).map_err(|e| e.under(pointer))?;
+            let (cx, cy) = (p.width / 2, p.height / 2);
+            let meta = json!({
+                "profile": profile,
+                "kind": p.kind,
+                "fwhm_pixels": fwhm_pix,
+                "pixel_scale_arcsec": p.pixel_scale_arcsec,
+                "mode": p.mode,
+                "factor": p.factor,
+                "width": p.width,
+                "height": p.height,
+                "origin": [cx, cy],
+                "normalized": true,
+                "prenormalization_sum": info.prenormalization_sum,
+                "evaluations": info.evaluations,
+            });
+            let peak = k.get(cx, cy);
+            let sum = k.sum();
+            let pid = if retain_psf {
+                let r = ctx.put("psf", meta.clone(), vec![image_member_owned("kernel", k.clone(), "fraction")], vec![]).map_err(|e| e.under(pointer))?;
+                let id = r.artifact_id.clone();
+                artifacts.push(r);
+                id
+            } else {
+                "ephemeral-psf".into()
+            };
+            let stage = json!({ "psf_artifact_id": pid, "fwhm_pixels": fwhm_pix, "profile": profile, "prenormalization_sum": info.prenormalization_sum, "peak": peak, "sum": sum });
+            Ok(((pid, k, meta), stage))
+        }
+    }
 }
 
 pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {

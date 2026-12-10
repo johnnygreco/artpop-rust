@@ -1,11 +1,11 @@
 ---
 name: simulate-astro-object
-description: Simulate any astronomical object (star cluster, galaxy, starfield) with artpop-rust and render a shareable PNG (with optional FITS).
+description: Simulate stellar populations and astronomical scenes (star clusters, galaxies, starfields) with artpop-rust and render a shareable PNG (with optional FITS).
 ---
 
-# Simulating Any Astronomical Object with `artpop-rust`
+# Simulating Stellar Populations & Astronomical Scenes with `artpop-rust`
 
-Use this skill as the **primary end-to-end playbook** whenever a user asks to simulate an astronomical object (e.g. M13, Omega Centauri, M51, a dwarf galaxy, an ultra-diffuse galaxy, an open cluster, a deep survey field) with `artpop-rust`.
+Use this skill as the **primary end-to-end playbook** whenever a user asks to simulate an astronomical object (e.g. M13, 47 Tuc, Omega Centauri, Double Cluster, M51, M83, a dwarf galaxy, an ultra-diffuse galaxy, a deep survey field) with `artpop-rust`.
 
 ## 1. Scope Check First
 
@@ -32,49 +32,65 @@ Use this skill as the **primary end-to-end playbook** whenever a user asks to si
 2. **Choose MIST version for speed vs. features:**
    - **Fast path (recommended default for interactive simulations):** MIST **v1.2** (`version: "1.2"`, ~75–85 MB compressed, downloads & extracts in ~10–20 s with live progress on `stderr`).
    - **Full α-enhanced path:** MIST **v2.5** (`version: "2.5"`, 0.8–2.6 GB compressed / 4–24 GB extracted). Use only when the user explicitly requests MIST v2.5, `[a/Fe] != 0`, or v2.5-only bands (e.g. `Roman_F213`, `PanSTARRS`, `VISTA`). Pass `--set rotation=0.4` and `--set alpha_enhancements=[0.0,0.4]` to cut extracted disk size.
-   - `data.fetch` is idempotent (skips re-downloading if already registered) and recovers automatically from stale locks.
+   - `data.fetch` is idempotent (skips re-downloading if already registered) and recovers automatically from stale locks. If a fetch fails with a DNS/network error inside a sandboxed shell, retry with network access enabled.
    ```bash
    # Fast default optical grid (~85 MB, ~15 s)
-   artpop-rust data fetch --set photometric_system=LSST --set version=\"1.2\"
+   artpop-rust data fetch --set photometric_system=LSST --set version=1.2
+
+   # Fast Roman WFI grid (~86 MB, ~18 s; MIST v1.2 WFIRST 7-band set)
+   artpop-rust data fetch --set photometric_system=WFIRST --set version=1.2
    ```
+3. **Pass MIST isochrones inline** inside `population.isochrone` (no separate `isochrone.mist` step needed):
+   ```json
+   "isochrone": {
+     "kind": "mist",
+     "version": "1.2",
+     "rotation": 0.4,
+     "log_age_yr": 10.0,
+     "feh": -1.2,
+     "photometric_systems": ["LSST"],
+     "magnitude_system": "AB"
+   }
+   ```
+   *(For Roman WFI v1.2 `WFIRST`, `F062`/`F106`/`F184` work transparently as aliases for the MIST v1.2 column names `R062`/`Y106`/`F184`; when composing custom `inline_stars` with a `WFIRST` population, use consistent names across all components — e.g. `R062`, `Y106`, `F184`.)*
 
 ### Observatory Quick-Reference (Plug-and-Play Parameters)
 
-| Observatory | MIST System (v1.2 / v2.5) | 3-Band RGB (`B, G, R`) | Aperture | Pixel Scale | Typical PSF FWHM | Sky SB (`B / G / R`, mag/arcsec²) | Good Exp (s) |
-| --- | --- | --- | ---: | ---: | ---: | --- | ---: |
-| **Rubin / LSST** *(best optical default)* | `LSST` / `LSST` | `LSST_g`, `LSST_r`, `LSST_i` | `6.4 m` | `0.20″` | `0.65″` Moffat | `22.2 / 21.2 / 20.4` | `900–1800` |
-| **Roman WFI** *(wide space NIR/opt)* | `WFIRST` / `Roman` | `F062`, `F106`, `F184` | `2.36 m` | `0.11″` | `0.26″ / 0.23″ / 0.19″` coadd* | `22.8 / 22.5 / 22.2` | `600–1200` |
-| **JWST NIRCam** *(deep space IR)* | `JWST` / `JWST` | `F090W`, `F150W`, `F200W` | `6.5 m` | `0.031″` | `0.05″ / 0.06″ / 0.07″` | `23.5 / 23.8 / 24.0` | `600–1800` |
-| **Hubble ACS/WFC** *(sharp optical)* | `HST_ACSWF` / `HST_ACS_WFC` | `ACS_WFC_F475W`, `ACS_WFC_F606W`, `ACS_WFC_F814W` | `2.4 m` | `0.05″` | `0.10″` | `22.5 / 22.2 / 22.0` | `900–2400` |
-| **Subaru HSC** *(deep ground opt)* | `HSC` / `HSC` | `hsc_g`, `hsc_r`, `hsc_i` | `8.2 m` | `0.168″` | `0.60″` Moffat | `22.1 / 21.1 / 20.3` | `900–1800` |
+| Observatory | MIST System (v1.2 / v2.5) | 3-Band RGB (`B, G, R`) | Aperture | Pixel Scale | Read Noise | Typical PSF FWHM | Sky SB (`B / G / R`, mag/arcsec²) | Good Exp (s) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| **Rubin / LSST** *(best optical default)* | `LSST` / `LSST` | `LSST_g`, `LSST_r`, `LSST_i` | `6.4 m` | `0.20″` | `5.0 e-` | `0.65″` Moffat | `22.2 / 21.2 / 20.4` | `900–1800` |
+| **Roman WFI** *(wide space NIR/opt)* | `WFIRST` / `Roman` | `F062`, `F106`, `F184` *(v1.2: `R062`, `Y106`, `F184`)* | `2.36 m` | `0.11″` | `5.6 e-` | `0.26″ / 0.23″ / 0.19″` coadd* | `22.8 / 22.5 / 22.2` | `600–2400` |
+| **JWST NIRCam** *(deep space IR)* | `JWST` / `JWST` | `F090W`, `F150W`, `F200W` | `6.5 m` | `0.031″` | `6.0 e-` | `0.05″ / 0.06″ / 0.07″` | `23.5 / 23.8 / 24.0` | `600–1800` |
+| **Hubble ACS/WFC** *(sharp optical)* | `HST_ACSWF` / `HST_ACS_WFC` | `ACS_WFC_F475W`, `ACS_WFC_F606W`, `ACS_WFC_F814W` | `2.4 m` | `0.05″` | `4.0 e-` | `0.10″` | `22.5 / 22.2 / 22.0` | `900–2400` |
+| **Subaru HSC** *(deep ground opt)* | `HSC` / `HSC` | `hsc_g`, `hsc_r`, `hsc_i` | `8.2 m` | `0.168″` | `4.5 e-` | `0.60″` Moffat | `22.1 / 21.1 / 20.3` | `900–1800` |
 
-*\*For Roman WFI, either use `InstrumentSpec::Instrumental` with the exact AB zero points in [`observatory-roman-wfi/reference/roman_wfi_parameters.json`](../observatory-roman-wfi/reference/roman_wfi_parameters.json) (`F062: 26.607, F106: 26.352, F184: 25.913`) or consult `observatory-roman-wfi` for official NASA GSFC PSFs & effective-area curves.*
+*\*For Roman WFI, use `InstrumentSpec::Instrumental` with the exact AB zero points in [`observatory-roman-wfi/reference/roman_wfi_parameters.json`](../observatory-roman-wfi/reference/roman_wfi_parameters.json) (`F062: 26.607, F106: 26.352, F184: 25.913`), or consult `observatory-roman-wfi` for official NASA GSFC PSFs & effective-area curves.*
 
 ## 4. Object-to-Parameters Recipes & Framing Math
 
 1. **Frame the object deliberately (never a tiny dot, never clipped):**
    - Angular scale: \(r_{\text{eff}}'' = 206265 \times (r_{\text{eff}} / d)\).
-   - Pick canvas size (`800`–`1400 px` square or 4:3) and distance/pixel scale so the primary object spans **40–65% of the frame** (`width ≈ 6–10 × r_eff_px` for Sérsic galaxies; `width ≈ 5–8 × r_h_px` for King/Plummer clusters).
+   - Pick canvas size (`800`–`1400 px`, matching or an integer multiple of `max_size` since `image.rgb` uses integer block-binning) so the primary object spans **40–65% of the frame** (`width ≈ 6–10 × r_eff_px` for Sérsic galaxies).
+   - **Nearby giant clusters (`r_h > 1′`, e.g., 47 Tuc, Omega Cen):** Either frame the dense core + inner halo at native pixel scale (`1000–1400 px`) or use a coarser wide-field pixel scale (`0.4–1.0″/px`).
 2. **Massive-object rule (`M* > 2×10⁶ M☉`):**
-   - Always set `population.mag_limit` (targeting ~`2×10⁵`–`3×10⁶` discrete resolved stars, e.g., `26–29 mag` depending on distance) with `source.smooth_light: true`.
-   - Unresolved faint stars are rendered cleanly as smooth light across `sersic`, `plummer`, `king`, `uniform`, **and** `grid` (spiral arms!), preventing `RESOURCE_LIMIT` (`max_stars`) on Milky Way / M31 / M51 / M87-scale galaxies.
+   - Always set `population.mag_limit` with `source.smooth_light: true` across `sersic`, `plummer`, `king`, `spiral`, `uniform`, and `grid` models so unresolved faint stars render smoothly without hitting `max_stars`.
+   - **Distance scaling:** For nearby resolved objects (`d < 5 Mpc`), choose `mag_limit` so ~`2×10⁵`–`2×10⁶` stars are sampled discretely. Above `~10 Mpc` (e.g., Virgo/UDGs/distant spirals), the image is naturally smooth-light dominated: set `mag_limit` ~`1–2 mag` fainter than the RGB tip (`DM - 3.5` to `DM - 2.0`) to capture resolved bright giants & SBF texture cleanly.
 3. **Archetype starting recipes:**
-   - **Globular cluster (M13, Omega Cen, 47 Tuc):** `log_age_yr: 10.1`, `feh: -1.5` (or `-0.7` for 47 Tuc), `current_mass: 3e5–2e6 Msun`, `d: 5–10 kpc`, `spatial_model: {"kind": "king", "core_radius": ..., "concentration": 1.5}`, `preset: "cluster"`. Add 15–40 field/foreground stars via `source.inline_stars`.
-   - **Open / young star cluster (Pleiades, R136, Double Cluster):** `log_age_yr: 7.3–8.1`, `feh: 0.0`, `count: 2000–25000`, `d: 0.5–5 kpc`, `spatial_model: {"kind": "plummer", ...}`, `preset: "cluster"`.
+   - **Globular cluster (M13, 47 Tuc, Omega Cen):** `log_age_yr: 10.1`, `feh: -1.5` (`-0.72` for 47 Tuc), `current_mass: 3e5–1.5e6 Msun`, `d: 4.5–10 kpc`, `spatial_model: {"kind": "king", "core_radius": ..., "concentration": 1.5}`, `preset: "cluster"`. Add 20–45 foreground stars via `source.inline_stars`.
+   - **Open / young star cluster (Pleiades, Double Cluster, R136):** `log_age_yr: 7.2–8.1`, `feh: 0.0`, `count: 3000–15000`, `d: 0.5–3 kpc`, `spatial_model: {"kind": "plummer", ...}`, `preset: "cluster"`. For binary clusters (h & χ Persei), build two offset Plummer sources and combine via `source.compose`.
    - **Dwarf spheroidal / ultra-faint dwarf (Sculptor, Draco, Fornax):** `log_age_yr: 10.05`, `feh: -1.8`, `current_mass: 1e5–1e7 Msun`, `d: 0.1–3 Mpc`, `sersic` (`n: 0.7–1.0`, `r_eff: 150–500 pc`, `ellipticity: 0.25–0.4`), `preset: "galaxy"`.
-   - **Ultra-diffuse galaxy (NGC 1052-DF2, Dragonfly 44):** `log_age_yr: 9.95`, `feh: -1.1`, `current_mass: 2e8 Msun`, `d: 15–20 Mpc`, `sersic` (`n: 0.6–0.9`, `r_eff: 2.0–3.5 kpc`), `mag_limit` + `smooth_light: true`, `preset: "galaxy"`. Optionally add a globular cluster system via `inline_stars`!
-   - **Giant elliptical (M87, M49):** `log_age_yr: 10.05`, `feh: +0.1`, `current_mass: 1e10–5e10 Msun`, `d: 16 Mpc`, `sersic` (`n: 4.0`, `r_eff: 3–5 kpc`), `mag_limit` + `smooth_light: true`, plus a halo of luminous GCs (`inline_stars`), `preset: "galaxy"`.
-   - **Grand-design spiral galaxy (M51, M101, M31, NGC 628):** Build two components and combine via `source.compose` (same geometry) before `observe.artificial` + `image.rgb`:
-     1. **Old warm bulge:** `log_age_yr: 10.0`, `feh: 0.0`, `sersic` (`n: 2.5–3.5`, small `r_eff`), `mag_limit` + `smooth_light: true`.
-     2. **Young blue spiral disk:** `log_age_yr: 8.3–8.7`, `feh: -0.2`, 2-arm logarithmic spiral probability grid imported via `spatial.grid-build` + `SpatialModelSpec::Grid` (with `mag_limit` + `smooth_light: true`, which now renders unresolved spiral-arm light seamlessly!).
-     3. Sprinkle foreground stars (`inline_stars`) for photographic depth.
-   - **Deep survey field:** Compose 10–30 varied Sérsic galaxies (different ages, metallicities, ellipticities, PAs, and `offset_pixels`) + foreground stars on one frame.
+   - **Ultra-diffuse galaxy (NGC 1052-DF2, Dragonfly 44):** `log_age_yr: 9.95`, `feh: -1.1`, `current_mass: 2e8 Msun`, `d: 15–20 Mpc`, `sersic` (`n: 0.65–0.85`, `r_eff: 2.0–3.5 kpc`), `mag_limit` + `smooth_light: true`, plus a halo of compact GCs via `inline_stars`, `preset: "galaxy"`.
+   - **Giant elliptical (M87, M49):** `log_age_yr: 10.05`, `feh: +0.1`, `current_mass: 1e10–5e10 Msun`, `d: 16 Mpc`, `sersic` (`n: 4.0`, `r_eff: 3–5 kpc`), `mag_limit` + `smooth_light: true`, plus luminous GCs (`inline_stars`), `preset: "galaxy"`.
+   - **Grand-design spiral galaxy (M51, M83, M101, NGC 628):** Build two components directly with `source.build` (which accepts **inline populations!**) and combine via `source.compose`:
+     1. **Old golden bulge:** `log_age_yr: 10.05`, `feh: 0.0`, `spatial_model: {"kind": "sersic", "n": 2.6, "effective_radius": {"value": 0.5, "unit": "kpc"}, ...}`, `mag_limit` + `smooth_light: true`.
+     2. **Young blue spiral disk (native pure-Rust `spiral` model!):** `log_age_yr: 8.3`, `feh: -0.2`, `spatial_model: {"kind": "spiral", "scale_radius": {"value": 2.0, "unit": "kpc"}, "arms": 2, "pitch_deg": 18, "arm_contrast": 0.80, "clumpiness": 0.65, "ellipticity": 0.25, "theta": {"value": 30, "unit": "deg"}}`, `mag_limit` + `smooth_light: true`.
+     3. Sprinkle foreground stars (`inline_stars`) and optionally a companion dwarf galaxy (`offset_pixels`).
 4. **Always set `render.boundary: "fill"`** when bright stars or wide PSFs could otherwise wrap across frame edges.
 
 ## 5. One-Shot Pretty PNG (Default) vs. Optional FITS
 
-### Single-population scene (`simulate.run` — zero FITS clutter by default)
-Pass `outputs.rgb` with `retain: []` and omit `export_formats` to write **only** a clean, shareable, auto-stretched RGB PNG directly from memory (no intermediate FITS files, no artifact bloat):
+### Single-population scene (`simulate.run` — zero FITS & zero artifact bloat by default)
+Pass `outputs.rgb` with `retain: []` and omit `export_formats` to write **only** a clean, shareable, auto-stretched RGB PNG directly from memory (zero intermediate FITS files, zero on-disk artifacts):
 
 ```json
 {
@@ -83,45 +99,36 @@ Pass `outputs.rgb` with `retain: []` and omit `export_formats` to write **only**
     "retain": [],
     "overwrite": true,
     "rgb": {
-      "filename": "dwarf_galaxy.png",
+      "filename": "object.png",
       "preset": "galaxy",
-      "max_size": 1400
+      "max_size": 1200
     }
   }
 }
 ```
+*(All `image.rgb` QA controls — `stretch`, `q`, `saturation`, `scales`, `white_balance`, `disable_white_balance`, `hue_range`, `hdr_diffuse_strength`, `neutral_shadows`, `desaturate_cores`, `psf_match_chroma`, `auto_sky`, `tame_halos` — are supported directly inside `outputs.rgb`.)*
 
 - **If the user asks to keep FITS files**, add:
   ```json
   "export_formats": ["fits"],
   "fits_planes": ["image"]
   ```
-  (This writes clean calibrated `<band>_image.fits` files alongside the PNG; omit `fits_planes` only if they also want `source_counts` and `raw_counts`.)
+  (Writes clean calibrated `<band>_image.fits` files with `PIXSCALE` and synthetic TAN WCS alongside the PNG.)
 
-### Multi-component scenes (`source.compose` → `observe.artificial` → `image.rgb`)
-Pass `destination` directly to `image.rgb` (no separate `artifact.export` call needed!):
-
-```json
-{
-  "bands": [
-    { "image": "<blue_obs_id>", "bandpass": "LSST_g" },
-    { "image": "<green_obs_id>", "bandpass": "LSST_r" },
-    { "image": "<red_obs_id>", "bandpass": "LSST_i" }
-  ],
-  "preset": "galaxy",
-  "max_size": 1400,
-  "destination": "./output/spiral_galaxy.png",
-  "overwrite": true
-}
-```
+### Multi-component scenes (`source.build` [inline pop] → `source.compose` → `observe.artificial` [inline PSF] → `image.rgb`)
+1. Build each component with `source.build` (supports inline `population`, inline `inline_stars`, and native `spatial_model: {"kind": "spiral" | "sersic" | "king" | "plummer"}`), then merge with `source.compose`.
+2. Observe each band with `observe.artificial` (accepts inline analytic `psf: {"kind": "moffat", "fwhm": {"value": 0.65, "unit": "arcsec"}, "width": 35, "height": 35}` directly!).
+3. Render the composite PNG directly with `image.rgb` (`destination: "./output/scene.png", overwrite: true`).
+4. **If the user asks to keep FITS files**, export only the calibrated science plane for each observation:
+   ```bash
+   artpop-rust artifact export --set artifact_id=$OBS_G --set format=fits --set plane=image --set destination=./output/LSST_g_image.fits --set overwrite=true
+   ```
+5. Optionally run `artpop-rust clean` afterward to reclaim intermediate artifact storage (leaves `./output/` deliverables and `~/.artpop-rust/data` MIST grids untouched).
 
 ## 6. Mandatory Visual QA Before Sharing
 
 1. **Check `diagnostics` returned by `simulate.run` (`stages.rgb.diagnostics`) or `image.rgb`:**
    - `auto_stretch_applied: true` and `resolved_stretch` calibrated automatically.
-   - `luma_percentiles` (`[p50, p90, p99, p99.9]`): sky median (`p50`) should be dark (`0.0–0.05`), `p99` should have crisp structure (`0.35–0.92`), and `saturated_fraction` should be low (`< 0.03`).
-2. **Visually inspect the PNG** with your image viewer tool (if available). Verify:
-   - Good framing (object fills ~40–65% of the frame, not a tiny speck or hard-clipped).
-   - Rich star/stellar-population color contrast (blue young stars / warm golden-amber giants, neutral dark sky, no rainbow noise or color rings).
-   - If the core looks blown out or faint outer light is too dim, adjust `stretch` (relative to `resolved_stretch`), `hdr_diffuse_strength`, or `saturation` and re-render once.
-3. Deliver the final PNG path clearly with a short astrophysical summary (object parameters, telescope/bands, star count, and FITS paths if requested).
+   - `luma_percentiles` (`[p50, p90, p99, p99.9]`): sky median (`p50`) should be dark (`0.0–0.05`, or higher if a dense globular cluster fills the whole frame), `p99` should show crisp structure (`0.35–0.92`), and `saturated_fraction` should be low (`< 0.03`).
+2. **Visually inspect the PNG** with your image viewer tool (if available). Verify framing, stellar color contrast, sky neutrality, and absence of overly electric blue/amber saturation (note: images can look over-saturated perceptually even when `saturated_fraction == 0`). Iterate once if needed before sharing.
+3. Deliver the final PNG path clearly with a concise astrophysical summary (object parameters, telescope/bands, star count, and FITS paths if requested).

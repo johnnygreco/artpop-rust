@@ -557,7 +557,7 @@ fn default_v25() -> String {
 pub struct FetchRequest {
     pub photometric_system: String,
     /// MIST grid version: `"2.5"` (default, alpha-enhanced; Dotter et al. 2026) or `"1.2"` (ArtPop 0.1.2 parity).
-    #[serde(default = "default_v25")]
+    #[serde(default = "default_v25", deserialize_with = "crate::types::deserialize_mist_version")]
     pub version: String,
     /// Rotation `v/v_crit` (`0.0` or `0.4`). For v2.5, omit to extract both rotations from the unified archive;
     /// pass `0.4` or `0.0` to extract only that rotation (~50% smaller on disk). For v1.2, defaults to `0.4`.

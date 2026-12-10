@@ -11,6 +11,7 @@ use crate::codec::{SourceLoad, image_member_owned, load_source_with, read_image}
 use crate::ops::Timings;
 use crate::ops::image::{SmoothUnits, load_psf, render_smooth, render_smooth_components};
 use crate::ops::imager::InstrumentSpec;
+use crate::ops::psf::{PsfSpec, resolve_psf_spec};
 use crate::ops::source::source_mask;
 use crate::recipe::{PreparedSpatial, RecipeSource};
 use crate::store::{AffineTransform, Member};
@@ -43,8 +44,9 @@ fn yes() -> bool {
 pub struct IdealRequest {
     pub source: ArtifactInput,
     pub bandpass: String,
+    /// Existing PSF artifact (`"sha256:..."` or `{"artifact_id": "..."}`) OR inline analytic PSF (`{"kind": "moffat"|"gaussian", ...}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub psf: Option<ArtifactInput>,
+    pub psf: Option<PsfSpec>,
     #[serde(default = "zpt27")]
     pub output_zpt: f64,
     #[serde(default = "wrap")]
@@ -81,7 +83,7 @@ fn render(
     convention: Option<Coordinates>,
     smooth_units: Option<&SmoothUnits>,
     band: &str,
-    psf: &Option<ArtifactInput>,
+    psf: Option<(&str, &Image, &Value)>,
     boundary: Boundary,
     method: Method,
 ) -> Result<Rendered> {
@@ -106,25 +108,11 @@ fn render(
     timings.lap("smooth");
     let mut inputs = vec![source_id.to_string()];
     let mut convolution = Value::Null;
-    if let Some(p) = psf {
-        let (k, kmeta) = load_psf(ctx, &p.artifact_id, "/psf/artifact_id")?;
-        if let (Some(psf_ps), Some(geom_ps)) = (kmeta.get("pixel_scale_arcsec").and_then(Value::as_f64), s.geometry.pixel_scale_arcsec)
-            && psf_ps > 0.0
-            && geom_ps > 0.0
-            && ((psf_ps - geom_ps).abs() / geom_ps) > 0.02
-        {
-            ctx.warn(
-                "PSF_PIXEL_SCALE_MISMATCH",
-                format!(
-                    "PSF {} pixel scale ({psf_ps:.5}\"/px) differs from source geometry ({geom_ps:.5}\"/px); use psf.transform (bin_factor) if this is an oversampled kernel.",
-                    p.artifact_id
-                ),
-            );
-        }
-        let (out, info) = convolve::convolve(&img, &k, boundary, method, true)?;
+    if let Some((pid, k, kmeta)) = psf {
+        let (out, info) = convolve::convolve(&img, k, boundary, method, true)?;
         img = out;
-        convolution = json!({ "psf_artifact_id": p.artifact_id, "info": info, "psf": kmeta });
-        inputs.push(p.artifact_id.clone());
+        convolution = json!({ "psf_artifact_id": pid, "info": info, "psf": kmeta });
+        inputs.push(pid.to_string());
     }
     timings.lap("convolve");
     Ok(Rendered { image: img, stats, smooth, convolution, inputs, timings })
@@ -264,19 +252,25 @@ pub fn ideal_from_recipe(
     Ok(InMemoryObservation { output: out, metadata: meta, unit, source_counts: None, raw_counts: None, ideal_image, sky: 0.0, cal: 1.0, rn2: 0.0 })
 }
 
-pub fn ideal(ctx: &Ctx, req: IdealRequest) -> Result<OpOutput> {
+pub fn ideal(ctx: &Ctx, mut req: IdealRequest) -> Result<OpOutput> {
     let t0 = std::time::Instant::now();
+    let mut extra_arts = Vec::new();
     if req.selection.is_all() {
         let l = ctx.store().load(&req.source.artifact_id, "/source/artifact_id", &["source"])?;
         if let Some(rs) = RecipeSource::try_load(&l)? {
             let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            return Ok(ideal_from_recipe(
+            let resolved_psf = match req.psf.take() {
+                Some(spec) => Some(resolve_psf_spec(ctx, spec, rs.geometry.pixel_scale_arcsec, true, "/psf", &mut extra_arts)?.0),
+                None => None,
+            };
+            let psf_tuple = resolved_psf.as_ref().map(|(id, k, m)| (id.as_str(), k, m));
+            let mut out = ideal_from_recipe(
                 ctx,
                 &rs,
                 &req.source.artifact_id,
                 &req.bandpass,
-                None,
-                &req.psf,
+                psf_tuple,
+                &None,
                 None,
                 req.output_zpt,
                 req.boundary,
@@ -287,11 +281,18 @@ pub fn ideal(ctx: &Ctx, req: IdealRequest) -> Result<OpOutput> {
                 true,
                 false,
             )?
-            .output);
+            .output;
+            out.artifacts.extend(extra_arts);
+            return Ok(out);
         }
     }
     let s = load_source_with(ctx, &req.source.artifact_id, "/source/artifact_id", &SourceLoad::for_render(&req.bandpass, &req.selection))?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let resolved_psf = match req.psf.take() {
+        Some(spec) => Some(resolve_psf_spec(ctx, spec, s.geometry.pixel_scale_arcsec, true, "/psf", &mut extra_arts)?.0),
+        None => None,
+    };
+    let psf_tuple = resolved_psf.as_ref().map(|(id, k, m)| (id.as_str(), k, m));
     let scale = 10f64.powf(0.4 * req.output_zpt);
     let band_mags = s.band_column(&req.bandpass, "/bandpass")?;
     let mut flux = artpop_core::mem::zeroed_f64(band_mags.len());
@@ -302,7 +303,7 @@ pub fn ideal(ctx: &Ctx, req: IdealRequest) -> Result<OpOutput> {
         });
     }
     let units = SmoothUnits::Flux { zpt: req.output_zpt };
-    let r = render(ctx, &s, &req.source.artifact_id, &flux, &req.selection, req.histogram_convention, req.include_smooth.then_some(&units), &req.bandpass, &req.psf, req.boundary, req.convolution_method)?;
+    let r = render(ctx, &s, &req.source.artifact_id, &flux, &req.selection, req.histogram_convention, req.include_smooth.then_some(&units), &req.bandpass, psf_tuple, req.boundary, req.convolution_method)?;
     let unit = format!("flux (zpt={})", req.output_zpt);
     let meta = json!({
         "kind": "ideal",
@@ -325,7 +326,9 @@ pub fn ideal(ctx: &Ctx, req: IdealRequest) -> Result<OpOutput> {
     timings.0.insert(0, ("load_source", load_ms));
     let a = ctx.put("observation", meta, vec![image_member_owned("image", r.image, &unit)], r.inputs)?;
     timings.lap("store");
-    Ok(OpOutput::new(json!({ "observation_artifact_id": a.artifact_id, "bandpass": req.bandpass, "zpt": req.output_zpt, "width": width, "height": height, "image_sum": sum, "histogram": r.stats, "smooth_components": r.smooth, "timings_ms": timings.json() })).with(a))
+    let mut out = OpOutput::new(json!({ "observation_artifact_id": a.artifact_id, "bandpass": req.bandpass, "zpt": req.output_zpt, "width": width, "height": height, "image_sum": sum, "histogram": r.stats, "smooth_components": r.smooth, "timings_ms": timings.json() })).with(a);
+    out.artifacts.extend(extra_arts);
+    Ok(out)
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -338,8 +341,9 @@ pub struct ArtificialRequest {
     /// Constant sky surface brightness (mag/arcsec^2); omit for no sky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sky_sb_mag_arcsec2: Option<f64>,
+    /// Existing PSF artifact (`"sha256:..."` or `{"artifact_id": "..."}`) OR inline analytic PSF (`{"kind": "moffat"|"gaussian", ...}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub psf: Option<ArtifactInput>,
+    pub psf: Option<PsfSpec>,
     #[serde(default = "zpt27")]
     pub output_zpt: f64,
     #[serde(default = "wrap")]
@@ -535,13 +539,19 @@ fn finish_artificial(
     Ok(InMemoryObservation { output: out, metadata: meta, unit, source_counts: mem_expected, raw_counts: mem_raw, ideal_image: None, sky, cal, rn2 })
 }
 
-pub fn artificial(ctx: &Ctx, req: ArtificialRequest) -> Result<OpOutput> {
+pub fn artificial(ctx: &Ctx, mut req: ArtificialRequest) -> Result<OpOutput> {
     let t0 = std::time::Instant::now();
+    let mut extra_arts = Vec::new();
     if req.selection.is_all() && !req.include_magnitude_errors {
         let l = ctx.store().load(&req.source.artifact_id, "/source/artifact_id", &["source"])?;
         if let Some(rs) = RecipeSource::try_load(&l)? {
             let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            return Ok(artificial_from_recipe(
+            let resolved_psf = match req.psf.take() {
+                Some(spec) => Some(resolve_psf_spec(ctx, spec, rs.geometry.pixel_scale_arcsec, true, "/psf", &mut extra_arts)?.0),
+                None => None,
+            };
+            let psf_tuple = resolved_psf.as_ref().map(|(id, k, m)| (id.as_str(), k, m));
+            let mut out = artificial_from_recipe(
                 ctx,
                 &rs,
                 &req.source.artifact_id,
@@ -549,8 +559,8 @@ pub fn artificial(ctx: &Ctx, req: ArtificialRequest) -> Result<OpOutput> {
                 &req.bandpass,
                 req.exposure_s,
                 req.sky_sb_mag_arcsec2,
-                None,
-                &req.psf,
+                psf_tuple,
+                &None,
                 None,
                 req.output_zpt,
                 req.boundary,
@@ -562,11 +572,18 @@ pub fn artificial(ctx: &Ctx, req: ArtificialRequest) -> Result<OpOutput> {
                 true,
                 false,
             )?
-            .output);
+            .output;
+            out.artifacts.extend(extra_arts);
+            return Ok(out);
         }
     }
     let s = load_source_with(ctx, &req.source.artifact_id, "/source/artifact_id", &SourceLoad::for_render(&req.bandpass, &req.selection))?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let resolved_psf = match req.psf.take() {
+        Some(spec) => Some(resolve_psf_spec(ctx, spec, s.geometry.pixel_scale_arcsec, true, "/psf", &mut extra_arts)?.0),
+        None => None,
+    };
+    let psf_tuple = resolved_psf.as_ref().map(|(id, k, m)| (id.as_str(), k, m));
     let band_mags = s.band_column(&req.bandpass, "/bandpass")?;
     let inst = req.instrument.build(ctx, "/instrument")?;
     if !inst.magnitude_system.eq_ignore_ascii_case(&s.magnitude_system) && s.magnitude_system != "unspecified" {
@@ -576,8 +593,8 @@ pub fn artificial(ctx: &Ctx, req: ArtificialRequest) -> Result<OpOutput> {
     let seed = ctx.seed()?;
     let counts = inst.mag_to_counts(band_mags, &req.bandpass, req.exposure_s)?;
     let units = SmoothUnits::Counts { instrument: &inst, exposure_s: req.exposure_s, zpt: req.output_zpt };
-    let r = render(ctx, &s, &req.source.artifact_id, &counts, &req.selection, req.histogram_convention, req.include_smooth.then_some(&units), &req.bandpass, &req.psf, req.boundary, req.convolution_method)?;
-    Ok(finish_artificial(
+    let r = render(ctx, &s, &req.source.artifact_id, &counts, &req.selection, req.histogram_convention, req.include_smooth.then_some(&units), &req.bandpass, psf_tuple, req.boundary, req.convolution_method)?;
+    let mut out = finish_artificial(
         ctx,
         r,
         load_ms,
@@ -595,7 +612,9 @@ pub fn artificial(ctx: &Ctx, req: ArtificialRequest) -> Result<OpOutput> {
         true,
         false,
     )?
-    .output)
+    .output;
+    out.artifacts.extend(extra_arts);
+    Ok(out)
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

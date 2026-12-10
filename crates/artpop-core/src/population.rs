@@ -203,6 +203,53 @@ pub fn sample_fraction(iso: &Isochrone, imf: &Imf, limit: Option<&MagLimit>, dis
     })
 }
 
+/// Exact IMF-weighted fraction of live stars strictly brighter than `limit`
+/// (unlike ArtPop's `sample_fraction`, excludes post-AGB/WD stars at `m > m_lim`
+/// that become fainter than the magnitude cutoff again). Returns `(brightest_mag, faintest_mag, frac_num_brighter)`.
+pub fn brighter_than_limit_stats(iso: &Isochrone, imf: &Imf, limit: &MagLimit, distance_pc: f64, extinction: &[f64]) -> Result<(f64, f64, f64)> {
+    let b = iso.filter_index(&limit.band).map_err(|e| e.at("/mag_limit/band"))?;
+    let shift = distance_modulus(distance_pc) + if limit.frame == CutoffFrame::Observed { extinction[b] } else { 0.0 };
+    let mags = &iso.mags[b];
+    let (min_m, max_m) = mags.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, c), &v| (a.min(v), c.max(v)));
+    let brightest = min_m + shift;
+    let faintest = max_m + shift;
+    if limit.magnitude <= brightest {
+        return Ok((brightest, faintest, 0.0));
+    }
+    if limit.magnitude >= faintest {
+        return Ok((brightest, faintest, 1.0));
+    }
+    let total_n = imf.number(iso.m_min(), iso.m_max());
+    if !(total_n > 0.0) {
+        return Ok((brightest, faintest, 0.0));
+    }
+    let cutoff = limit.magnitude - shift;
+    let mut bright_n = 0.0;
+    for i in 0..iso.len().saturating_sub(1) {
+        let m0 = iso.initial_mass[i];
+        let m1 = iso.initial_mass[i + 1];
+        if !(m1 > m0) {
+            continue;
+        }
+        let y0 = mags[i];
+        let y1 = mags[i + 1];
+        let b0 = y0 <= cutoff;
+        let b1 = y1 <= cutoff;
+        if b0 && b1 {
+            bright_n += imf.number(m0, m1);
+        } else if b0 != b1 {
+            let t = ((cutoff - y0) / (y1 - y0)).clamp(0.0, 1.0);
+            let mx = m0 + t * (m1 - m0);
+            if b0 && mx > m0 {
+                bright_n += imf.number(m0, mx);
+            } else if b1 && m1 > mx {
+                bright_n += imf.number(mx, m1);
+            }
+        }
+    }
+    Ok((brightest, faintest, (bright_n / total_n).clamp(0.0, 1.0)))
+}
+
 /// Build one simple stellar population; masses draw from the block streams
 /// `("population.mass", key, ...)` of `seed`.
 pub fn build(spec: &BuildSpec, seed: Seed, key: &str) -> Result<Population> {

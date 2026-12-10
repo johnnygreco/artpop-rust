@@ -623,3 +623,152 @@ fn simulate_run_rgb_only_optional_clean_fits_grid_smooth_light_and_stale_lock() 
     }
     assert!(!lock_path.exists());
 }
+
+#[test]
+fn spiral_model_inline_pop_inline_psf_fits_wcs_numeric_version_and_zero_artifact_retain() {
+    let e = Env::new("spiral-wcs-inline");
+    let iso = e.fixture_isochrone();
+
+    // 1. Native `kind: "spiral"` spatial model + inline `population` in `source.build` + `smooth_light: true`
+    //    + inline analytic PSF in `observe.artificial` + 3-element `scales` in N-band `image.rgb`
+    //    + calibrated FITS header `PIXSCALE` + synthetic TAN WCS!
+    let src_env = e.ok(
+        "source.build",
+        json!({
+            "population": {
+                "isochrone": { "artifact_id": iso },
+                "normalization": { "kind": "current_mass", "value": 5e6, "unit": "Msun" },
+                "distance": { "value": 8, "unit": "Mpc" },
+                "mag_limit": { "magnitude": 27.5, "band": "LSST_i" }
+            },
+            "spatial_model": {
+                "kind": "spiral",
+                "scale_radius": { "value": 450, "unit": "pc" },
+                "arms": 2,
+                "pitch_deg": 18.0,
+                "arm_contrast": 0.8,
+                "clumpiness": 0.5,
+                "ellipticity": 0.25,
+                "theta": { "value": 30, "unit": "deg" }
+            },
+            "geometry": { "width": 101, "height": 101, "pixel_scale_arcsec": 0.2 },
+            "smooth_light": true,
+            "execution": seed("000000000000d101")
+        }),
+    );
+    let src = id(&src_env, "source_artifact_id");
+    assert!(src_env["result"]["population_artifact_id"].as_str().unwrap().starts_with("sha256:"));
+
+    // `observe.artificial` accepts inline analytic PSF directly (matching `simulate.run`).
+    let mut obs_ids = Vec::new();
+    for (i, bp) in ["LSST_g", "LSST_r", "LSST_i"].iter().enumerate() {
+        let obs = e.ok(
+            "observe.artificial",
+            json!({
+                "source": src,
+                "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4.0 },
+                "bandpass": bp,
+                "exposure_s": 900.0,
+                "sky_sb_mag_arcsec2": 21.0,
+                "psf": { "kind": "moffat", "fwhm": { "value": 0.65, "unit": "arcsec" }, "width": 21, "height": 21 },
+                "boundary": "fill",
+                "execution": seed(&format!("000000000000d20{i}"))
+            }),
+        );
+        assert_eq!(obs["result"]["smooth_components"][0]["profile"], "spiral");
+        obs_ids.push(id(&obs, "observation_artifact_id"));
+    }
+
+    // Export calibrated science FITS and verify `PIXSCALE` + synthetic TAN WCS cards.
+    let fits_path = e.path("spiral_i.fits");
+    e.ok("artifact.export", json!({ "artifact_id": obs_ids[2], "destination": fits_path, "format": "fits", "plane": "image", "overwrite": true }));
+    let fits_read = artpop_io::fits::read_image(std::path::Path::new(&fits_path), None, None).unwrap();
+    assert!(fits_read.cards.iter().any(|c| c.starts_with("PIXSCALE")), "missing PIXSCALE in {:?}", fits_read.cards);
+    assert!(fits_read.cards.iter().any(|c| c.starts_with("CTYPE1") && c.contains("RA---TAN")), "missing TAN WCS in {:?}", fits_read.cards);
+    assert!(fits_read.cards.iter().any(|c| c.starts_with("CDELT1")), "missing CDELT1 in {:?}", fits_read.cards);
+
+    // N-band `image.rgb` accepts 3-element `scales` when `bands.len() == 3`.
+    let rgb_path = e.path("spiral_scales.png");
+    let rgb = e.ok(
+        "image.rgb",
+        json!({
+            "bands": [
+                { "image": obs_ids[0], "bandpass": "LSST_g" },
+                { "image": obs_ids[1], "bandpass": "LSST_r" },
+                { "image": obs_ids[2], "bandpass": "LSST_i" }
+            ],
+            "preset": "galaxy",
+            "scales": [1.15, 1.0, 0.90],
+            "destination": rgb_path,
+            "overwrite": true
+        }),
+    );
+    assert!(std::path::Path::new(&rgb_path).is_file());
+    assert_eq!(rgb["result"]["diagnostics"]["auto_stretch_applied"], true);
+
+    // 2. `simulate.run` with `retain: []` + full `outputs.rgb` controls (`disable_white_balance`, `scales`, `neutral_shadows`)
+    //    persists ZERO artifacts on disk even with inline MIST!
+    let e_zero = Env::new("zero-disk-retain");
+    let iso_z = e_zero.fixture_isochrone();
+    let before_count = std::fs::read_dir(e_zero.dir.join("artifacts/objects")).unwrap().count();
+    let out_z = e_zero.path("zero-out");
+    let sim_z = e_zero.ok(
+        "simulate.run",
+        json!({
+            "population": {
+                "isochrone": { "artifact_id": iso_z },
+                "normalization": { "kind": "count", "value": 4000 },
+                "distance": { "value": 3, "unit": "Mpc" }
+            },
+            "source": {
+                "spatial_model": { "kind": "spiral", "scale_radius": { "value": 80, "unit": "pc" }, "arms": 2, "clumpiness": 0.4 },
+                "geometry": { "width": 65, "height": 65, "pixel_scale_arcsec": 0.2 }
+            },
+            "psf": { "kind": "gaussian", "fwhm": { "value": 0.6, "unit": "arcsec" }, "width": 15, "height": 15 },
+            "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4.0 },
+            "observations": [
+                { "bandpass": "LSST_g", "exposure_s": 600, "sky_sb_mag_arcsec2": 22.0 },
+                { "bandpass": "LSST_r", "exposure_s": 600, "sky_sb_mag_arcsec2": 21.0 },
+                { "bandpass": "LSST_i", "exposure_s": 600, "sky_sb_mag_arcsec2": 20.4 }
+            ],
+            "render": { "kind": "artificial", "boundary": "fill" },
+            "outputs": {
+                "directory": out_z,
+                "retain": [],
+                "rgb": {
+                    "filename": "zero_art.png",
+                    "preset": "galaxy",
+                    "disable_white_balance": true,
+                    "scales": [1.05, 1.0, 0.95],
+                    "neutral_shadows": 0.12,
+                    "desaturate_cores": 0.9
+                }
+            },
+            "execution": seed("000000000000d301")
+        }),
+    );
+    let after_count = std::fs::read_dir(e_zero.dir.join("artifacts/objects")).unwrap().count();
+    assert_eq!(before_count, after_count, "retain: [] must write zero new artifacts to disk");
+    assert_eq!(sim_z["result"]["stages"]["rgb"]["diagnostics"]["white_balance_applied"], true);
+    assert!(std::path::Path::new(&out_z).join("zero_art.png").is_file());
+
+    // 3. `population.sample-fraction` reports `brightest_apparent_mag` & `frac_num_brighter_than_limit`
+    //    and `system.estimate` works on `simulate.run` + numeric MIST `version: 1.2` deserializes cleanly.
+    let sf = e.ok(
+        "population.sample-fraction",
+        json!({
+            "isochrone": { "artifact_id": iso },
+            "mag_limit": { "magnitude": 27.0, "band": "LSST_i" },
+            "distance": { "value": 5, "unit": "Mpc" }
+        }),
+    );
+    assert!(sf["result"]["brightest_apparent_mag"].as_f64().unwrap().is_finite());
+    assert!(sf["result"]["frac_num_brighter_than_limit"].as_f64().unwrap() <= sf["result"]["sample_fraction"]["frac_num_sampled"].as_f64().unwrap() + 1e-12);
+
+    let est = e.ok("system.estimate", json!({ "operation": "simulate.run", "request": artpop_service::ops::system::example("simulate.run") }));
+    assert_eq!(est["result"]["image_pixels"], 801 * 801);
+    assert_eq!(est["result"]["num_bands"], 3);
+
+    let v_num = e.ok("system.validate", json!({ "operation": "data.fetch", "request": { "photometric_system": "LSST", "version": 1.2 } }));
+    assert_eq!(v_num["result"]["resolved_request"]["version"], "1.2");
+}

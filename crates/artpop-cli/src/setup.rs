@@ -634,7 +634,7 @@ where
     if mcp_modified {
         next_steps.push("For MCP tools in future sessions, restart or reload your AI client (CLI works right away).".into());
     }
-    next_steps.push("Fast MIST optical grid (~85 MB, ~15 s): artpop-rust data fetch --set photometric_system=LSST --set version='\"1.2\"'".into());
+    next_steps.push("Fast MIST optical grid (~85 MB, ~15 s): artpop-rust data fetch --set photometric_system=LSST --set version=1.2".into());
     next_steps.push("One-shot RGB PNG (no FITS clutter): pass `outputs.rgb` in `simulate.run` or run `artpop-rust rgb out.png ...`".into());
 
     Ok(json!({

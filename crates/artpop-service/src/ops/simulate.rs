@@ -7,22 +7,21 @@
 //! concurrently, and support `outputs.retain` to optionally skip persisting
 //! intermediate artifacts when only final products/exports are needed.
 
-use crate::codec::image_member_owned;
 use crate::ops::Timings;
 use crate::ops::artifact::{export_fits_slice_in_memory, stream_recipe_population_csv, write_atomic};
-use crate::ops::image::{RgbPreset, SmoothUnits, load_psf, render_smooth_components, resolve_rgb_preset};
+use crate::ops::image::{RgbPreset, SmoothUnits, render_smooth_components, resolve_rgb_preset};
 use crate::ops::imager::InstrumentSpec;
-use crate::ops::population::{BuildRequest as PopulationRequest, MagFrame, build_recipe_population, put_recipe_population};
-use crate::ops::psf::BuildRequest as PsfRequest;
+use crate::ops::population::{BuildRequest as PopulationRequest, MagFrame, build_recipe_population_opt, put_recipe_population};
+pub use crate::ops::psf::PsfSpec;
+use crate::ops::psf::resolve_psf_spec;
 use crate::ops::source::{SpatialModelSpec, build_recipe_source, recipe_source_summary};
 use crate::store::{AffineTransform, Bundle, Member};
-use crate::types::{ArtifactInput, Geometry};
+use crate::types::Geometry;
 use crate::{Ctx, OpOutput};
 use artpop_core::convolve::{self, Boundary, Method};
 use artpop_core::error::{Error, Result};
 use artpop_core::image::{Image, InvalidPolicy};
 use artpop_core::imager;
-use artpop_core::psf::{KernelOptions, Profile, kernel};
 use artpop_core::spatial::OutsidePolicy;
 use artpop_io::preview::{Colormap, DisplayOptions, Origin, Stretch};
 use rayon::prelude::*;
@@ -54,27 +53,6 @@ pub struct SourceSpec {
     /// Optional foreground/field stars injected directly on top of the simulated source before PSF convolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_stars: Option<crate::ops::source::InlineStarsInput>,
-}
-
-/// An inline analytic PSF build request OR an existing imported PSF artifact (`"sha256:..."` or `{"artifact_id": "..."}`).
-/// Custom `Deserialize` branches on string / `artifact_id` so invalid fields keep exact JSON paths.
-#[derive(Debug, Serialize, JsonSchema)]
-#[serde(untagged)]
-pub enum PsfSpec {
-    Artifact(ArtifactInput),
-    Build(PsfRequest),
-}
-
-impl<'de> Deserialize<'de> for PsfSpec {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let v = Value::deserialize(deserializer)?;
-        let is_artifact = v.is_string() || v.as_object().is_some_and(|m| m.contains_key("artifact_id"));
-        if is_artifact {
-            ArtifactInput::deserialize(v).map(PsfSpec::Artifact).map_err(serde::de::Error::custom)
-        } else {
-            PsfRequest::deserialize(v).map(PsfSpec::Build).map_err(serde::de::Error::custom)
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -126,6 +104,7 @@ pub enum ExportKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RetainKind {
+    Isochrone,
     Population,
     Source,
     Psf,
@@ -177,6 +156,45 @@ pub struct SimulateRgbSpec {
     /// Optional explicit `auto_stretch` override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_stretch: Option<bool>,
+    /// Optional per-band multiplicative flux scales (matching `bands` or `observations` order).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scales: Option<Vec<f64>>,
+    /// Optional white-balance override (`stars`, `region`, `percentile`, or omit/null to keep preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_balance: Option<artpop_io::preview::WhiteBalance>,
+    /// Set `true` to disable white balancing from the preset.
+    #[serde(default)]
+    pub disable_white_balance: bool,
+    /// Optional full-frame block sky subtraction override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sky: Option<bool>,
+    /// Optional black-point offset in units of luminance sky sigma.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub black_sigma: Option<f64>,
+    /// Optional chroma-only PSF matching override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psf_match_chroma: Option<bool>,
+    /// Optional diffuse-light HDR smoothing scale (output pixels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_diffuse_scale: Option<f64>,
+    /// Optional soft highlight roll-off knee in `(0, 1)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_highlight_rolloff: Option<f64>,
+    /// Optional chroma-only Gaussian smoothing sigma (output pixels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_sigma: Option<f64>,
+    /// Optional display gamma (`> 1` brightens midtones).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma: Option<f64>,
+    /// Optional shadow neutralization threshold in `(0, 1)` (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_shadows: Option<f64>,
+    /// Optional bright star-core desaturation threshold in `(0, 1)` (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desaturate_cores: Option<f64>,
+    /// Optional bright-star halo taming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tame_halos: Option<artpop_io::preview::HaloTaming>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
@@ -219,78 +237,6 @@ pub struct RunRequest {
     pub render: RenderSpec,
     #[serde(default)]
     pub outputs: OutputsSpec,
-}
-
-fn resolve_psf_spec(
-    ctx: &Ctx,
-    spec: PsfSpec,
-    default_pixel_scale: Option<f64>,
-    retain_psf: bool,
-    pointer: &str,
-    artifacts: &mut Vec<crate::store::ArtifactRef>,
-) -> Result<((String, Image, Value), Value)> {
-    match spec {
-        PsfSpec::Artifact(a) => {
-            let (k, meta) = load_psf(ctx, &a.artifact_id, &format!("{pointer}/artifact_id"))?;
-            if let (Some(psf_ps), Some(geom_ps)) = (meta.get("pixel_scale_arcsec").and_then(Value::as_f64), default_pixel_scale)
-                && psf_ps > 0.0
-                && geom_ps > 0.0
-                && ((psf_ps - geom_ps).abs() / geom_ps) > 0.02
-            {
-                ctx.warn(
-                    "PSF_PIXEL_SCALE_MISMATCH",
-                    format!(
-                        "PSF {} pixel scale ({psf_ps:.5}\"/px) differs from source geometry ({geom_ps:.5}\"/px); use psf.transform (bin_factor) if this is an oversampled kernel.",
-                        a.artifact_id
-                    ),
-                );
-            }
-            let stage = json!({ "psf_artifact_id": a.artifact_id, "width": k.width, "height": k.height, "kind": meta.get("kind") });
-            Ok(((a.artifact_id, k, meta), stage))
-        }
-        PsfSpec::Build(mut p) => {
-            if p.pixel_scale_arcsec.is_none() {
-                p.pixel_scale_arcsec = default_pixel_scale;
-            }
-            let fwhm_pix = crate::units::fwhm_pixels(&p.fwhm, p.pixel_scale_arcsec, &format!("{pointer}/fwhm"))?;
-            let profile = match p.kind {
-                crate::ops::psf::PsfKind::Gaussian => Profile::gaussian_from_fwhm(fwhm_pix),
-                crate::ops::psf::PsfKind::Moffat => Profile::moffat_from_fwhm(fwhm_pix, p.alpha),
-            };
-            if p.width as u64 * p.height as u64 > 25_000_000 {
-                return Err(Error::new(artpop_core::ErrorCode::ResourceLimit, "PSF kernel is too large.").at(&format!("{pointer}/width")));
-            }
-            let opts = KernelOptions { mode: p.mode, factor: p.factor, rel_tol: p.integration_rel_tol, ..Default::default() };
-            let (k, info) = kernel(&profile, p.width, p.height, &opts).map_err(|e| e.under(pointer))?;
-            let (cx, cy) = (p.width / 2, p.height / 2);
-            let meta = json!({
-                "profile": profile,
-                "kind": p.kind,
-                "fwhm_pixels": fwhm_pix,
-                "pixel_scale_arcsec": p.pixel_scale_arcsec,
-                "mode": p.mode,
-                "factor": p.factor,
-                "width": p.width,
-                "height": p.height,
-                "origin": [cx, cy],
-                "normalized": true,
-                "prenormalization_sum": info.prenormalization_sum,
-                "evaluations": info.evaluations,
-            });
-            let peak = k.get(cx, cy);
-            let sum = k.sum();
-            let pid = if retain_psf {
-                let r = ctx.put("psf", meta.clone(), vec![image_member_owned("kernel", k.clone(), "fraction")], vec![]).map_err(|e| e.under(pointer))?;
-                let id = r.artifact_id.clone();
-                artifacts.push(r);
-                id
-            } else {
-                "ephemeral-psf".into()
-            };
-            let stage = json!({ "psf_artifact_id": pid, "fwhm_pixels": fwhm_pix, "profile": profile, "prenormalization_sum": info.prenormalization_sum, "peak": peak, "sum": sum });
-            Ok(((pid, k, meta), stage))
-        }
-    }
 }
 
 pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
@@ -508,8 +454,11 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     let mut stages = serde_json::Map::new();
 
     // 1. Population (O(1)-RAM streaming build, ~50 KB self-contained recipe).
-    let (rp, iso_id, iso_ref) = build_recipe_population(ctx, &req.population, "component-0").map_err(|e| e.under("/population"))?;
-    if let Some(i) = iso_ref {
+    let persist_iso = retains(RetainKind::Isochrone) || retains(RetainKind::Population) || retains(RetainKind::Source);
+    let (rp, iso_id, iso_ref) = build_recipe_population_opt(ctx, &req.population, "component-0", persist_iso).map_err(|e| e.under("/population"))?;
+    if retains(RetainKind::Isochrone)
+        && let Some(i) = iso_ref
+    {
         artifacts.push(i);
     }
     let pop_ref = if retains(RetainKind::Population) || retains(RetainKind::Source) {
@@ -1032,19 +981,59 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         if let Some(hdr) = rgb_spec.hdr_diffuse_strength {
             adv.hdr_diffuse_strength = if hdr > 0.0 { Some(hdr) } else { None };
         }
+        if let Some(hs) = rgb_spec.hdr_diffuse_scale {
+            adv.hdr_diffuse_scale = Some(hs);
+        }
+        if let Some(hr) = rgb_spec.hdr_highlight_rolloff {
+            adv.hdr_highlight_rolloff = if hr > 0.0 { Some(hr) } else { None };
+        }
         if let Some(auto_s) = rgb_spec.auto_stretch {
             adv.auto_stretch = auto_s;
         } else if rgb_spec.stretch.is_some() {
             adv.auto_stretch = false;
         }
+        if let Some(ask) = rgb_spec.auto_sky {
+            adv.auto_sky = ask;
+        }
+        if let Some(bs) = rgb_spec.black_sigma {
+            adv.black_sigma = Some(bs);
+        }
+        if let Some(pm) = rgb_spec.psf_match_chroma {
+            adv.psf_match_chroma = pm;
+        }
+        if rgb_spec.disable_white_balance {
+            adv.white_balance = None;
+        } else if let Some(ref wb) = rgb_spec.white_balance {
+            adv.white_balance = Some(wb.clone());
+        }
+        if let Some(cs) = rgb_spec.chroma_sigma {
+            adv.chroma_sigma = if cs > 0.0 { Some(cs) } else { None };
+        }
+        if let Some(gm) = rgb_spec.gamma {
+            adv.gamma = Some(gm);
+        }
+        if let Some(ns) = rgb_spec.neutral_shadows {
+            adv.neutral_shadows = if ns > 0.0 { Some(ns) } else { None };
+        }
+        if let Some(dc) = rgb_spec.desaturate_cores {
+            adv.desaturate_cores = if dc > 0.0 { Some(dc) } else { None };
+        }
+        if let Some(ref th) = rgb_spec.tame_halos {
+            adv.tame_halos = Some(th.clone());
+        }
+        if let Some(ref sc) = rgb_spec.scales
+            && sc.len() != indices.len()
+        {
+            return Err(Error::invalid("/outputs/rgb/scales", format!("outputs.rgb.scales length ({}) must match band count ({}).", sc.len(), indices.len())));
+        }
         let mut band_names = Vec::with_capacity(indices.len());
         let mut band_inputs = Vec::with_capacity(indices.len());
-        for &idx in indices {
+        for (bi, &idx) in indices.iter().enumerate() {
             let (bp, img) = rgb_planes[idx].as_ref().unwrap();
             band_names.push(bp.clone());
             band_inputs.push(artpop_io::preview::BandInput {
                 image: img,
-                scale: 1.0,
+                scale: rgb_spec.scales.as_ref().map_or(1.0, |sc| sc[bi]),
                 wavelength_um: artpop_io::preview::filter_wavelength_um(bp),
                 hue_deg: None,
             });

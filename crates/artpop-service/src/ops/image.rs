@@ -379,6 +379,7 @@ pub fn render_smooth_components(store: &crate::store::Store, smooth: &[crate::co
             SmoothProfile::Plummer { .. } => "plummer",
             SmoothProfile::King { .. } => "king",
             SmoothProfile::Constant => "constant",
+            SmoothProfile::Spiral { .. } => "spiral",
             SmoothProfile::Grid { .. } => "grid",
         };
         diag.push(json!({ "component_id": c.component_id, "profile": profile_name, "total_mag": m, "surface_brightness_mag_arcsec2": sb, "amplitude": amp, "intrinsic_total": intrinsic, "captured_in_frame": captured }));
@@ -936,8 +937,8 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
             if bands.len() < 2 {
                 return Err(Error::invalid("/bands", "bands must contain at least 2 entries."));
             }
-            if req.scales != [1.0, 1.0, 1.0] {
-                return Err(Error::invalid("/scales", "In N-band mode, set per-band `scale` inside `bands` rather than 3-element `scales`."));
+            if req.scales != [1.0, 1.0, 1.0] && bands.len() != 3 {
+                return Err(Error::invalid("/scales", "In N-band mode with != 3 bands, set per-band `scale` inside `bands` rather than 3-element `scales`."));
             }
             let mut loaded = Vec::with_capacity(bands.len());
             let mut scales = Vec::with_capacity(bands.len());
@@ -947,7 +948,8 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
             for (i, b) in bands.iter().enumerate() {
                 let im = load_image_ref(ctx, &b.image, &format!("/bands/{i}/image"))?;
                 wls.push(infer_wavelength_um(b.wavelength_um, b.bandpass.as_deref(), &im.meta));
-                scales.push(b.scale);
+                let mult = if bands.len() == 3 { req.scales[i] } else { 1.0 };
+                scales.push(b.scale * mult);
                 hues.push(b.hue_deg);
                 inputs.push(b.image.artifact_id.clone());
                 loaded.push(im);

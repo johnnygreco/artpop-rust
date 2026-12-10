@@ -597,6 +597,14 @@ fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
     assert!(rgb_png.is_file());
     assert_eq!(&std::fs::read(&rgb_png).unwrap()[1..4], b"PNG");
 
+    let dry_clean = Command::new(BIN)
+        .args(["--artifact-dir", art_dir.to_str().unwrap(), "clean", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry_clean.status.success());
+    let dry_val: Value = serde_json::from_slice(&dry_clean.stdout).unwrap();
+    assert!(dry_val["by_kind"]["observation"]["count"].as_u64().unwrap() >= 3, "{dry_val}");
+
     let clean_out = Command::new(BIN)
         .args(["--artifact-dir", art_dir.to_str().unwrap(), "clean"])
         .output()
@@ -605,4 +613,14 @@ fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
     let clean_val: Value = serde_json::from_slice(&clean_out.stdout).unwrap();
     assert!(clean_val["removed_entries"].as_u64().unwrap() >= 3);
     assert!(clean_val["reclaimed_bytes"].as_u64().unwrap() > 0);
+    assert!(clean_val["by_kind"].is_object());
+
+    // `data list --format text` prints a readable summary rather than a 140-char truncated JSON array.
+    let dl_txt = Command::new(BIN)
+        .args(["--data-dir", d.0.join("empty-data").to_str().unwrap(), "data", "list", "--format", "text"])
+        .output()
+        .unwrap();
+    assert!(dl_txt.status.success());
+    let dl_str = String::from_utf8(dl_txt.stdout).unwrap();
+    assert!(dl_str.contains("remote grids") && !dl_str.contains("…"), "{dl_str}");
 }

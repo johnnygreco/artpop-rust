@@ -25,6 +25,22 @@ fn zero_deg() -> Quantity {
     Quantity::new(0.0, "deg")
 }
 
+fn two_arms() -> usize {
+    2
+}
+fn pitch18() -> f64 {
+    18.0
+}
+fn contrast075() -> f64 {
+    0.75
+}
+fn taper015() -> f64 {
+    0.15
+}
+fn six() -> f64 {
+    6.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpatialModelSpec {
@@ -57,6 +73,36 @@ pub enum SpatialModelSpec {
         /// Counterclockwise from +x.
         #[serde(default = "zero_deg")]
         theta: Quantity,
+    },
+    /// Exponential logarithmic-spiral disk (physical length or angle for `scale_radius`; supports both discrete sampling and smooth unresolved light).
+    Spiral {
+        scale_radius: Quantity,
+        /// Number of spiral arms (default `2`).
+        #[serde(default = "two_arms")]
+        arms: usize,
+        /// Pitch angle in degrees in `(2, 60]` (smaller = tighter wound; default `18`).
+        #[serde(default = "pitch18")]
+        pitch_deg: f64,
+        /// Arm-to-interarm contrast in `[0, 1]` (default `0.75`).
+        #[serde(default = "contrast075")]
+        arm_contrast: f64,
+        /// Disk inclination ellipticity `1 - b/a` in `[0, 1)` (default `0`).
+        #[serde(default)]
+        ellipticity: f64,
+        /// Position angle counterclockwise from +x (default `0 deg`).
+        #[serde(default = "zero_deg")]
+        theta: Quantity,
+        /// Inner bulge cutout suppression radius in units of `scale_radius` (default `0.15`; `0` disables).
+        #[serde(default = "taper015")]
+        inner_taper: f64,
+        /// Deterministic star-forming clump modulation along arms (`0` = smooth, `0.3–1.0` = clumpy knots; default `0`).
+        #[serde(default)]
+        clumpiness: f64,
+        /// Truncation radius in units of `scale_radius` (default `6.0`).
+        #[serde(default = "six")]
+        num_scale_radii: f64,
+        #[serde(default = "cdf")]
+        sampler: CategoricalMethod,
     },
     /// Uniform over the frame.
     Uniform,
@@ -189,6 +235,26 @@ impl JsonSchema for InlineStarsInput {
     }
 }
 
+/// Either an existing population artifact (`"sha256:..."` or `{"artifact_id": "..."}`) OR an inline `population.build` spec.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PopulationInput {
+    Artifact(ArtifactInput),
+    Build(Box<PopBuild>),
+}
+
+impl<'de> Deserialize<'de> for PopulationInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let v = Value::deserialize(deserializer)?;
+        let is_artifact = v.is_string() || v.as_object().is_some_and(|m| m.contains_key("artifact_id"));
+        if is_artifact {
+            ArtifactInput::deserialize(v).map(PopulationInput::Artifact).map_err(serde::de::Error::custom)
+        } else {
+            PopBuild::deserialize(v).map(|b| PopulationInput::Build(Box::new(b))).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BuildRequest {
@@ -198,9 +264,9 @@ pub struct BuildRequest {
     /// Small inline star list (`[{"x": 100.0, "y": 100.0, "mags": {"F062": 12.0}}]` or `{"stars": [...]}`), ideal for injecting bright foreground stars without a CSV file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_stars: Option<InlineStarsInput>,
-    /// A population to place with `spatial_model`.
+    /// A population artifact OR inline `population.build` specification to place with `spatial_model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub population: Option<ArtifactInput>,
+    pub population: Option<PopulationInput>,
     /// Build the population from a constant surface brightness (uniform positions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uniform_surface_brightness: Option<UniformSurfaceBrightness>,
@@ -282,18 +348,31 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
     // Fast compact recipe path: keep population and source as tiny (~50 KB)
     // self-contained recipes unless we are combining with pre-existing
     // materialized positions or a legacy materialized population.
-    let maybe_recipe_pop: Option<(crate::recipe::RecipePopulation, String)> = if let Some(p) = &req.population {
-        let l = ctx.store().load(&p.artifact_id, "/population/artifact_id", &["population"])?;
-        crate::recipe::RecipePopulation::try_load(&l)?.map(|rp| (rp, p.artifact_id.clone()))
-    } else {
-        let u = req.uniform_surface_brightness.as_ref().unwrap();
-        let (rp, r, iso_ref) = uniform_recipe_population(ctx, u, &req.geometry)?;
-        if let Some(i) = iso_ref {
-            out.artifacts.push(i);
+    let maybe_recipe_pop: Option<(crate::recipe::RecipePopulation, String)> = match &req.population {
+        Some(PopulationInput::Artifact(p)) => {
+            let l = ctx.store().load(&p.artifact_id, "/population/artifact_id", &["population"])?;
+            crate::recipe::RecipePopulation::try_load(&l)?.map(|rp| (rp, p.artifact_id.clone()))
         }
-        let id = r.artifact_id.clone();
-        out.artifacts.push(r);
-        Some((rp, id))
+        Some(PopulationInput::Build(pop_req)) => {
+            let (rp, iso_id, iso_ref) = crate::ops::population::build_recipe_population(ctx, pop_req, "component-0").map_err(|e| e.under("/population"))?;
+            if let Some(i) = iso_ref {
+                out.artifacts.push(i);
+            }
+            let r = crate::ops::population::put_recipe_population(ctx, &rp, vec![iso_id]).map_err(|e| e.under("/population"))?;
+            let id = r.artifact_id.clone();
+            out.artifacts.push(r);
+            Some((rp, id))
+        }
+        None => {
+            let u = req.uniform_surface_brightness.as_ref().unwrap();
+            let (rp, r, iso_ref) = uniform_recipe_population(ctx, u, &req.geometry)?;
+            if let Some(i) = iso_ref {
+                out.artifacts.push(i);
+            }
+            let id = r.artifact_id.clone();
+            out.artifacts.push(r);
+            Some((rp, id))
+        }
     };
     if let Some((rp, pop_id)) = maybe_recipe_pop
         && !matches!(model, SpatialModelSpec::Positions { .. })
@@ -325,17 +404,28 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
         return Ok(out.with(r));
     }
 
-    let (population, pop_id) = if let Some(p) = &req.population {
-        (load_population(ctx, &p.artifact_id, "/population/artifact_id")?, p.artifact_id.clone())
-    } else {
-        let u = req.uniform_surface_brightness.as_ref().unwrap();
-        let (p, r, iso_ref) = uniform_population(ctx, u, &req.geometry)?;
-        if let Some(i) = iso_ref {
-            out.artifacts.push(i);
+    let (population, pop_id) = match &req.population {
+        Some(PopulationInput::Artifact(p)) => (load_population(ctx, &p.artifact_id, "/population/artifact_id")?, p.artifact_id.clone()),
+        Some(PopulationInput::Build(pop_req)) => {
+            let (p, iso_id, iso_ref) = build_population(ctx, pop_req, "component-0").map_err(|e| e.under("/population"))?;
+            if let Some(i) = iso_ref {
+                out.artifacts.push(i);
+            }
+            let r = put_population_ref(ctx, &p, vec![iso_id])?;
+            let id = r.artifact_id.clone();
+            out.artifacts.push(r);
+            (p, id)
         }
-        let id = r.artifact_id.clone();
-        out.artifacts.push(r);
-        (p, id)
+        None => {
+            let u = req.uniform_surface_brightness.as_ref().unwrap();
+            let (p, r, iso_ref) = uniform_population(ctx, u, &req.geometry)?;
+            if let Some(i) = iso_ref {
+                out.artifacts.push(i);
+            }
+            let id = r.artifact_id.clone();
+            out.artifacts.push(r);
+            (p, id)
+        }
     };
     timings.lap("load_population");
     let s = population_source(ctx, &population, &pop_id, &model, &req)?;
@@ -528,6 +618,78 @@ pub fn build_spatial_recipe(
                     "core_radius_pixels": rc_pix,
                     "tidal_radius_pixels": rt_pix,
                     "ellipticity": ellipticity,
+                }),
+            )
+        }
+        SpatialModelSpec::Spiral { scale_radius, arms, pitch_deg, arm_contrast, ellipticity, theta, inner_taper, clumpiness, num_scale_radii, sampler } => {
+            let ps = g.pixel_scale("/geometry")?;
+            let r_arcsec = radius_arcsec(scale_radius, distance_pc, "/spatial_model/scale_radius")?;
+            let r_pix = r_arcsec / ps;
+            let theta_rad = crate::units::angle_rad(theta, "/spatial_model/theta")?;
+            check_center(shape_center, g)?;
+            if !(*num_scale_radii > 0.0 && num_scale_radii.is_finite()) {
+                return Err(Error::invalid("/spatial_model/num_scale_radii", "num_scale_radii must be positive and finite."));
+            }
+            let half = (r_pix * *num_scale_radii).ceil() as usize;
+            let side = half.saturating_mul(2).saturating_add(1).max(3);
+            spatial::checked_pixels(side, side, ctx.exec.max_grid_pixels)?;
+            let c = (side / 2) as f64;
+            let grid_model = Model::Spiral {
+                x0: c,
+                y0: c,
+                amplitude: 1.0,
+                scale_radius: r_pix,
+                arms: *arms,
+                pitch_deg: *pitch_deg,
+                arm_contrast: *arm_contrast,
+                ellip: *ellipticity,
+                theta: theta_rad,
+                inner_taper: *inner_taper,
+                clumpiness: *clumpiness,
+            };
+            grid_model.validate("/spatial_model", 0)?;
+            let wg = spatial::WeightGrid::from_model(&grid_model, side, side, ctx.exec.max_grid_pixels)?;
+            let total_weight = wg.total;
+            let shape = Model::Spiral {
+                x0: shape_center.0,
+                y0: shape_center.1,
+                amplitude: 1.0,
+                scale_radius: r_pix,
+                arms: *arms,
+                pitch_deg: *pitch_deg,
+                arm_contrast: *arm_contrast,
+                ellip: *ellipticity,
+                theta: theta_rad,
+                inner_taper: *inner_taper,
+                clumpiness: *clumpiness,
+            };
+            let rec = crate::recipe::PositionsRecipe::Grid {
+                seed_hex,
+                stage: stage.into(),
+                keys: keys_owned,
+                count: n,
+                grid_width: wg.width,
+                grid_height: wg.height,
+                sampler: *sampler,
+                offset: [dx, dy],
+                outside,
+            };
+            (
+                Some(rec),
+                Some(wg),
+                Some(SmoothProfile::Spiral { scale_radius_arcsec: r_arcsec, total_weight }),
+                Some(shape),
+                json!({
+                    "kind": "spiral",
+                    "scale_radius_arcsec": r_arcsec,
+                    "scale_radius_pixels": r_pix,
+                    "arms": arms,
+                    "pitch_deg": pitch_deg,
+                    "arm_contrast": arm_contrast,
+                    "ellipticity": ellipticity,
+                    "clumpiness": clumpiness,
+                    "grid_side": side,
+                    "sampler": sampler,
                 }),
             )
         }
@@ -979,6 +1141,67 @@ pub fn sample_spatial(
                 }),
             )
         }
+        SpatialModelSpec::Spiral { scale_radius, arms, pitch_deg, arm_contrast, ellipticity, theta, inner_taper, clumpiness, num_scale_radii, sampler } => {
+            let ps = g.pixel_scale("/geometry")?;
+            let r_arcsec = radius_arcsec(scale_radius, distance_pc, "/spatial_model/scale_radius")?;
+            let r_pix = r_arcsec / ps;
+            let theta_rad = crate::units::angle_rad(theta, "/spatial_model/theta")?;
+            check_center(shape_center, g)?;
+            if !(*num_scale_radii > 0.0 && num_scale_radii.is_finite()) {
+                return Err(Error::invalid("/spatial_model/num_scale_radii", "num_scale_radii must be positive and finite."));
+            }
+            let half = (r_pix * *num_scale_radii).ceil() as usize;
+            let side = half.saturating_mul(2).saturating_add(1).max(3);
+            spatial::checked_pixels(side, side, ctx.exec.max_grid_pixels)?;
+            let c = (side / 2) as f64;
+            let grid_model = Model::Spiral {
+                x0: c,
+                y0: c,
+                amplitude: 1.0,
+                scale_radius: r_pix,
+                arms: *arms,
+                pitch_deg: *pitch_deg,
+                arm_contrast: *arm_contrast,
+                ellip: *ellipticity,
+                theta: theta_rad,
+                inner_taper: *inner_taper,
+                clumpiness: *clumpiness,
+            };
+            grid_model.validate("/spatial_model", 0)?;
+            let wg = spatial::WeightGrid::from_model(&grid_model, side, side, ctx.exec.max_grid_pixels)?;
+            let total_weight = wg.total;
+            let pos = if n > 0 { spatial::sample_grid(&wg, *sampler, n, (g.width, g.height), (dx, dy), coords, req_outside, draws.unwrap())? } else { Positions::default() };
+            let shape = Model::Spiral {
+                x0: shape_center.0,
+                y0: shape_center.1,
+                amplitude: 1.0,
+                scale_radius: r_pix,
+                arms: *arms,
+                pitch_deg: *pitch_deg,
+                arm_contrast: *arm_contrast,
+                ellip: *ellipticity,
+                theta: theta_rad,
+                inner_taper: *inner_taper,
+                clumpiness: *clumpiness,
+            };
+            (
+                pos,
+                Some(SmoothProfile::Spiral { scale_radius_arcsec: r_arcsec, total_weight }),
+                Some(shape),
+                json!({
+                    "kind": "spiral",
+                    "scale_radius_arcsec": r_arcsec,
+                    "scale_radius_pixels": r_pix,
+                    "arms": arms,
+                    "pitch_deg": pitch_deg,
+                    "arm_contrast": arm_contrast,
+                    "ellipticity": ellipticity,
+                    "clumpiness": clumpiness,
+                    "grid_side": side,
+                    "sampler": sampler,
+                }),
+            )
+        }
         SpatialModelSpec::Uniform => {
             if dx != 0.0 || dy != 0.0 {
                 ctx.warn("OFFSET_IGNORED", "Offsets do not apply to a uniform distribution.");
@@ -1337,6 +1560,10 @@ pub fn smooth_amplitude(profile: &SmoothProfile, m_tot: f64, zpt: f64, ps: f64, 
             let area = spatial::king_effective_area(*core_radius_arcsec, *tidal_radius_arcsec, *ellip);
             (zpt - 2.5 * (flux / area).log10(), flux / area * ps * ps)
         }
+        SmoothProfile::Spiral { total_weight, .. } => {
+            let amp = flux / total_weight.max(1e-30);
+            (zpt - 2.5 * (amp / (ps * ps)).log10(), amp)
+        }
         SmoothProfile::Constant | SmoothProfile::Grid { .. } => {
             let amp = flux / frame_pixels;
             (zpt - 2.5 * (amp / (ps * ps)).log10(), amp)
@@ -1401,6 +1628,7 @@ pub fn amplitude(ctx: &Ctx, req: AmplitudeRequest) -> Result<OpOutput> {
         SmoothProfile::Sersic { .. } => ("mu_e", "amplitude at r_eff"),
         SmoothProfile::Plummer { .. } | SmoothProfile::King { .. } => ("mu_0", "central amplitude"),
         SmoothProfile::Constant => ("mu", "constant amplitude"),
+        SmoothProfile::Spiral { .. } => ("mu_0", "unit-normalized spiral disk amplitude"),
         SmoothProfile::Grid { .. } => ("mu_mean", "mean amplitude across grid"),
     };
     Ok(OpOutput::new(json!({ "profile": profile, "total_mag": m_tot, "zpt": req.zpt, "surface_brightness_name": sb_name, "surface_brightness_mag_arcsec2": sb, "amplitude_flux_per_pixel": amp, "amplitude_parameter": param })))
