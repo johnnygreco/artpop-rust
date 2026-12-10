@@ -274,13 +274,13 @@ pub enum SmoothUnits<'a> {
 }
 
 /// Add a source's smooth components in `band` to `image`; returns diagnostics.
-pub fn render_smooth(s: &SourceData, band: &str, components: Option<&[u32]>, units: &SmoothUnits, image: &mut Image) -> Result<Vec<Value>> {
-    render_smooth_components(&s.smooth, &s.geometry, band, components, units, image)
+pub fn render_smooth(store: &crate::store::Store, s: &SourceData, band: &str, components: Option<&[u32]>, units: &SmoothUnits, image: &mut Image) -> Result<Vec<Value>> {
+    render_smooth_components(store, &s.smooth, &s.geometry, band, components, units, image)
 }
 
 /// Add explicit smooth components in `band` to `image` (shared by materialized
 /// and recipe-backed sources).
-pub fn render_smooth_components(smooth: &[crate::codec::SmoothComponent], geometry: &Geometry, band: &str, components: Option<&[u32]>, units: &SmoothUnits, image: &mut Image) -> Result<Vec<Value>> {
+pub fn render_smooth_components(store: &crate::store::Store, smooth: &[crate::codec::SmoothComponent], geometry: &Geometry, band: &str, components: Option<&[u32]>, units: &SmoothUnits, image: &mut Image) -> Result<Vec<Value>> {
     let mut diag = Vec::new();
     if smooth.is_empty() {
         return Ok(diag);
@@ -300,6 +300,59 @@ pub fn render_smooth_components(smooth: &[crate::codec::SmoothComponent], geomet
             diag.push(json!({ "component_id": c.component_id, "status": "no_flux_in_band" }));
             continue;
         };
+        if let SmoothProfile::Grid { ref grid_artifact_id, offset_pixels } = c.profile {
+            let (wg, _) = crate::ops::spatial::load_grid_from_store(store, grid_artifact_id, "/smooth/grid_artifact_id")?;
+            let intrinsic = match units {
+                SmoothUnits::Flux { zpt } => 10f64.powf(0.4 * (zpt - m)),
+                SmoothUnits::Counts { instrument, exposure_s, .. } => instrument.mag_to_counts(&[m], band, *exposure_s)?[0],
+            };
+            let scale = intrinsic / wg.total;
+            let coords = geometry.coordinates;
+            let sx = artpop_core::spatial::grid_shift(coords, wg.width, image.width) - offset_pixels[0];
+            let sy = artpop_core::spatial::grid_shift(coords, wg.height, image.height) - offset_pixels[1];
+            let (x0, x1) = coords.frame(image.width);
+            let (y0, y1) = coords.frame(image.height);
+            let mut captured = 0.0;
+            for gy in 0..wg.height {
+                let y = gy as f64 - sy;
+                if y < y0 || y >= y1 {
+                    continue;
+                }
+                let iy = match coords {
+                    Coordinates::PixelCentersV1 => (y + 0.5).floor() as usize,
+                    Coordinates::ArtPop012 => y.floor() as usize,
+                };
+                if iy >= image.height {
+                    continue;
+                }
+                let src_row = &wg.weights[gy * wg.width..(gy + 1) * wg.width];
+                let dst_row = &mut image.data[iy * image.width..(iy + 1) * image.width];
+                for (gx, &w) in src_row.iter().enumerate() {
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let x = gx as f64 - sx;
+                    if x < x0 || x >= x1 {
+                        continue;
+                    }
+                    let ix = match coords {
+                        Coordinates::PixelCentersV1 => (x + 0.5).floor() as usize,
+                        Coordinates::ArtPop012 => x.floor() as usize,
+                    };
+                    if ix < image.width {
+                        let v = w * scale;
+                        dst_row[ix] += v;
+                        captured += v;
+                    }
+                }
+            }
+            let zpt_val = match units {
+                SmoothUnits::Flux { zpt } | SmoothUnits::Counts { zpt, .. } => *zpt,
+            };
+            let (sb, amp_flux) = smooth_amplitude(&c.profile, m, zpt_val, ps, frame)?;
+            diag.push(json!({ "component_id": c.component_id, "profile": "grid", "grid_artifact_id": grid_artifact_id, "total_mag": m, "surface_brightness_mag_arcsec2": sb, "amplitude": amp_flux, "intrinsic_total": intrinsic, "captured_in_frame": captured }));
+            continue;
+        }
         let (sb, amp_flux) = smooth_amplitude(&c.profile, m, match units { SmoothUnits::Flux { zpt } | SmoothUnits::Counts { zpt, .. } => *zpt }, ps, frame)?;
         let (amp, intrinsic) = match units {
             SmoothUnits::Flux { zpt } => (amp_flux, 10f64.powf(0.4 * (zpt - m))),
@@ -326,6 +379,8 @@ pub fn render_smooth_components(smooth: &[crate::codec::SmoothComponent], geomet
             SmoothProfile::Plummer { .. } => "plummer",
             SmoothProfile::King { .. } => "king",
             SmoothProfile::Constant => "constant",
+            SmoothProfile::Spiral { .. } => "spiral",
+            SmoothProfile::Grid { .. } => "grid",
         };
         diag.push(json!({ "component_id": c.component_id, "profile": profile_name, "total_mag": m, "surface_brightness_mag_arcsec2": sb, "amplitude": amp, "intrinsic_total": intrinsic, "captured_in_frame": captured }));
     }
@@ -358,7 +413,7 @@ pub fn smooth(ctx: &Ctx, req: SmoothRequest) -> Result<OpOutput> {
         Some(i) => (SmoothUnits::Counts { instrument: i, exposure_s: req.exposure_s.ok_or_else(|| Error::invalid("/exposure_s", "Counts need exposure_s."))?, zpt: req.zpt }, "counts".to_string()),
         None => (SmoothUnits::Flux { zpt: req.zpt }, format!("flux (zpt={})", req.zpt)),
     };
-    let diag = render_smooth(&s, &req.bandpass, req.components.as_deref(), &units, &mut img)?;
+    let diag = render_smooth(ctx.store(), &s, &req.bandpass, req.components.as_deref(), &units, &mut img)?;
     if diag.is_empty() {
         ctx.warn("NO_SMOOTH_LIGHT", "The source has no smooth components; the image is zero.");
     }
@@ -695,6 +750,10 @@ pub struct RgbRequest {
     /// Estimate and subtract per-band sky from the 2nd percentile of 16x16 block means on the full image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_sky: Option<bool>,
+    /// Automatically calibrate scale-invariant asinh `stretch` from sky noise and signal percentiles
+    /// (default `true` for `cluster`, `galaxy`, and `wide_mosaic` presets when `stretch` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stretch: Option<bool>,
     /// Black-point offset in units of measured luminance sky sigma (`black = black_sigma * sigma_L`, e.g. `0.5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub black_sigma: Option<f64>,
@@ -738,6 +797,12 @@ pub struct RgbRequest {
     /// Optional bright-star halo desaturation for stars with filter-mismatched outer PSF wings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tame_halos: Option<artpop_io::preview::HaloTaming>,
+    /// Optional output PNG file path written directly alongside the preview artifact (no extra `artifact.export` step needed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// Overwrite `destination` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 /// Resolve `RgbPreset` defaults merged with explicit overrides.
@@ -748,11 +813,12 @@ pub fn resolve_rgb_preset(preset: Option<RgbPreset>) -> (f64, f64, artpop_io::pr
             10.0,
             12.0,
             RgbAdvancedOptions {
-                hue_range: Some([240.0, 15.0]),
+                hue_range: Some([218.0, 16.0]),
                 auto_sky: true,
+                auto_stretch: true,
                 black_sigma: Some(0.5),
                 psf_match_chroma: true,
-                white_balance: Some(WhiteBalance::Stars { percentile_low: 25.0, percentile_high: 90.0 }),
+                white_balance: Some(WhiteBalance::Stars { percentile_low: 70.0, percentile_high: 96.0 }),
                 hdr_diffuse_strength: Some(0.5),
                 hdr_diffuse_scale: Some(30.0),
                 hdr_diffuse_ref_percentile: None,
@@ -769,8 +835,9 @@ pub fn resolve_rgb_preset(preset: Option<RgbPreset>) -> (f64, f64, artpop_io::pr
             8.0,
             5.0,
             RgbAdvancedOptions {
-                hue_range: Some([240.0, 15.0]),
+                hue_range: Some([218.0, 16.0]),
                 auto_sky: true,
+                auto_stretch: true,
                 black_sigma: Some(0.3),
                 psf_match_chroma: false,
                 white_balance: Some(WhiteBalance::Percentile { q: 99.0 }),
@@ -790,11 +857,12 @@ pub fn resolve_rgb_preset(preset: Option<RgbPreset>) -> (f64, f64, artpop_io::pr
             10.0,
             12.0,
             RgbAdvancedOptions {
-                hue_range: Some([240.0, 15.0]),
+                hue_range: Some([218.0, 16.0]),
                 auto_sky: true,
+                auto_stretch: true,
                 black_sigma: Some(0.5),
                 psf_match_chroma: true,
-                white_balance: Some(WhiteBalance::Stars { percentile_low: 25.0, percentile_high: 90.0 }),
+                white_balance: Some(WhiteBalance::Stars { percentile_low: 70.0, percentile_high: 96.0 }),
                 hdr_diffuse_strength: Some(0.65),
                 hdr_diffuse_scale: Some(40.0),
                 hdr_diffuse_ref_percentile: None,
@@ -830,7 +898,6 @@ struct RenderedRgb {
     diag: artpop_io::preview::RgbDiagnostics,
     adv: artpop_io::preview::RgbAdvancedOptions,
     q: f64,
-    stretch: f64,
     inputs: Vec<String>,
     channels_meta: Value,
 }
@@ -870,8 +937,8 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
             if bands.len() < 2 {
                 return Err(Error::invalid("/bands", "bands must contain at least 2 entries."));
             }
-            if req.scales != [1.0, 1.0, 1.0] {
-                return Err(Error::invalid("/scales", "In N-band mode, set per-band `scale` inside `bands` rather than 3-element `scales`."));
+            if req.scales != [1.0, 1.0, 1.0] && bands.len() != 3 {
+                return Err(Error::invalid("/scales", "In N-band mode with != 3 bands, set per-band `scale` inside `bands` rather than 3-element `scales`."));
             }
             let mut loaded = Vec::with_capacity(bands.len());
             let mut scales = Vec::with_capacity(bands.len());
@@ -881,7 +948,8 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
             for (i, b) in bands.iter().enumerate() {
                 let im = load_image_ref(ctx, &b.image, &format!("/bands/{i}/image"))?;
                 wls.push(infer_wavelength_um(b.wavelength_um, b.bandpass.as_deref(), &im.meta));
-                scales.push(b.scale);
+                let mult = if bands.len() == 3 { req.scales[i] } else { 1.0 };
+                scales.push(b.scale * mult);
                 hues.push(b.hue_deg);
                 inputs.push(b.image.artifact_id.clone());
                 loaded.push(im);
@@ -894,6 +962,7 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
     let adv = artpop_io::preview::RgbAdvancedOptions {
         hue_range: req.hue_range.or(base_adv.hue_range),
         auto_sky: req.auto_sky.unwrap_or(base_adv.auto_sky),
+        auto_stretch: req.auto_stretch.unwrap_or(if req.stretch.is_some() { false } else { base_adv.auto_stretch }),
         black_sigma: req.black_sigma.or(base_adv.black_sigma),
         psf_match_chroma: req.psf_match_chroma.unwrap_or(base_adv.psf_match_chroma),
         white_balance: req.white_balance.clone().or(base_adv.white_balance),
@@ -919,10 +988,20 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
         })
         .collect();
     let (png, diag) = artpop_io::preview::render_multiband_rgb(&band_inputs, identity_3band, q, stretch, req.minimum, req.origin, max_size, &adv)?;
-    Ok(RenderedRgb { png, diag, adv, q, stretch, inputs, channels_meta })
+    Ok(RenderedRgb { png, diag, adv, q, inputs, channels_meta })
 }
 
 pub fn rgb(ctx: &Ctx, req: RgbRequest) -> Result<OpOutput> {
+    let dest_path = match &req.destination {
+        Some(raw) => {
+            let p = ctx.read_path(raw, "/destination")?;
+            if p.exists() && !req.overwrite {
+                return Err(Error::invalid("/destination", format!("{} exists; set overwrite to replace it.", p.display())));
+            }
+            Some(p)
+        }
+        None => None,
+    };
     let rendered = render_rgb_request(ctx, &req, req.max_size.clamp(16, 8192))?;
     if rendered.adv.white_balance.is_some() && !rendered.diag.white_balance_applied {
         ctx.warn("WHITE_BALANCE_SKIPPED", "white_balance could not find enough positive reference flux in all bands; fell back to explicit scales.");
@@ -930,25 +1009,33 @@ pub fn rgb(ctx: &Ctx, req: RgbRequest) -> Result<OpOutput> {
     if rendered.adv.psf_match_chroma && !rendered.diag.psf_match_applied {
         ctx.warn("PSF_MATCH_SKIPPED", "psf_match_chroma could not find enough isolated unsaturated stars to measure PSF widths; left chroma bands unblurred.");
     }
+    let png_bytes = rendered.png.len();
+    if let Some(ref p) = dest_path {
+        crate::ops::artifact::write_atomic(p, &rendered.png, req.overwrite)?;
+    }
     let meta = json!({
         "channels": rendered.channels_meta,
         "preset": req.preset,
         "scales": req.scales,
         "q": rendered.q,
-        "stretch": rendered.stretch,
+        "stretch": rendered.diag.resolved_stretch,
         "minimum": req.minimum,
         "advanced": rendered.adv,
         "diagnostics": rendered.diag,
         "media_type": "image/png"
     });
     let a = ctx.put("preview", meta, vec![Member::file("png", rendered.png, "image/png")], rendered.inputs)?;
-    Ok(OpOutput::new(json!({
+    let mut res = json!({
         "preview_artifact_id": a.artifact_id,
         "width": rendered.diag.width,
         "height": rendered.diag.height,
+        "bytes": png_bytes,
         "diagnostics": rendered.diag
-    }))
-    .with(a))
+    });
+    if let Some(p) = dest_path {
+        res["destination"] = json!(p);
+    }
+    Ok(OpOutput::new(res).with(a))
 }
 
 /// Render a compact PNG directly in memory (without writing any artifact to disk)

@@ -557,7 +557,7 @@ fn default_v25() -> String {
 pub struct FetchRequest {
     pub photometric_system: String,
     /// MIST grid version: `"2.5"` (default, alpha-enhanced; Dotter et al. 2026) or `"1.2"` (ArtPop 0.1.2 parity).
-    #[serde(default = "default_v25")]
+    #[serde(default = "default_v25", deserialize_with = "crate::types::deserialize_mist_version")]
     pub version: String,
     /// Rotation `v/v_crit` (`0.0` or `0.4`). For v2.5, omit to extract both rotations from the unified archive;
     /// pass `0.4` or `0.0` to extract only that rotation (~50% smaller on disk). For v1.2, defaults to `0.4`.
@@ -577,12 +577,56 @@ pub struct FetchRequest {
     /// Maximum total extracted bytes (default 32 GiB for v2.5, 4 GiB for v1.2).
     #[serde(default)]
     pub max_extracted_bytes: Option<u64>,
+    /// Re-download even if a verified manifest covering the requested slice is already registered.
+    #[serde(default)]
+    pub force: bool,
+}
+
+fn manifest_covers_request(m: &DatasetManifest, ver: MistVersion, rot_filter: Option<f64>, afe_filter: Option<&[f64]>) -> bool {
+    if m.files.is_empty() {
+        return false;
+    }
+    let slice_ok = match ver {
+        MistVersion::V1_2 => m.complete,
+        MistVersion::V2_5 => {
+            let need_rots: Vec<f64> = match rot_filter {
+                Some(r) => vec![r],
+                None => mist::ROTATIONS.to_vec(),
+            };
+            let need_afes: Vec<f64> = match afe_filter {
+                Some(a) => a.to_vec(),
+                None => mist::afe_grid_for(MistVersion::V2_5),
+            };
+            let have_rots = if m.rotations.is_empty() { vec![m.rotation] } else { m.rotations.clone() };
+            let have_afes = if m.alpha_enhancements.is_empty() { vec![m.alpha_enhancement] } else { m.alpha_enhancements.clone() };
+            let rots_ok = need_rots.iter().all(|&r| have_rots.iter().any(|&hr| (hr - r).abs() < 1e-6));
+            let afes_ok = need_afes.iter().all(|&a| have_afes.iter().any(|&ha| (ha - a).abs() < 1e-6));
+            rots_ok && afes_ok && m.complete
+        }
+    };
+    if !slice_ok {
+        return false;
+    }
+    m.files
+        .iter()
+        .all(|f| std::fs::metadata(m.root.join(&f.name)).is_ok_and(|meta| meta.is_file() && meta.len() == f.bytes))
+}
+
+fn clean_stale_staging(dir: &Path, id: &str) {
+    let staging_root = dir.join("staging");
+    let prefix = format!("{id}-");
+    if let Ok(rd) = std::fs::read_dir(&staging_root) {
+        for e in rd.flatten() {
+            if let Some(name) = e.file_name().to_str()
+                && name.starts_with(&prefix)
+            {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
 }
 
 pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
-    if !ctx.config().allow_network {
-        return Err(Error::new(ErrorCode::NetworkError, "Network access is disabled for this service (start without --offline to enable data.fetch)."));
-    }
     let ver = MistVersion::parse(&req.version, "/version")?;
     let system = match ver {
         MistVersion::V2_5 => mist::canonical_v2_5_system(&req.photometric_system)
@@ -619,9 +663,38 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     let eff_rot = req.rotation.unwrap_or(0.4);
     let dir = data_dir(ctx, &req.data_dir, "/data_dir")?;
     let id = dataset_id_for(ver, eff_rot, &system);
+
+    // Idempotent fast path: skip network download when a registered manifest already covers the requested slice.
+    let mp = manifest_path(&dir, &id);
+    if !req.force
+        && let Ok(bytes) = std::fs::read(&mp)
+        && let Ok(existing) = serde_json::from_slice::<DatasetManifest>(&bytes)
+        && manifest_covers_request(&existing, ver, req.rotation, req.alpha_enhancements.as_deref())
+    {
+        ctx.note_data(existing.manifest_id.clone());
+        let mut out = summary(&existing);
+        out["manifest_path"] = json!(mp);
+        out["already_registered"] = json!(true);
+        if let Some(u) = existing.source_url {
+            out["source_url"] = json!(u);
+        }
+        if let Some(s) = existing.archive_sha256 {
+            out["archive_sha256"] = json!(s);
+        }
+        if let Some(b) = existing.archive_bytes {
+            out["archive_bytes"] = json!(b);
+        }
+        return Ok(OpOutput::new(out));
+    }
+
+    if !ctx.config().allow_network {
+        return Err(Error::new(ErrorCode::NetworkError, "Network access is disabled for this service (start without --offline to enable data.fetch)."));
+    }
+
     std::fs::create_dir_all(dir.join("locks")).map_err(|e| Error::io(e.to_string()))?;
     let lock = dir.join("locks").join(format!("{id}.lock"));
     let _guard = LockFile::acquire(&lock)?;
+    clean_stale_staging(&dir, &id);
 
     let (base, url) = match ver {
         MistVersion::V2_5 => {
@@ -641,18 +714,27 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     std::fs::create_dir_all(&staging).map_err(|e| Error::io(e.to_string()))?;
     let cleanup = Cleanup(staging.clone());
     let archive = staging.join("archive.txz");
+    eprintln!("[artpop-rust data.fetch] downloading {url} ...");
     let resp = ureq::get(&url)
         .call()
         .map_err(|e| Error::new(ErrorCode::NetworkError, format!("Download of {url} failed: {e}")).with_details(json!({ "url": url })))?;
     if resp.status() != 200 {
         return Err(Error::new(ErrorCode::NetworkError, format!("Download of {url} returned HTTP {}.", resp.status())));
     }
+    let content_length: Option<u64> = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse().ok());
     // MIST v2.5 archives can reach ~2.6 GiB compressed (HST_WFC3.txz).
     let mut reader = resp.into_body().into_with_config().limit(6 * 1024 * 1024 * 1024).reader();
     let mut file = std::fs::File::create(&archive).map_err(|e| Error::io(e.to_string()))?;
     let mut hasher_bytes = 0u64;
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     let mut buf = vec![0u8; 1 << 20];
+    let dl_start = std::time::Instant::now();
+    let mut last_report = dl_start;
+    let mut last_reported_bytes = 0u64;
     loop {
         let n = reader.read(&mut buf).map_err(|e| Error::new(ErrorCode::NetworkError, format!("Download interrupted: {e}")))?;
         if n == 0 {
@@ -661,8 +743,27 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
         sha2::Digest::update(&mut hasher, &buf[..n]);
         std::io::Write::write_all(&mut file, &buf[..n]).map_err(|e| Error::io(e.to_string()))?;
         hasher_bytes += n as u64;
+        if last_report.elapsed() >= std::time::Duration::from_secs(2) || hasher_bytes.saturating_sub(last_reported_bytes) >= 25 * 1024 * 1024 {
+            let secs = dl_start.elapsed().as_secs_f64().max(1e-3);
+            let mib = hasher_bytes as f64 / (1024.0 * 1024.0);
+            let speed = mib / secs;
+            if let Some(total) = content_length
+                && total > 0
+            {
+                let pct = (hasher_bytes as f64 / total as f64 * 100.0).min(100.0);
+                let tot_mib = total as f64 / (1024.0 * 1024.0);
+                eprintln!("[artpop-rust data.fetch] {id}: {mib:.1} / {tot_mib:.1} MiB ({pct:.0}%, {speed:.1} MiB/s)");
+            } else {
+                eprintln!("[artpop-rust data.fetch] {id}: {mib:.1} MiB ({speed:.1} MiB/s)");
+            }
+            last_report = std::time::Instant::now();
+            last_reported_bytes = hasher_bytes;
+        }
     }
     drop(file);
+    let dl_mib = hasher_bytes as f64 / (1024.0 * 1024.0);
+    let dl_secs = dl_start.elapsed().as_secs_f64().max(1e-3);
+    eprintln!("[artpop-rust data.fetch] downloaded {id} ({dl_mib:.1} MiB in {dl_secs:.1}s); extracting...");
     let digest: String = sha2::Digest::finalize(hasher).iter().map(|b| format!("{b:02x}")).collect();
     let pinned = PINNED_ARCHIVES.iter().find(|p| p.0 == id).map(|p| p.1.to_string());
     match req.expected_sha256.clone().or(pinned) {
@@ -766,6 +867,8 @@ fn extract_txz_v1_2(archive: &Path, dest: &Path, max_bytes: u64) -> Result<()> {
     let mut tar = tar::Archive::new(xz);
     let mut total = 0u64;
     let mut count = 0u64;
+    let mut files_done = 0u64;
+    let mut last_report = std::time::Instant::now();
     for entry in tar.entries().map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Archive is not a valid tar.xz: {e}")))? {
         let mut entry = entry.map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Corrupt archive entry: {e}")))?;
         let path = entry.path().map_err(|e| Error::new(ErrorCode::DataCorrupt, e.to_string()))?.to_path_buf();
@@ -790,6 +893,11 @@ fn extract_txz_v1_2(archive: &Path, dest: &Path, max_bytes: u64) -> Result<()> {
             }
             let mut w = std::fs::File::create(&out).map_err(|e| Error::io(e.to_string()))?;
             std::io::copy(&mut entry, &mut w).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Extraction failed: {e}")))?;
+            files_done += 1;
+            if last_report.elapsed() >= std::time::Duration::from_secs(2) {
+                eprintln!("[artpop-rust data.fetch] extracting v1.2: {files_done} files ({:.1} MiB)", total as f64 / (1024.0 * 1024.0));
+                last_report = std::time::Instant::now();
+            }
         }
     }
     Ok(())
@@ -813,6 +921,7 @@ fn extract_txz_v2_5(
     let mut count = 0u64;
     let mut out_entries = Vec::new();
     let mut buf = vec![0u8; 1 << 20];
+    let mut last_report = std::time::Instant::now();
     for entry in tar.entries().map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Archive is not a valid tar.xz: {e}")))? {
         let mut entry = entry.map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Corrupt archive entry: {e}")))?;
         let path = entry.path().map_err(|e| Error::new(ErrorCode::DataCorrupt, e.to_string()))?.to_path_buf();
@@ -874,6 +983,10 @@ fn extract_txz_v2_5(
         let h = mist::parse_header(head).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{fname}: {}", err.message)))?;
         let file_sha: String = sha2::Digest::finalize(hasher).iter().map(|b| format!("{b:02x}")).collect();
         out_entries.push(FileEntry { name: fname, bytes: written, sha256: file_sha, feh: h.feh, afe: h.afe, rotation: h.v_vcrit });
+        if last_report.elapsed() >= std::time::Duration::from_secs(2) {
+            eprintln!("[artpop-rust data.fetch] extracting v2.5 {expected_system}: {} files ({:.1} MiB)", out_entries.len(), total as f64 / (1024.0 * 1024.0));
+            last_report = std::time::Instant::now();
+        }
     }
     if out_entries.is_empty() {
         return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive contained no matching MIST v2.5 files for '{expected_system}'.")));
@@ -891,12 +1004,71 @@ impl Drop for Cleanup {
 
 pub struct LockFile(PathBuf);
 
+fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        // SAFETY: `kill(pid, 0)` checks process existence without sending a signal.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        // EPERM means the process exists under another user; ESRCH means it is dead.
+        errno == libc::EPERM
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn lockfile_is_stale(p: &Path) -> bool {
+    let text = match std::fs::read_to_string(p) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(&text)
+        && let Some(pid) = v.get("pid").and_then(Value::as_u64)
+        && pid <= u32::MAX as u64
+    {
+        if !pid_is_alive(pid as u32) {
+            return true;
+        }
+        return false;
+    }
+    // Legacy/empty lockfile left by a killed process before payload write; treat as stale if older than 5 s.
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age >= std::time::Duration::from_secs(5))
+}
+
 impl LockFile {
     pub fn acquire(p: &Path) -> Result<LockFile> {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(p) {
-            Ok(_) => Ok(LockFile(p.to_path_buf())),
-            Err(_) => Err(Error::new(ErrorCode::IdempotencyConflict, format!("Another fetch holds {}; retry after it finishes.", p.display())).with_details(json!({ "lock": p }))),
+        use std::io::Write as _;
+        for attempt in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(p) {
+                Ok(mut f) => {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let payload = json!({ "pid": std::process::id(), "created_unix_s": now });
+                    let _ = writeln!(f, "{payload}");
+                    return Ok(LockFile(p.to_path_buf()));
+                }
+                Err(_) if attempt == 0 && lockfile_is_stale(p) => {
+                    eprintln!("[artpop-rust data.fetch] removing stale lockfile {} from dead process", p.display());
+                    let _ = std::fs::remove_file(p);
+                }
+                Err(_) => {
+                    return Err(Error::new(ErrorCode::IdempotencyConflict, format!("Another fetch holds {}; retry after it finishes.", p.display())).with_details(json!({ "lock": p })));
+                }
+            }
         }
+        Err(Error::new(ErrorCode::IdempotencyConflict, format!("Another fetch holds {}; retry after it finishes.", p.display())).with_details(json!({ "lock": p })))
     }
 }
 

@@ -1,8 +1,9 @@
-//! Embedded Agent Skills and one-command harness setup (`artpop-rust setup`, `artpop-rust skills`).
+//! Embedded Agent Skills and one-command harness setup (`artpop-rust init`, `artpop-rust setup`, `artpop-rust skills`).
 //!
-//! Auto-detects installed AI coding harnesses (Cursor, Claude Code, Codex, generic `~/.agents`),
-//! installs version-locked skills from the binary itself, and registers the `artpop-rust` MCP
-//! server idempotently without clobbering existing client configuration.
+//! Auto-detects active and installed AI coding harnesses (Cursor, Claude Code, Codex,
+//! OpenCode, Windsurf, Gemini CLI, plus universal `.agents/skills`), installs version-locked
+//! skills from the binary itself, and optionally registers the `artpop-rust` MCP server
+//! idempotently without clobbering existing client configuration.
 
 use serde_json::{Map, Value, json};
 use std::fs;
@@ -20,10 +21,21 @@ pub struct EmbeddedSkill {
     pub files: &'static [EmbeddedFile],
 }
 
+pub const ENTRY_SKILL_NAME: &str = "simulate-astro-object";
+
 pub const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
     EmbeddedSkill {
+        name: "simulate-astro-object",
+        description: "End-to-end playbook to simulate any astronomical object (cluster, galaxy, starfield) and render a shareable PNG (optional FITS).",
+        files: &[EmbeddedFile {
+            rel_path: "SKILL.md",
+            contents: include_str!("../../../skills/simulate-astro-object/SKILL.md"),
+            executable: false,
+        }],
+    },
+    EmbeddedSkill {
         name: "artpop-operator",
-        description: "Drive artpop-rust cleanly over MCP or CLI (simulate.run, batch, calibration, artifact reuse).",
+        description: "Drive artpop-rust cleanly over CLI or MCP (simulate.run, batch, calibration, artifact reuse).",
         files: &[EmbeddedFile {
             rel_path: "SKILL.md",
             contents: include_str!("../../../skills/artpop-operator/SKILL.md"),
@@ -32,7 +44,7 @@ pub const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
     },
     EmbeddedSkill {
         name: "observatory-roman-wfi",
-        description: "Simulate Nancy Grace Roman Space Telescope WFI observations with NASA PSFs, effective areas, and MIST WFIRST grids.",
+        description: "Simulate Nancy Grace Roman Space Telescope WFI observations with NASA PSFs, effective areas, and MIST Roman/WFIRST grids.",
         files: &[
             EmbeddedFile {
                 rel_path: "SKILL.md",
@@ -62,7 +74,7 @@ pub const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
     },
     EmbeddedSkill {
         name: "astro-rgb-rendering",
-        description: "Render presentation-grade multi-band astronomical RGB composites in artpop-rust (OKLab, Malin HDR, PSF-matched chroma).",
+        description: "Render presentation-grade multi-band astronomical RGB composites in artpop-rust (auto-stretch, OKLab, Malin HDR, PSF-matched chroma).",
         files: &[EmbeddedFile {
             rel_path: "SKILL.md",
             contents: include_str!("../../../skills/astro-rgb-rendering/SKILL.md"),
@@ -71,11 +83,18 @@ pub const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
     },
 ];
 
+pub fn find_bundled_skill(name: &str) -> Option<&'static EmbeddedSkill> {
+    BUNDLED_SKILLS.iter().find(|s| s.name.eq_ignore_ascii_case(name))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Harness {
     Cursor,
     Claude,
     Codex,
+    OpenCode,
+    Windsurf,
+    Gemini,
 }
 
 impl Harness {
@@ -84,11 +103,36 @@ impl Harness {
             Harness::Cursor => "cursor",
             Harness::Claude => "claude",
             Harness::Codex => "codex",
+            Harness::OpenCode => "opencode",
+            Harness::Windsurf => "windsurf",
+            Harness::Gemini => "gemini",
         }
     }
 
-    pub fn all() -> [Harness; 3] {
-        [Harness::Cursor, Harness::Claude, Harness::Codex]
+    pub fn skills_rel_dir(self) -> &'static str {
+        match self {
+            Harness::Cursor => ".cursor/skills",
+            Harness::Claude => ".claude/skills",
+            Harness::Codex => ".codex/skills",
+            Harness::OpenCode => ".opencode/skills",
+            Harness::Windsurf => ".windsurf/skills",
+            Harness::Gemini => ".gemini/skills",
+        }
+    }
+
+    pub fn supports_mcp_setup(self) -> bool {
+        matches!(self, Harness::Cursor | Harness::Claude | Harness::Codex)
+    }
+
+    pub fn all() -> [Harness; 6] {
+        [
+            Harness::Cursor,
+            Harness::Claude,
+            Harness::Codex,
+            Harness::OpenCode,
+            Harness::Windsurf,
+            Harness::Gemini,
+        ]
     }
 }
 
@@ -114,37 +158,103 @@ pub struct SetupOptions {
     pub custom_skills_dir: Option<PathBuf>,
     pub mcp_command: McpCommandMode,
     pub mcp_profile_full: bool,
+    pub copy_skills: bool,
     pub dry_run: bool,
 }
 
-/// Detect which agent harnesses are present on the machine (or in the current project).
-pub fn detect_harnesses(home: &Path, cwd: &Path, scope: Scope) -> Vec<Harness> {
+fn push_unique(list: &mut Vec<Harness>, h: Harness) {
+    if !list.contains(&h) {
+        list.push(h);
+    }
+}
+
+/// Detect whichever AI coding harness(es) are actively executing right now via runtime env vars.
+pub fn detect_active_env_harnesses_with<F>(has_env: F) -> Vec<Harness>
+where
+    F: Fn(&str) -> bool,
+{
     let mut found = Vec::new();
-    match scope {
-        Scope::Global => {
-            if home.join(".cursor").is_dir() {
-                found.push(Harness::Cursor);
-            }
-            if home.join(".claude").is_dir() || home.join(".claude.json").is_file() {
-                found.push(Harness::Claude);
-            }
-            if home.join(".codex").is_dir() {
-                found.push(Harness::Codex);
-            }
-        }
-        Scope::Project => {
-            if cwd.join(".cursor").is_dir() {
-                found.push(Harness::Cursor);
-            }
-            if cwd.join(".claude").is_dir() || cwd.join(".mcp.json").is_file() {
-                found.push(Harness::Claude);
-            }
-            if cwd.join(".codex").is_dir() {
-                found.push(Harness::Codex);
-            }
-        }
+    if has_env("CURSOR_AGENT") || has_env("CURSOR_TRACE_ID") || has_env("CURSOR_SESSION_ID") || has_env("CURSOR_CLI") {
+        push_unique(&mut found, Harness::Cursor);
+    }
+    if has_env("CLAUDECODE") || has_env("CLAUDE_CODE") || has_env("CLAUDE_CODE_ENTRYPOINT") || has_env("CLAUDE_PROJECT_DIR") {
+        push_unique(&mut found, Harness::Claude);
+    }
+    if has_env("CODEX_SANDBOX") || has_env("CODEX_CI") || has_env("CODEX_THREAD_ID") || has_env("CODEX_HOME") {
+        push_unique(&mut found, Harness::Codex);
+    }
+    if has_env("OPENCODE") || has_env("OPENCODE_SESSION") {
+        push_unique(&mut found, Harness::OpenCode);
+    }
+    if has_env("WINDSURF_SESSION") || has_env("CODEIUM_EDITOR") {
+        push_unique(&mut found, Harness::Windsurf);
+    }
+    if has_env("GEMINI_CLI") {
+        push_unique(&mut found, Harness::Gemini);
     }
     found
+}
+
+fn detect_dirs_in(root: &Path, is_home: bool) -> Vec<Harness> {
+    let mut found = Vec::new();
+    if root.join(".cursor").is_dir() {
+        push_unique(&mut found, Harness::Cursor);
+    }
+    if root.join(".claude").is_dir() || (is_home && root.join(".claude.json").is_file()) || (!is_home && root.join(".mcp.json").is_file()) {
+        push_unique(&mut found, Harness::Claude);
+    }
+    if root.join(".codex").is_dir() {
+        push_unique(&mut found, Harness::Codex);
+    }
+    if root.join(".opencode").is_dir() || (is_home && root.join(".config").join("opencode").is_dir()) {
+        push_unique(&mut found, Harness::OpenCode);
+    }
+    if root.join(".windsurf").is_dir() || (is_home && root.join(".codeium").join("windsurf").is_dir()) {
+        push_unique(&mut found, Harness::Windsurf);
+    }
+    if root.join(".gemini").is_dir() {
+        push_unique(&mut found, Harness::Gemini);
+    }
+    found
+}
+
+/// Detect which agent harnesses are present on the machine or in the target project.
+/// In `Scope::Project`, inspects project markers AND active runtime agent env vars,
+/// falling back to `$HOME`-installed harnesses so fresh project directories still link cleanly.
+pub fn detect_harnesses_with_env<F>(home: &Path, cwd: &Path, scope: Scope, has_env: F) -> (Vec<Harness>, &'static str)
+where
+    F: Fn(&str) -> bool,
+{
+    let active = detect_active_env_harnesses_with(has_env);
+    match scope {
+        Scope::Global => {
+            let mut found = detect_dirs_in(home, true);
+            for h in active {
+                push_unique(&mut found, h);
+            }
+            (found, "home_and_active_env")
+        }
+        Scope::Project => {
+            let mut found = detect_dirs_in(cwd, false);
+            let had_project_markers = !found.is_empty();
+            let had_active = !active.is_empty();
+            for h in active {
+                push_unique(&mut found, h);
+            }
+            if !found.is_empty() {
+                let src = match (had_project_markers, had_active) {
+                    (true, true) => "project_and_active_env",
+                    (true, false) => "project_markers",
+                    (false, true) => "active_env",
+                    (false, false) => unreachable!(),
+                };
+                return (found, src);
+            }
+            let home_found = detect_dirs_in(home, true);
+            let src = if home_found.is_empty() { "none" } else { "home_fallback" };
+            (home_found, src)
+        }
+    }
 }
 
 fn is_uvx_ephemeral_cache(s: &str) -> bool {
@@ -211,14 +321,14 @@ fn skill_dir_matches(dest_skill_dir: &Path, skill: &EmbeddedSkill) -> bool {
     true
 }
 
-fn symlink_matches(canonical_skill_dir: &Path, link_path: &Path) -> bool {
+fn symlink_matches(expected_target: &Path, canonical_skill_dir: &Path, link_path: &Path) -> bool {
     #[cfg(unix)]
     {
-        fs::read_link(link_path).is_ok_and(|target| target == canonical_skill_dir)
+        fs::read_link(link_path).is_ok_and(|target| target == expected_target || target == canonical_skill_dir)
     }
     #[cfg(not(unix))]
     {
-        let _ = (canonical_skill_dir, link_path);
+        let _ = (expected_target, canonical_skill_dir, link_path);
         false
     }
 }
@@ -264,7 +374,7 @@ fn write_skill_dir(dest_skill_dir: &Path, skill: &EmbeddedSkill) -> Result<(), S
     Ok(())
 }
 
-fn link_or_copy_skill(canonical_skill_dir: &Path, link_path: &Path, skill: &EmbeddedSkill) -> Result<&'static str, String> {
+fn link_or_copy_skill(symlink_target: &Path, link_path: &Path, skill: &EmbeddedSkill, copy_only: bool) -> Result<&'static str, String> {
     if let Some(parent) = link_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
@@ -275,12 +385,15 @@ fn link_or_copy_skill(canonical_skill_dir: &Path, link_path: &Path, skill: &Embe
             fs::remove_dir_all(link_path).map_err(|e| format!("clean {}: {e}", link_path.display()))?;
         }
     }
-    #[cfg(unix)]
-    {
-        if std::os::unix::fs::symlink(canonical_skill_dir, link_path).is_ok() {
-            return Ok("symlinked");
+    if !copy_only {
+        #[cfg(unix)]
+        {
+            if std::os::unix::fs::symlink(symlink_target, link_path).is_ok() {
+                return Ok("symlinked");
+            }
         }
     }
+    let _ = symlink_target;
     write_skill_dir(link_path, skill)?;
     Ok("copied")
 }
@@ -380,25 +493,35 @@ fn upsert_codex_toml_config(path: &Path, command: &str, args: &[String], dry_run
 }
 
 pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>, opts: &SetupOptions) -> Result<Value, String> {
+    run_setup_with_roots_and_env(home, cwd, current_exe, opts, |k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
+pub fn run_setup_with_roots_and_env<F>(home: &Path, cwd: &Path, current_exe: Option<&Path>, opts: &SetupOptions, has_env: F) -> Result<Value, String>
+where
+    F: Fn(&str) -> bool,
+{
     let base = match opts.scope {
         Scope::Global => home,
         Scope::Project => cwd,
     };
-    let harnesses = if opts.auto_detect {
-        detect_harnesses(home, cwd, opts.scope)
+    let (harnesses, detection_source) = if opts.auto_detect {
+        detect_harnesses_with_env(home, cwd, opts.scope, has_env)
     } else {
-        opts.agents.clone()
+        (opts.agents.clone(), "explicit")
     };
 
+    let uses_default_canonical = opts.custom_skills_dir.is_none();
     let canonical_skills_dir = opts
         .custom_skills_dir
         .clone()
         .unwrap_or_else(|| base.join(".agents").join("skills"));
 
     let mut skill_actions = Vec::new();
+    let mut skill_paths = Map::new();
     if opts.install_skills {
         for skill in BUNDLED_SKILLS {
             let dest = canonical_skills_dir.join(skill.name);
+            skill_paths.insert(skill.name.into(), json!(dest.join("SKILL.md")));
             let up_to_date = skill_dir_matches(&dest, skill);
             let action = if up_to_date {
                 "unchanged"
@@ -415,21 +538,32 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
                 "action": action,
             }));
             for &h in &harnesses {
-                let h_dir = match h {
-                    Harness::Cursor => base.join(".cursor").join("skills"),
-                    Harness::Claude => base.join(".claude").join("skills"),
-                    Harness::Codex => base.join(".codex").join("skills"),
-                };
+                let h_dir = base.join(h.skills_rel_dir());
                 if h_dir == canonical_skills_dir {
                     continue;
                 }
                 let link_path = h_dir.join(skill.name);
-                let act = if symlink_matches(&dest, &link_path) {
+                // Project-scoped skills use portable relative symlinks (`../../.agents/skills/<name>`)
+                // when canonical dir is the default `<base>/.agents/skills`.
+                let symlink_target = if opts.scope == Scope::Project && uses_default_canonical {
+                    PathBuf::from("../..").join(".agents").join("skills").join(skill.name)
+                } else {
+                    dest.clone()
+                };
+                let act = if opts.copy_skills {
+                    if skill_dir_matches(&link_path, skill) {
+                        "unchanged"
+                    } else if opts.dry_run {
+                        "would_copy"
+                    } else {
+                        link_or_copy_skill(&symlink_target, &link_path, skill, true)?
+                    }
+                } else if symlink_matches(&symlink_target, &dest, &link_path) {
                     "unchanged"
                 } else if opts.dry_run {
                     "would_link"
                 } else {
-                    link_or_copy_skill(&dest, &link_path, skill)?
+                    link_or_copy_skill(&symlink_target, &link_path, skill, false)?
                 };
                 skill_actions.push(json!({
                     "skill": skill.name,
@@ -443,8 +577,12 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
 
     let (mcp_cmd, mcp_args) = resolve_mcp_command(opts.mcp_command, current_exe, opts.mcp_profile_full);
     let mut mcp_actions = Vec::new();
+    let mut mcp_modified = false;
     if opts.configure_mcp {
         for &h in &harnesses {
+            if !h.supports_mcp_setup() {
+                continue;
+            }
             let (cfg_path, status) = match h {
                 Harness::Cursor => {
                     let p = base.join(".cursor").join("mcp.json");
@@ -464,7 +602,11 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
                     let s = upsert_codex_toml_config(&p, &mcp_cmd, &mcp_args, opts.dry_run)?;
                     (p, s)
                 }
+                Harness::OpenCode | Harness::Windsurf | Harness::Gemini => unreachable!(),
             };
+            if status != "unchanged" {
+                mcp_modified = true;
+            }
             let action = if status == "unchanged" {
                 "unchanged"
             } else if opts.dry_run {
@@ -482,18 +624,31 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
         }
     }
 
+    let entry_skill_path = canonical_skills_dir.join(ENTRY_SKILL_NAME).join("SKILL.md");
+    let mut next_steps = Vec::new();
+    next_steps.push(format!(
+        "Ready immediately via CLI (no client restart needed): read {} or run `artpop-rust skills show {}`.",
+        entry_skill_path.display(),
+        ENTRY_SKILL_NAME
+    ));
+    if mcp_modified {
+        next_steps.push("For MCP tools in future sessions, restart or reload your AI client (CLI works right away).".into());
+    }
+    next_steps.push("Fast MIST optical grid (~85 MB, ~15 s): artpop-rust data fetch --set photometric_system=LSST --set version=1.2".into());
+    next_steps.push("One-shot RGB PNG (no FITS clutter): pass `outputs.rgb` in `simulate.run` or run `artpop-rust rgb out.png ...`".into());
+
     Ok(json!({
         "dry_run": opts.dry_run,
         "scope": match opts.scope { Scope::Global => "global", Scope::Project => "project" },
+        "target_dir": base,
         "harnesses": harnesses.iter().map(|h| h.name()).collect::<Vec<_>>(),
+        "detection_source": detection_source,
         "canonical_skills_dir": canonical_skills_dir,
+        "entry_skill": entry_skill_path,
+        "skill_paths": skill_paths,
         "skills": skill_actions,
         "mcp": mcp_actions,
-        "next_steps": [
-            "Restart your AI coding client (or reload MCP servers) to pick up artpop-rust.",
-            "Optional MIST grids: artpop-rust data fetch --set photometric_system=WFIRST",
-            "Quick RGB render:    artpop-rust rgb out.png F062=a.fits F106=b.fits F184=c.fits --preset cluster"
-        ]
+        "next_steps": next_steps,
     }))
 }
 
@@ -503,7 +658,8 @@ mod tests {
 
     #[test]
     fn bundled_skills_have_valid_frontmatter() {
-        assert_eq!(BUNDLED_SKILLS.len(), 4);
+        assert_eq!(BUNDLED_SKILLS.len(), 5);
+        assert!(find_bundled_skill(ENTRY_SKILL_NAME).is_some());
         for s in BUNDLED_SKILLS {
             let md = s.files.iter().find(|f| f.rel_path == "SKILL.md").expect("SKILL.md");
             assert!(md.contents.starts_with("---\n"), "{} missing YAML frontmatter", s.name);
@@ -540,9 +696,10 @@ mod tests {
             custom_skills_dir: None,
             mcp_command: McpCommandMode::Auto,
             mcp_profile_full: false,
+            copy_skills: false,
             dry_run: true,
         };
-        let dry = run_setup_with_roots(&home, &cwd, Some(Path::new("/Users/me/.cache/uv/archive-v0/xyz/artpop-rust")), &opts).unwrap();
+        let dry = run_setup_with_roots_and_env(&home, &cwd, Some(Path::new("/Users/me/.cache/uv/archive-v0/xyz/artpop-rust")), &opts, |_| false).unwrap();
         assert_eq!(dry["harnesses"].as_array().unwrap().len(), 3);
         // Dry run must not create ~/.agents/skills.
         assert!(!home.join(".agents/skills").exists());
@@ -550,8 +707,9 @@ mod tests {
 
         // Real run + idempotent second run (preserves absolute path so GUI MCP clients work without ~/.local/bin on PATH).
         let opts_real = SetupOptions { dry_run: false, ..opts };
-        let res1 = run_setup_with_roots(&home, &cwd, Some(Path::new("/Users/me/.local/bin/artpop-rust")), &opts_real).unwrap();
+        let res1 = run_setup_with_roots_and_env(&home, &cwd, Some(Path::new("/Users/me/.local/bin/artpop-rust")), &opts_real, |_| false).unwrap();
         assert_eq!(res1["mcp"][0]["command"], "/Users/me/.local/bin/artpop-rust");
+        assert!(home.join(".agents/skills/simulate-astro-object/SKILL.md").is_file());
         assert!(home.join(".agents/skills/observatory-roman-wfi/scripts/fetch_roman_kit.py").is_file());
         assert!(home.join(".cursor/skills/artpop-operator").exists());
         assert!(home.join(".claude/skills/astro-rgb-rendering").exists());
@@ -586,11 +744,61 @@ mod tests {
         assert_eq!(non_uvx, "/Users/me/archive-viewer/bin/artpop-rust");
 
         // Second run reports `unchanged` for both skills and MCP configs without duplicating TOML blocks.
-        let res2 = run_setup_with_roots(&home, &cwd, Some(Path::new("/Users/me/.local/bin/artpop-rust")), &opts_real).unwrap();
+        let res2 = run_setup_with_roots_and_env(&home, &cwd, Some(Path::new("/Users/me/.local/bin/artpop-rust")), &opts_real, |_| false).unwrap();
         assert!(res2["skills"].as_array().unwrap().iter().all(|s| s["action"] == "unchanged"), "{}", res2["skills"]);
         assert!(res2["mcp"].as_array().unwrap().iter().all(|m| m["action"] == "unchanged"), "{}", res2["mcp"]);
         let codex_cfg2 = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert_eq!(codex_cfg2.matches("[mcp_servers.artpop-rust]").count(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn project_scope_detects_active_agent_and_home_fallback_with_relative_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("artpop-project-setup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let fresh_proj = tmp.join("artpop-rust-simulation");
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::create_dir_all(&fresh_proj).unwrap();
+
+        // 1. Fresh directory with active CLAUDECODE env var -> detects Claude directly.
+        let opts = SetupOptions {
+            agents: vec![],
+            auto_detect: true,
+            scope: Scope::Project,
+            install_skills: true,
+            configure_mcp: false,
+            custom_skills_dir: None,
+            mcp_command: McpCommandMode::Auto,
+            mcp_profile_full: false,
+            copy_skills: false,
+            dry_run: false,
+        };
+        let res = run_setup_with_roots_and_env(&home, &fresh_proj, None, &opts, |k| k == "CLAUDECODE").unwrap();
+        assert_eq!(res["scope"], "project");
+        assert_eq!(res["detection_source"], "active_env");
+        assert_eq!(res["harnesses"], json!(["claude"]));
+        assert!(fresh_proj.join(".agents/skills/simulate-astro-object/SKILL.md").is_file());
+        let link = fresh_proj.join(".claude/skills/simulate-astro-object");
+        assert!(link.join("SKILL.md").is_file());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("../../.agents/skills/simulate-astro-object"),
+            "project symlinks should be portable relative paths"
+        );
+        // Re-running is idempotent.
+        let res2 = run_setup_with_roots_and_env(&home, &fresh_proj, None, &opts, |k| k == "CLAUDECODE").unwrap();
+        assert!(res2["skills"].as_array().unwrap().iter().all(|s| s["action"] == "unchanged"), "{}", res2["skills"]);
+
+        // 2. Fresh directory with NO active env vars -> falls back to $HOME harnesses (~/.cursor).
+        let fresh_proj2 = tmp.join("fresh-no-env");
+        fs::create_dir_all(&fresh_proj2).unwrap();
+        let res3 = run_setup_with_roots_and_env(&home, &fresh_proj2, None, &opts, |_| false).unwrap();
+        assert_eq!(res3["detection_source"], "home_fallback");
+        assert_eq!(res3["harnesses"], json!(["cursor"]));
+        assert!(fresh_proj2.join(".cursor/skills/simulate-astro-object/SKILL.md").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
     }

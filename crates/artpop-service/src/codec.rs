@@ -337,6 +337,12 @@ pub enum SmoothProfile {
     Plummer { scale_radius_arcsec: f64 },
     King { core_radius_arcsec: f64, tidal_radius_arcsec: f64, ellip: f64, theta_rad: f64 },
     Constant,
+    Spiral { scale_radius_arcsec: f64, total_weight: f64 },
+    Grid {
+        grid_artifact_id: String,
+        #[serde(default)]
+        offset_pixels: [f64; 2],
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

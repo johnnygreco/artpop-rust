@@ -7,22 +7,21 @@
 //! concurrently, and support `outputs.retain` to optionally skip persisting
 //! intermediate artifacts when only final products/exports are needed.
 
-use crate::codec::image_member_owned;
 use crate::ops::Timings;
 use crate::ops::artifact::{export_fits_slice_in_memory, stream_recipe_population_csv, write_atomic};
-use crate::ops::image::{SmoothUnits, load_psf, render_smooth_components};
+use crate::ops::image::{RgbPreset, SmoothUnits, render_smooth_components, resolve_rgb_preset};
 use crate::ops::imager::InstrumentSpec;
-use crate::ops::population::{BuildRequest as PopulationRequest, MagFrame, build_recipe_population, put_recipe_population};
-use crate::ops::psf::BuildRequest as PsfRequest;
+use crate::ops::population::{BuildRequest as PopulationRequest, MagFrame, build_recipe_population_opt, put_recipe_population};
+pub use crate::ops::psf::PsfSpec;
+use crate::ops::psf::resolve_psf_spec;
 use crate::ops::source::{SpatialModelSpec, build_recipe_source, recipe_source_summary};
 use crate::store::{AffineTransform, Bundle, Member};
-use crate::types::{ArtifactInput, Geometry};
+use crate::types::Geometry;
 use crate::{Ctx, OpOutput};
 use artpop_core::convolve::{self, Boundary, Method};
 use artpop_core::error::{Error, Result};
 use artpop_core::image::{Image, InvalidPolicy};
 use artpop_core::imager;
-use artpop_core::psf::{KernelOptions, Profile, kernel};
 use artpop_core::spatial::OutsidePolicy;
 use artpop_io::preview::{Colormap, DisplayOptions, Origin, Stretch};
 use rayon::prelude::*;
@@ -54,27 +53,6 @@ pub struct SourceSpec {
     /// Optional foreground/field stars injected directly on top of the simulated source before PSF convolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_stars: Option<crate::ops::source::InlineStarsInput>,
-}
-
-/// An inline analytic PSF build request OR an existing imported PSF artifact (`"sha256:..."` or `{"artifact_id": "..."}`).
-/// Custom `Deserialize` branches on string / `artifact_id` so invalid fields keep exact JSON paths.
-#[derive(Debug, Serialize, JsonSchema)]
-#[serde(untagged)]
-pub enum PsfSpec {
-    Artifact(ArtifactInput),
-    Build(PsfRequest),
-}
-
-impl<'de> Deserialize<'de> for PsfSpec {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let v = Value::deserialize(deserializer)?;
-        let is_artifact = v.is_string() || v.as_object().is_some_and(|m| m.contains_key("artifact_id"));
-        if is_artifact {
-            ArtifactInput::deserialize(v).map(PsfSpec::Artifact).map_err(serde::de::Error::custom)
-        } else {
-            PsfRequest::deserialize(v).map(PsfSpec::Build).map_err(serde::de::Error::custom)
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -126,10 +104,97 @@ pub enum ExportKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RetainKind {
+    Isochrone,
     Population,
     Source,
     Psf,
     Observations,
+}
+
+fn default_rgb_filename() -> String {
+    "composite.png".into()
+}
+fn default_rgb_preset() -> RgbPreset {
+    RgbPreset::Galaxy
+}
+fn default_rgb_max_size() -> usize {
+    1200
+}
+
+/// Directly render a presentation-grade color RGB PNG from the simulated bands in memory
+/// (no intermediate FITS files required).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SimulateRgbSpec {
+    /// Output PNG filename inside `outputs.directory` (default: `"composite.png"`).
+    #[serde(default = "default_rgb_filename")]
+    pub filename: String,
+    /// Named rendering preset (`cluster`, `galaxy`, `wide_mosaic`, `lupton`; default: `galaxy`).
+    #[serde(default = "default_rgb_preset")]
+    pub preset: RgbPreset,
+    /// Optional ordered subset of observed bandpasses to composite (default: all observations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bands: Option<Vec<String>>,
+    /// Maximum output side in pixels (default: `1200`).
+    #[serde(default = "default_rgb_max_size")]
+    pub max_size: usize,
+    /// Optional explicit asinh stretch scale (omit to use automatic scale-invariant `auto_stretch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<f64>,
+    /// Optional asinh softening Q (overrides preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<f64>,
+    /// Optional perceptual OKLab saturation multiplier (overrides preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
+    /// Optional Malin diffuse-light HDR compression strength (overrides preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_diffuse_strength: Option<f64>,
+    /// Optional hue endpoints `[blue_deg, red_deg]` (overrides preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_range: Option<[f64; 2]>,
+    /// Optional explicit `auto_stretch` override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stretch: Option<bool>,
+    /// Optional per-band multiplicative flux scales (matching `bands` or `observations` order).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scales: Option<Vec<f64>>,
+    /// Optional white-balance override (`stars`, `region`, `percentile`, or omit/null to keep preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_balance: Option<artpop_io::preview::WhiteBalance>,
+    /// Set `true` to disable white balancing from the preset.
+    #[serde(default)]
+    pub disable_white_balance: bool,
+    /// Optional full-frame block sky subtraction override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sky: Option<bool>,
+    /// Optional black-point offset in units of luminance sky sigma.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub black_sigma: Option<f64>,
+    /// Optional chroma-only PSF matching override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psf_match_chroma: Option<bool>,
+    /// Optional diffuse-light HDR smoothing scale (output pixels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_diffuse_scale: Option<f64>,
+    /// Optional soft highlight roll-off knee in `(0, 1)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_highlight_rolloff: Option<f64>,
+    /// Optional chroma-only Gaussian smoothing sigma (output pixels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_sigma: Option<f64>,
+    /// Optional display gamma (`> 1` brightens midtones).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma: Option<f64>,
+    /// Optional shadow neutralization threshold in `(0, 1)` (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_shadows: Option<f64>,
+    /// Optional bright star-core desaturation threshold in `(0, 1)` (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desaturate_cores: Option<f64>,
+    /// Optional bright-star halo taming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tame_halos: Option<artpop_io::preview::HaloTaming>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
@@ -138,11 +203,19 @@ pub struct OutputsSpec {
     /// Directory for exported files (omit to keep artifacts only).
     #[serde(default)]
     pub directory: Option<String>,
-    /// Artifacts to retain in the store (default: all four stages).
+    /// Artifacts to retain in the store (default: all four stages; pass `[]` to skip disk artifacts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retain: Option<Vec<RetainKind>>,
     #[serde(default)]
     pub export_formats: Vec<ExportKind>,
+    /// Optional subset of FITS planes to export for artificial observations
+    /// (e.g. `["image"]` for clean calibrated band FITS only; default exports `image`, `source_counts`, `raw_counts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fits_planes: Option<Vec<String>>,
+    /// Render a presentation-grade RGB composite PNG directly from the simulated bands (default: none).
+    /// When set with `outputs.directory` and empty `export_formats`, FITS files are NOT written unless requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<SimulateRgbSpec>,
     /// Also export variance planes for artificial observations.
     #[serde(default)]
     pub include_variance: bool,
@@ -166,78 +239,6 @@ pub struct RunRequest {
     pub outputs: OutputsSpec,
 }
 
-fn resolve_psf_spec(
-    ctx: &Ctx,
-    spec: PsfSpec,
-    default_pixel_scale: Option<f64>,
-    retain_psf: bool,
-    pointer: &str,
-    artifacts: &mut Vec<crate::store::ArtifactRef>,
-) -> Result<((String, Image, Value), Value)> {
-    match spec {
-        PsfSpec::Artifact(a) => {
-            let (k, meta) = load_psf(ctx, &a.artifact_id, &format!("{pointer}/artifact_id"))?;
-            if let (Some(psf_ps), Some(geom_ps)) = (meta.get("pixel_scale_arcsec").and_then(Value::as_f64), default_pixel_scale)
-                && psf_ps > 0.0
-                && geom_ps > 0.0
-                && ((psf_ps - geom_ps).abs() / geom_ps) > 0.02
-            {
-                ctx.warn(
-                    "PSF_PIXEL_SCALE_MISMATCH",
-                    format!(
-                        "PSF {} pixel scale ({psf_ps:.5}\"/px) differs from source geometry ({geom_ps:.5}\"/px); use psf.transform (bin_factor) if this is an oversampled kernel.",
-                        a.artifact_id
-                    ),
-                );
-            }
-            let stage = json!({ "psf_artifact_id": a.artifact_id, "width": k.width, "height": k.height, "kind": meta.get("kind") });
-            Ok(((a.artifact_id, k, meta), stage))
-        }
-        PsfSpec::Build(mut p) => {
-            if p.pixel_scale_arcsec.is_none() {
-                p.pixel_scale_arcsec = default_pixel_scale;
-            }
-            let fwhm_pix = crate::units::fwhm_pixels(&p.fwhm, p.pixel_scale_arcsec, &format!("{pointer}/fwhm"))?;
-            let profile = match p.kind {
-                crate::ops::psf::PsfKind::Gaussian => Profile::gaussian_from_fwhm(fwhm_pix),
-                crate::ops::psf::PsfKind::Moffat => Profile::moffat_from_fwhm(fwhm_pix, p.alpha),
-            };
-            if p.width as u64 * p.height as u64 > 25_000_000 {
-                return Err(Error::new(artpop_core::ErrorCode::ResourceLimit, "PSF kernel is too large.").at(&format!("{pointer}/width")));
-            }
-            let opts = KernelOptions { mode: p.mode, factor: p.factor, rel_tol: p.integration_rel_tol, ..Default::default() };
-            let (k, info) = kernel(&profile, p.width, p.height, &opts).map_err(|e| e.under(pointer))?;
-            let (cx, cy) = (p.width / 2, p.height / 2);
-            let meta = json!({
-                "profile": profile,
-                "kind": p.kind,
-                "fwhm_pixels": fwhm_pix,
-                "pixel_scale_arcsec": p.pixel_scale_arcsec,
-                "mode": p.mode,
-                "factor": p.factor,
-                "width": p.width,
-                "height": p.height,
-                "origin": [cx, cy],
-                "normalized": true,
-                "prenormalization_sum": info.prenormalization_sum,
-                "evaluations": info.evaluations,
-            });
-            let peak = k.get(cx, cy);
-            let sum = k.sum();
-            let pid = if retain_psf {
-                let r = ctx.put("psf", meta.clone(), vec![image_member_owned("kernel", k.clone(), "fraction")], vec![]).map_err(|e| e.under(pointer))?;
-                let id = r.artifact_id.clone();
-                artifacts.push(r);
-                id
-            } else {
-                "ephemeral-psf".into()
-            };
-            let stage = json!({ "psf_artifact_id": pid, "fwhm_pixels": fwhm_pix, "profile": profile, "prenormalization_sum": info.prenormalization_sum, "peak": peak, "sum": sum });
-            Ok(((pid, k, meta), stage))
-        }
-    }
-}
-
 pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     if req.observations.is_empty() {
         return Err(Error::invalid("/observations", "Give at least one observation."));
@@ -248,9 +249,50 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     if req.outputs.directory.is_none() && !req.outputs.export_formats.is_empty() {
         ctx.warn("EXPORTS_SKIPPED", "outputs.export_formats was given without outputs.directory; only artifacts were produced.");
     }
-    if req.outputs.directory.is_some() && req.outputs.export_formats.is_empty() {
+    if req.outputs.directory.is_some() && req.outputs.export_formats.is_empty() && req.outputs.rgb.is_none() {
         req.outputs.export_formats.push(ExportKind::Fits);
     }
+    // Validate `outputs.fits_planes` and `outputs.rgb` upfront before running heavy compute.
+    if let Some(ref fps) = req.outputs.fits_planes {
+        const VALID_PLANES: &[&str] = &["image", "source_counts", "raw_counts", "expected_variance_counts", "expected_variance_calibrated"];
+        for (i, fp) in fps.iter().enumerate() {
+            if !VALID_PLANES.contains(&fp.as_str()) {
+                return Err(Error::invalid(&format!("/outputs/fits_planes/{i}"), format!("Unknown FITS plane '{fp}'."))
+                    .with_details(json!({ "available": VALID_PLANES })));
+            }
+        }
+    }
+    let rgb_band_indices: Option<Vec<usize>> = if let Some(ref rgb) = req.outputs.rgb {
+        if rgb.filename.is_empty() || rgb.filename.contains('/') || rgb.filename.contains('\\') || rgb.filename.contains("..") {
+            return Err(Error::invalid("/outputs/rgb/filename", "outputs.rgb.filename must be a plain filename without path separators."));
+        }
+        let indices: Vec<usize> = match &rgb.bands {
+            Some(bs) => {
+                if bs.len() < 2 {
+                    return Err(Error::invalid("/outputs/rgb/bands", "outputs.rgb.bands needs at least 2 bandpasses."));
+                }
+                let mut idxs = Vec::with_capacity(bs.len());
+                for (bi, b) in bs.iter().enumerate() {
+                    let pos = req
+                        .observations
+                        .iter()
+                        .position(|o| o.bandpass == *b || artpop_core::filters::bands_match(&o.bandpass, b))
+                        .ok_or_else(|| Error::invalid(&format!("/outputs/rgb/bands/{bi}"), format!("RGB band '{b}' is not in observations.")))?;
+                    idxs.push(pos);
+                }
+                idxs
+            }
+            None => {
+                if req.observations.len() < 2 {
+                    return Err(Error::invalid("/outputs/rgb", "outputs.rgb requires at least 2 observed bands."));
+                }
+                (0..req.observations.len()).collect()
+            }
+        };
+        Some(indices)
+    } else {
+        None
+    };
     req.source.geometry.validate("/source/geometry", ctx.config().limits.max_image_pixels)?;
     if req.source.offset_pixels.iter().any(|v| !v.is_finite()) {
         return Err(Error::nonfinite("/source/offset_pixels", "Offsets must be finite."));
@@ -271,18 +313,33 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     let want_fits = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Fits);
     let want_png = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Png);
     let want_csv = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Csv);
+    let want_rgb = req.outputs.rgb.is_some();
+    let want_fits_plane = |name: &str, default_on: bool| -> bool {
+        match &req.outputs.fits_planes {
+            Some(list) => list.iter().any(|p| p == name),
+            None => default_on,
+        }
+    };
     if let Some((_, ref dir_path)) = out_dir_path
         && !req.outputs.overwrite
     {
         let mut planned: Vec<PathBuf> = Vec::new();
         for obs in &req.observations {
             if want_fits {
-                planned.push(dir_path.join(format!("{}_image.fits", obs.bandpass)));
+                if want_fits_plane("image", true) {
+                    planned.push(dir_path.join(format!("{}_image.fits", obs.bandpass)));
+                }
                 if req.render.kind == RenderKind::Artificial {
-                    planned.push(dir_path.join(format!("{}_source_counts.fits", obs.bandpass)));
-                    planned.push(dir_path.join(format!("{}_raw_counts.fits", obs.bandpass)));
-                    if req.outputs.include_variance {
+                    if want_fits_plane("source_counts", true) {
+                        planned.push(dir_path.join(format!("{}_source_counts.fits", obs.bandpass)));
+                    }
+                    if want_fits_plane("raw_counts", true) {
+                        planned.push(dir_path.join(format!("{}_raw_counts.fits", obs.bandpass)));
+                    }
+                    if want_fits_plane("expected_variance_counts", req.outputs.include_variance) {
                         planned.push(dir_path.join(format!("{}_expected_variance_counts.fits", obs.bandpass)));
+                    }
+                    if want_fits_plane("expected_variance_calibrated", req.outputs.include_variance) {
                         planned.push(dir_path.join(format!("{}_expected_variance_calibrated.fits", obs.bandpass)));
                     }
                 }
@@ -290,6 +347,9 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
             if want_png {
                 planned.push(dir_path.join(format!("{}_preview.png", obs.bandpass)));
             }
+        }
+        if let Some(ref rgb) = req.outputs.rgb {
+            planned.push(dir_path.join(&rgb.filename));
         }
         if want_csv {
             planned.push(dir_path.join("population.csv"));
@@ -394,8 +454,11 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     let mut stages = serde_json::Map::new();
 
     // 1. Population (O(1)-RAM streaming build, ~50 KB self-contained recipe).
-    let (rp, iso_id, iso_ref) = build_recipe_population(ctx, &req.population, "component-0").map_err(|e| e.under("/population"))?;
-    if let Some(i) = iso_ref {
+    let persist_iso = retains(RetainKind::Isochrone) || retains(RetainKind::Population) || retains(RetainKind::Source);
+    let (rp, iso_id, iso_ref) = build_recipe_population_opt(ctx, &req.population, "component-0", persist_iso).map_err(|e| e.under("/population"))?;
+    if retains(RetainKind::Isochrone)
+        && let Some(i) = iso_ref
+    {
         artifacts.push(i);
     }
     let pop_ref = if retains(RetainKind::Population) || retains(RetainKind::Source) {
@@ -604,12 +667,14 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     let render_kind = req.render.kind;
 
     let inline_meta_ref = inline_meta.as_ref();
-    let band_outputs: Result<Vec<(Value, Vec<crate::store::ArtifactRef>)>> = req
+    let fits_planes_ref = req.outputs.fits_planes.as_deref();
+    type BandOutput = (Value, Vec<crate::store::ArtifactRef>, Option<(String, Image)>);
+    let band_outputs: Result<Vec<BandOutput>> = req
         .observations
         .par_iter()
         .zip(deposited.into_par_iter())
         .enumerate()
-        .map(|(i, (obs, (mut img, st, marked_outside)))| -> Result<(Value, Vec<crate::store::ArtifactRef>)> {
+        .map(|(i, (obs, (mut img, st, marked_outside)))| -> Result<BandOutput> {
             let p = format!("/observations/{i}");
             let mut timings = Timings::start();
             timings.0.push(("deposit", dep_ms_each));
@@ -620,11 +685,11 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
             let smooth = match render_kind {
                 RenderKind::Ideal => {
                     let units = SmoothUnits::Flux { zpt: output_zpt };
-                    render_smooth_components(&rs.smooth, &rs.geometry, &obs.bandpass, None, &units, &mut img).map_err(|e| e.under(&p))?
+                    render_smooth_components(store, &rs.smooth, &rs.geometry, &obs.bandpass, None, &units, &mut img).map_err(|e| e.under(&p))?
                 }
                 RenderKind::Artificial => {
                     let units = SmoothUnits::Counts { instrument: inst_built.as_ref().unwrap(), exposure_s: obs.exposure_s.unwrap(), zpt: output_zpt };
-                    render_smooth_components(&rs.smooth, &rs.geometry, &obs.bandpass, None, &units, &mut img).map_err(|e| e.under(&p))?
+                    render_smooth_components(store, &rs.smooth, &rs.geometry, &obs.bandpass, None, &units, &mut img).map_err(|e| e.under(&p))?
                 }
             };
             timings.lap("smooth");
@@ -673,7 +738,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                         timings.lap("store");
                         let id = a.artifact_id.clone();
                         band_arts.push(a);
-                        (Some(id), (want_fits || want_png).then_some((width, height, shared)))
+                        (Some(id), (want_fits || want_png || want_rgb).then_some((width, height, shared)))
                     } else {
                         (None, Some((width, height, std::sync::Arc::new(img.data))))
                     };
@@ -756,7 +821,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                         timings.lap("store");
                         let id = a.artifact_id.clone();
                         band_arts.push(a);
-                        let (sk, rk) = if want_fits || want_png { (Some((width, height, src_arc)), Some((width, height, raw_arc))) } else { (None, None) };
+                        let (sk, rk) = if want_fits || want_png || want_rgb { (Some((width, height, src_arc)), Some((width, height, raw_arc))) } else { (None, None) };
                         (Some(id), sk, rk)
                     } else {
                         (None, Some((width, height, std::sync::Arc::new(img.data))), Some((width, height, std::sync::Arc::new(raw.data))))
@@ -786,6 +851,12 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
             };
 
             let mut entry = json!({ "bandpass": obs.bandpass, "observation_artifact_id": oid, "summary": summary });
+            let keep_plane = |name: &str, default_on: bool| -> bool {
+                match fits_planes_ref {
+                    Some(list) => list.iter().any(|p| p == name),
+                    None => default_on,
+                }
+            };
             if let Some((ref dir_raw, ref dir_path)) = out_dir_path {
                 let mut files = Vec::new();
                 if want_fits {
@@ -802,22 +873,32 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                     let mut jobs: Vec<FitsJob<'_>> = Vec::new();
                     match render_kind {
                         RenderKind::Ideal => {
-                            let (w, h, ref data) = *ideal_opt.as_ref().unwrap();
-                            let name = format!("{}_image.fits", obs.bandpass);
-                            jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{name}"), path: dir_path.join(&name), width: w, height: h, slice: data.as_slice(), affine: None, plane: "image".into(), unit: unit.clone() });
+                            if keep_plane("image", true) {
+                                let (w, h, ref data) = *ideal_opt.as_ref().unwrap();
+                                let name = format!("{}_image.fits", obs.bandpass);
+                                jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{name}"), path: dir_path.join(&name), width: w, height: h, slice: data.as_slice(), affine: None, plane: "image".into(), unit: unit.clone() });
+                            }
                         }
                         RenderKind::Artificial => {
                             let (w, h, ref sc) = *src_opt.as_ref().unwrap();
                             let (_, _, ref rc) = *raw_opt.as_ref().unwrap();
-                            let n_img = format!("{}_image.fits", obs.bandpass);
-                            jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{n_img}"), path: dir_path.join(&n_img), width: w, height: h, slice: rc.as_slice(), affine: Some(AffineTransform { add1: -sky, add2: 0.0, mul: cal }), plane: "image".into(), unit: unit.clone() });
-                            let n_sc = format!("{}_source_counts.fits", obs.bandpass);
-                            jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{n_sc}"), path: dir_path.join(&n_sc), width: w, height: h, slice: sc.as_slice(), affine: None, plane: "source_counts".into(), unit: "counts".into() });
-                            let n_rc = format!("{}_raw_counts.fits", obs.bandpass);
-                            jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{n_rc}"), path: dir_path.join(&n_rc), width: w, height: h, slice: rc.as_slice(), affine: None, plane: "raw_counts".into(), unit: "counts".into() });
-                            if include_variance {
+                            if keep_plane("image", true) {
+                                let n_img = format!("{}_image.fits", obs.bandpass);
+                                jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{n_img}"), path: dir_path.join(&n_img), width: w, height: h, slice: rc.as_slice(), affine: Some(AffineTransform { add1: -sky, add2: 0.0, mul: cal }), plane: "image".into(), unit: unit.clone() });
+                            }
+                            if keep_plane("source_counts", true) {
+                                let n_sc = format!("{}_source_counts.fits", obs.bandpass);
+                                jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{n_sc}"), path: dir_path.join(&n_sc), width: w, height: h, slice: sc.as_slice(), affine: None, plane: "source_counts".into(), unit: "counts".into() });
+                            }
+                            if keep_plane("raw_counts", true) {
+                                let n_rc = format!("{}_raw_counts.fits", obs.bandpass);
+                                jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{n_rc}"), path: dir_path.join(&n_rc), width: w, height: h, slice: rc.as_slice(), affine: None, plane: "raw_counts".into(), unit: "counts".into() });
+                            }
+                            if keep_plane("expected_variance_counts", include_variance) {
                                 let n_vc = format!("{}_expected_variance_counts.fits", obs.bandpass);
                                 jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{n_vc}"), path: dir_path.join(&n_vc), width: w, height: h, slice: sc.as_slice(), affine: Some(AffineTransform { add1: sky, add2: rn2, mul: 1.0 }), plane: "expected_variance_counts".into(), unit: "counts^2".into() });
+                            }
+                            if keep_plane("expected_variance_calibrated", include_variance) {
                                 let n_vcal = format!("{}_expected_variance_calibrated.fits", obs.bandpass);
                                 jobs.push(FitsJob { raw_dest: format!("{dir_raw}/{n_vcal}"), path: dir_path.join(&n_vcal), width: w, height: h, slice: sc.as_slice(), affine: Some(AffineTransform { add1: sky, add2: rn2, mul: cal * cal }), plane: "expected_variance_calibrated".into(), unit: format!("({unit})^2") });
                             }
@@ -856,14 +937,146 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                 }
                 entry["exports"] = json!(files);
             }
-            Ok((entry, band_arts))
+            let rgb_plane = if want_rgb {
+                let cal_img = match render_kind {
+                    RenderKind::Ideal => {
+                        let (w, h, ref data) = *ideal_opt.as_ref().unwrap();
+                        Image { width: w, height: h, data: data.as_ref().clone() }
+                    }
+                    RenderKind::Artificial => {
+                        let (w, h, ref rc) = *raw_opt.as_ref().unwrap();
+                        let mut data = rc.as_ref().clone();
+                        AffineTransform { add1: -sky, add2: 0.0, mul: cal }.apply_slice_in_place(&mut data);
+                        Image { width: w, height: h, data }
+                    }
+                };
+                Some((obs.bandpass.clone(), cal_img))
+            } else {
+                None
+            };
+            Ok((entry, band_arts, rgb_plane))
         })
         .collect();
 
     let mut observations = Vec::with_capacity(req.observations.len());
-    for (entry, band_arts) in band_outputs? {
+    let mut rgb_planes: Vec<Option<(String, Image)>> = Vec::with_capacity(req.observations.len());
+    for (entry, band_arts, rgb_plane) in band_outputs? {
         observations.push(entry);
         artifacts.extend(band_arts);
+        rgb_planes.push(rgb_plane);
+    }
+
+    let mut rgb_preview_id: Option<String> = None;
+    let mut rgb_path_out: Option<String> = None;
+    if let (Some(rgb_spec), Some(indices)) = (&req.outputs.rgb, &rgb_band_indices) {
+        let (def_q, def_stretch, mut adv) = resolve_rgb_preset(Some(rgb_spec.preset));
+        let q = rgb_spec.q.unwrap_or(def_q);
+        let stretch = rgb_spec.stretch.unwrap_or(def_stretch);
+        if let Some(hr) = rgb_spec.hue_range {
+            adv.hue_range = Some(hr);
+        }
+        if let Some(sat) = rgb_spec.saturation {
+            adv.saturation = Some(sat);
+        }
+        if let Some(hdr) = rgb_spec.hdr_diffuse_strength {
+            adv.hdr_diffuse_strength = if hdr > 0.0 { Some(hdr) } else { None };
+        }
+        if let Some(hs) = rgb_spec.hdr_diffuse_scale {
+            adv.hdr_diffuse_scale = Some(hs);
+        }
+        if let Some(hr) = rgb_spec.hdr_highlight_rolloff {
+            adv.hdr_highlight_rolloff = if hr > 0.0 { Some(hr) } else { None };
+        }
+        if let Some(auto_s) = rgb_spec.auto_stretch {
+            adv.auto_stretch = auto_s;
+        } else if rgb_spec.stretch.is_some() {
+            adv.auto_stretch = false;
+        }
+        if let Some(ask) = rgb_spec.auto_sky {
+            adv.auto_sky = ask;
+        }
+        if let Some(bs) = rgb_spec.black_sigma {
+            adv.black_sigma = Some(bs);
+        }
+        if let Some(pm) = rgb_spec.psf_match_chroma {
+            adv.psf_match_chroma = pm;
+        }
+        if rgb_spec.disable_white_balance {
+            adv.white_balance = None;
+        } else if let Some(ref wb) = rgb_spec.white_balance {
+            adv.white_balance = Some(wb.clone());
+        }
+        if let Some(cs) = rgb_spec.chroma_sigma {
+            adv.chroma_sigma = if cs > 0.0 { Some(cs) } else { None };
+        }
+        if let Some(gm) = rgb_spec.gamma {
+            adv.gamma = Some(gm);
+        }
+        if let Some(ns) = rgb_spec.neutral_shadows {
+            adv.neutral_shadows = if ns > 0.0 { Some(ns) } else { None };
+        }
+        if let Some(dc) = rgb_spec.desaturate_cores {
+            adv.desaturate_cores = if dc > 0.0 { Some(dc) } else { None };
+        }
+        if let Some(ref th) = rgb_spec.tame_halos {
+            adv.tame_halos = Some(th.clone());
+        }
+        if let Some(ref sc) = rgb_spec.scales
+            && sc.len() != indices.len()
+        {
+            return Err(Error::invalid("/outputs/rgb/scales", format!("outputs.rgb.scales length ({}) must match band count ({}).", sc.len(), indices.len())));
+        }
+        let mut band_names = Vec::with_capacity(indices.len());
+        let mut band_inputs = Vec::with_capacity(indices.len());
+        for (bi, &idx) in indices.iter().enumerate() {
+            let (bp, img) = rgb_planes[idx].as_ref().unwrap();
+            band_names.push(bp.clone());
+            band_inputs.push(artpop_io::preview::BandInput {
+                image: img,
+                scale: rgb_spec.scales.as_ref().map_or(1.0, |sc| sc[bi]),
+                wavelength_um: artpop_io::preview::filter_wavelength_um(bp),
+                hue_deg: None,
+            });
+        }
+        let identity_3band = matches!(rgb_spec.preset, RgbPreset::Lupton) && band_inputs.len() == 3 && adv.hue_range.is_none();
+        let (png, diag) = artpop_io::preview::render_multiband_rgb(&band_inputs, identity_3band, q, stretch, 0.0, Origin::Lower, rgb_spec.max_size.clamp(16, 8192), &adv)?;
+        let png_bytes = png.len();
+        if let Some((ref dir_raw, ref dir_path)) = out_dir_path {
+            let dest = dir_path.join(&rgb_spec.filename);
+            write_atomic(&dest, &png, overwrite)?;
+            rgb_path_out = Some(format!("{dir_raw}/{}", rgb_spec.filename));
+        }
+        if retain_obs || out_dir_path.is_none() {
+            let obs_inputs: Vec<String> = indices
+                .iter()
+                .filter_map(|&idx| observations[idx]["observation_artifact_id"].as_str().map(String::from))
+                .collect();
+            let pmeta = json!({
+                "bands": band_names,
+                "preset": rgb_spec.preset,
+                "q": q,
+                "stretch": diag.resolved_stretch,
+                "advanced": adv,
+                "diagnostics": diag,
+                "media_type": "image/png"
+            });
+            let (pr, _) = store.put(Bundle { kind: "preview", created_by: "image.rgb".into(), inputs: obs_inputs, metadata: pmeta, members: vec![Member::file("png", png, "image/png")] })?;
+            rgb_preview_id = Some(pr.artifact_id.clone());
+            artifacts.push(pr);
+        }
+        stages.insert(
+            "rgb".into(),
+            json!({
+                "path": rgb_path_out,
+                "preview_artifact_id": rgb_preview_id,
+                "bytes": png_bytes,
+                "width": diag.width,
+                "height": diag.height,
+                "bands": band_names,
+                "preset": rgb_spec.preset,
+                "diagnostics": diag,
+            }),
+        );
     }
 
     if let Some((ref dir_raw, ref dir_path)) = out_dir_path
@@ -876,12 +1089,19 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     }
 
     stages.insert("observations".into(), json!(observations));
-    let mut out = OpOutput::new(json!({
+    let mut res = json!({
         "population_artifact_id": if retains(RetainKind::Population) { json!(pop_ref) } else { Value::Null },
         "source_artifact_id": if retains(RetainKind::Source) { json!(src_id) } else { Value::Null },
         "psf_artifact_id": psf_in_mem.map(|(id, _, _)| id),
         "stages": stages,
-    }));
+    });
+    if let Some(p) = rgb_path_out {
+        res["rgb_path"] = json!(p);
+    }
+    if let Some(pid) = rgb_preview_id {
+        res["rgb_preview_artifact_id"] = json!(pid);
+    }
+    let mut out = OpOutput::new(res);
     out.artifacts = artifacts;
     Ok(out)
 }

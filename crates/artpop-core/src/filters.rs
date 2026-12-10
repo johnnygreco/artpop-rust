@@ -103,7 +103,7 @@ const ROMAN_FILTER_ALIASES: &[(&str, &str, &str)] = &[
 /// canonical Roman WFI / WFIRST (`F062` ↔ `Roman_F062` ↔ `R062`) or
 /// JWST NIRCam (`F070W` ↔ `NIRCAM_F070W` ↔ `JWST_F070W`) alias.
 pub fn bands_match(a: &str, b: &str) -> bool {
-    if a == b {
+    if a.eq_ignore_ascii_case(b) {
         return true;
     }
     let roman_eq = ROMAN_FILTER_ALIASES.iter().any(|&(short, v25, wfirst)| {

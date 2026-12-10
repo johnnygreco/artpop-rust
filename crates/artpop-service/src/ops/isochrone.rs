@@ -266,7 +266,7 @@ fn ab() -> String {
 #[serde(deny_unknown_fields)]
 pub struct MistRequest {
     /// MIST version: `"2.5"` (default, alpha-enhanced; Dotter et al. 2026) or `"1.2"` (ArtPop 0.1.2 parity).
-    #[serde(default = "default_mist_ver")]
+    #[serde(default = "default_mist_ver", deserialize_with = "crate::types::deserialize_mist_version")]
     pub version: String,
     /// v/v_crit: 0.4 (default) or 0.0.
     #[serde(default = "rot04")]

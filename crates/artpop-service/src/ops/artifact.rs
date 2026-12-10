@@ -287,6 +287,7 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
             ];
             if let Some(b) = meta.get("bandpass").and_then(Value::as_str) {
                 keys.push(("BANDPASS", Key::Str(fits_key_str(b)), "filter"));
+                keys.push(("FILTER", Key::Str(fits_key_str(b)), "filter bandpass"));
             }
             for (k, field, c) in [("ZPT", "zpt", "magnitude zero point"), ("EXPTIME", "exposure_s", "exposure [s]"), ("SKYCNTS", "sky_counts", "sky counts per pixel"), ("CALIB", "calibration", "flux per count"), ("RDNOISE", "read_noise", "read noise [e-]")] {
                 if let Some(v) = meta.get(field).and_then(Value::as_f64) {
@@ -297,6 +298,28 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
                 keys.push(("PIXCONV", Key::Str(c.into()), "pixel coordinate convention"));
             }
             let cards: Vec<String> = meta.get("fits_cards").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+            if let Some(ps) = meta.pointer("/geometry/pixel_scale_arcsec").and_then(Value::as_f64)
+                && ps > 0.0
+                && ps.is_finite()
+            {
+                keys.push(("PIXSCALE", Key::F64(ps), "pixel scale [arcsec/pixel]"));
+                let has_wcs = cards.iter().any(|c| c.starts_with("CTYPE1") || c.starts_with("CD1_1") || c.starts_with("CDELT1"));
+                if !has_wcs {
+                    let deg = ps / 3600.0;
+                    keys.push(("WCSAXES", Key::I64(2), "synthetic tangent-plane WCS"));
+                    keys.push(("RADESYS", Key::Str("ICRS".into()), "synthetic coordinate reference frame"));
+                    keys.push(("CTYPE1", Key::Str("RA---TAN".into()), "tangent-plane RA"));
+                    keys.push(("CTYPE2", Key::Str("DEC--TAN".into()), "tangent-plane Dec"));
+                    keys.push(("CUNIT1", Key::Str("deg".into()), "axis 1 unit"));
+                    keys.push(("CUNIT2", Key::Str("deg".into()), "axis 2 unit"));
+                    keys.push(("CRPIX1", Key::F64((width as f64 + 1.0) * 0.5), "reference pixel X (1-based)"));
+                    keys.push(("CRPIX2", Key::F64((height as f64 + 1.0) * 0.5), "reference pixel Y (1-based)"));
+                    keys.push(("CRVAL1", Key::F64(0.0), "synthetic reference RA [deg]"));
+                    keys.push(("CRVAL2", Key::F64(0.0), "synthetic reference Dec [deg]"));
+                    keys.push(("CDELT1", Key::F64(-deg), "pixel scale along axis 1 [deg/pixel]"));
+                    keys.push(("CDELT2", Key::F64(deg), "pixel scale along axis 2 [deg/pixel]"));
+                }
+            }
             if dest.exists() && !req.overwrite {
                 return Err(Error::invalid("/destination", format!("{} exists; set overwrite to replace it.", dest.display())));
             }
@@ -565,6 +588,7 @@ pub fn export_fits_slice_in_memory(
     keys.push(("ALGPROF", Key::Str(artpop_core::ALGORITHM_PROFILE.into()), "algorithm profile"));
     if let Some(b) = meta.get("bandpass").and_then(Value::as_str) {
         keys.push(("BANDPASS", Key::Str(fits_key_str(b)), "filter"));
+        keys.push(("FILTER", Key::Str(fits_key_str(b)), "filter bandpass"));
     }
     for (k, field, c) in [
         ("ZPT", "zpt", "magnitude zero point"),
@@ -581,6 +605,28 @@ pub fn export_fits_slice_in_memory(
         keys.push(("PIXCONV", Key::Str(c.into()), "pixel coordinate convention"));
     }
     let cards: Vec<String> = meta.get("fits_cards").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if let Some(ps) = meta.pointer("/geometry/pixel_scale_arcsec").and_then(Value::as_f64)
+        && ps > 0.0
+        && ps.is_finite()
+    {
+        keys.push(("PIXSCALE", Key::F64(ps), "pixel scale [arcsec/pixel]"));
+        let has_wcs = cards.iter().any(|c| c.starts_with("CTYPE1") || c.starts_with("CD1_1") || c.starts_with("CDELT1"));
+        if !has_wcs {
+            let deg = ps / 3600.0;
+            keys.push(("WCSAXES", Key::I64(2), "synthetic tangent-plane WCS"));
+            keys.push(("RADESYS", Key::Str("ICRS".into()), "synthetic coordinate reference frame"));
+            keys.push(("CTYPE1", Key::Str("RA---TAN".into()), "tangent-plane RA"));
+            keys.push(("CTYPE2", Key::Str("DEC--TAN".into()), "tangent-plane Dec"));
+            keys.push(("CUNIT1", Key::Str("deg".into()), "axis 1 unit"));
+            keys.push(("CUNIT2", Key::Str("deg".into()), "axis 2 unit"));
+            keys.push(("CRPIX1", Key::F64((width as f64 + 1.0) * 0.5), "reference pixel X (1-based)"));
+            keys.push(("CRPIX2", Key::F64((height as f64 + 1.0) * 0.5), "reference pixel Y (1-based)"));
+            keys.push(("CRVAL1", Key::F64(0.0), "synthetic reference RA [deg]"));
+            keys.push(("CRVAL2", Key::F64(0.0), "synthetic reference Dec [deg]"));
+            keys.push(("CDELT1", Key::F64(-deg), "pixel scale along axis 1 [deg/pixel]"));
+            keys.push(("CDELT2", Key::F64(deg), "pixel scale along axis 2 [deg/pixel]"));
+        }
+    }
     let tmp = tmp_path(dest);
     let streamed = (|| -> Result<String> {
         let mut writer = artpop_io::fits::ImageWriter::create_with_digest(&tmp, width, height, &keys, &cards, compute_digest)?;

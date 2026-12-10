@@ -33,7 +33,7 @@ pub enum MistKind {
 #[serde(deny_unknown_fields)]
 pub struct MistInline {
     pub kind: MistKind,
-    #[serde(default = "v12")]
+    #[serde(default = "v12", deserialize_with = "crate::types::deserialize_mist_version")]
     pub version: String,
     #[serde(default = "rot")]
     pub rotation: f64,
@@ -60,8 +60,9 @@ fn ab() -> String {
     "AB".into()
 }
 
-/// Resolve an isochrone input; returns the isochrone and its artifact reference.
-pub fn resolve_isochrone(ctx: &Ctx, input: &IsochroneInput, pointer: &str) -> Result<(Isochrone, String, Option<crate::store::ArtifactRef>)> {
+/// Resolve an isochrone input; when `persist_inline` is false, inline MIST selections
+/// are resolved purely in memory without writing an isochrone artifact to disk.
+pub fn resolve_isochrone_opt(ctx: &Ctx, input: &IsochroneInput, pointer: &str, persist_inline: bool) -> Result<(Isochrone, String, Option<crate::store::ArtifactRef>)> {
     match input {
         IsochroneInput::Artifact(a) => Ok((load_isochrone(ctx, &a.artifact_id, &format!("{pointer}/artifact_id"))?, a.artifact_id.clone(), None)),
         IsochroneInput::Mist(m) => {
@@ -77,10 +78,19 @@ pub fn resolve_isochrone(ctx: &Ctx, input: &IsochroneInput, pointer: &str) -> Re
                 data_dir: m.data_dir.clone(),
             };
             let iso = mist_isochrone(ctx, &req).map_err(|e| if e.path.as_deref().is_some_and(|p| p.starts_with(pointer)) { e } else { e.under(pointer) })?;
-            let r = put_isochrone(ctx, &iso)?;
-            Ok((iso, r.artifact_id.clone(), Some(r)))
+            if persist_inline {
+                let r = put_isochrone(ctx, &iso)?;
+                Ok((iso, r.artifact_id.clone(), Some(r)))
+            } else {
+                Ok((iso, format!("ephemeral-mist:{}:{}:{}:{}", m.version, m.log_age_yr, m.feh, m.photometric_systems.join("+")), None))
+            }
         }
     }
+}
+
+/// Resolve an isochrone input; returns the isochrone and its artifact reference.
+pub fn resolve_isochrone(ctx: &Ctx, input: &IsochroneInput, pointer: &str) -> Result<(Isochrone, String, Option<crate::store::ArtifactRef>)> {
+    resolve_isochrone_opt(ctx, input, pointer, true)
 }
 
 fn ten_pc() -> Quantity {
@@ -138,7 +148,11 @@ pub struct BuildRequest {
 }
 
 pub fn build_recipe_population(ctx: &Ctx, req: &BuildRequest, stage_key: &str) -> Result<(crate::recipe::RecipePopulation, String, Option<crate::store::ArtifactRef>)> {
-    let (iso, iso_id, iso_ref) = resolve_isochrone(ctx, &req.isochrone, "/isochrone")?;
+    build_recipe_population_opt(ctx, req, stage_key, true)
+}
+
+pub fn build_recipe_population_opt(ctx: &Ctx, req: &BuildRequest, stage_key: &str, persist_inline_iso: bool) -> Result<(crate::recipe::RecipePopulation, String, Option<crate::store::ArtifactRef>)> {
+    let (iso, iso_id, iso_ref) = resolve_isochrone_opt(ctx, &req.isochrone, "/isochrone", persist_inline_iso)?;
     let imf = req.imf.build()?;
     let distance_pc = crate::units::length_pc(&req.distance, "/distance")?;
     artpop_core::error::require_positive(distance_pc, "/distance/value", "Distance")?;
@@ -971,7 +985,16 @@ pub fn sample_fraction(ctx: &Ctx, req: SampleFractionRequest) -> Result<OpOutput
     let ext = req.extinction_mag.resolve(&iso.filters, "/extinction_mag")?;
     let lim = MagLimit { magnitude: req.mag_limit.magnitude, band: req.mag_limit.band.clone(), frame: req.mag_limit.frame };
     let f = pop::sample_fraction(&iso, &imf, Some(&lim), d, &ext)?;
-    let mut out = OpOutput::new(json!({ "isochrone_artifact_id": iso_id, "sample_fraction": f, "distance_modulus": pop::distance_modulus(d) }));
+    let (brightest, faintest, frac_brighter) = pop::brighter_than_limit_stats(&iso, &imf, &lim, d, &ext)?;
+    let mut out = OpOutput::new(json!({
+        "isochrone_artifact_id": iso_id,
+        "sample_fraction": f,
+        "distance_modulus": pop::distance_modulus(d),
+        "brightest_apparent_mag": brightest,
+        "faintest_apparent_mag": faintest,
+        "frac_num_brighter_than_limit": frac_brighter,
+        "note": "sample_fraction follows ArtPop 0.1.2 (all live stars with initial_mass >= mass_limit, including faint post-AGB/WD tracks); frac_num_brighter_than_limit counts only live stars strictly brighter than mag_limit."
+    }));
     if let Some(r) = iso_ref {
         out = out.with(r);
     }

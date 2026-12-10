@@ -23,6 +23,34 @@ impl Quantity {
     }
 }
 
+/// Deserialize a MIST version accepting both strings (`"1.2"`, `"2.5"`) and bare JSON numbers (`1.2`, `2.5`)
+/// so CLI callers can write `--set version=1.2` without nested shell quotes.
+pub fn deserialize_mist_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
+    struct Vis;
+    impl<'de> serde::de::Visitor<'de> for Vis {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a MIST version string like \"2.5\" or \"1.2\" (or numeric 2.5 / 1.2)")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(v.to_owned())
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+            Ok(v)
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+            Ok(format!("{v:.1}"))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+    }
+    deserializer.deserialize_any(Vis)
+}
+
 /// Reference to an immutable artifact in the store.
 /// Accepts either a bare `"sha256:..."` string or `{"artifact_id": "sha256:..."}`.
 #[derive(Debug, Clone, Serialize)]
