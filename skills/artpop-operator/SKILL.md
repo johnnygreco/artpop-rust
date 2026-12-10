@@ -1,6 +1,6 @@
 ---
 name: artpop-operator
-description: Operate artpop-rust cleanly over MCP or CLI to synthesize stellar populations, build spatial sources (King, Plummer, Sersic, uniform, grids, inline stars), convolve with analytic or empirical PSFs, and render calibrated FITS and HDR RGB PNGs. Use whenever running astronomical image simulations with artpop-rust.
+description: Run astronomical image and stellar population simulations via the artpop-rust CLI or MCP server. Use when invoking artpop-rust operations, configuring MCP, importing isochrones/PSFs/filters, or exporting FITS and PNG products.
 ---
 
 # Operating `artpop-rust` (CLI & MCP)

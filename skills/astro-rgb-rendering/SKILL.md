@@ -1,6 +1,6 @@
 ---
 name: astro-rgb-rendering
-description: Best practices for rendering publication-grade multi-band astronomical RGB composites with artpop-rust's image.rgb (region white balancing, linear downsampling before stretch, HDR highlight roll-off, chroma smoothing, neutral shadows) and running a tight visual QA loop.
+description: Render publication-quality multi-band astronomical RGB composites with artpop-rust image.rgb using region white balancing, HDR highlight roll-off, chroma smoothing, and neutral shadows. Use when creating color images, tuning stretches, or fixing color/halo artifacts.
 ---
 
 # Astronomical RGB Rendering & Visual QA (`image.rgb`)
