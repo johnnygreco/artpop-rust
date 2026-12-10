@@ -51,10 +51,13 @@ pub struct SourceSpec {
     pub label_type: Option<String>,
     #[serde(default = "yes")]
     pub smooth_light: bool,
+    /// Optional foreground/field stars injected directly on top of the simulated source before PSF convolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_stars: Option<crate::ops::source::InlineStarsInput>,
 }
 
-/// An inline analytic PSF build request OR an existing imported PSF artifact.
-/// Custom `Deserialize` branches on `artifact_id` so invalid fields keep exact JSON paths.
+/// An inline analytic PSF build request OR an existing imported PSF artifact (`"sha256:..."` or `{"artifact_id": "..."}`).
+/// Custom `Deserialize` branches on string / `artifact_id` so invalid fields keep exact JSON paths.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PsfSpec {
@@ -65,7 +68,7 @@ pub enum PsfSpec {
 impl<'de> Deserialize<'de> for PsfSpec {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let v = Value::deserialize(deserializer)?;
-        let is_artifact = v.as_object().is_some_and(|m| m.contains_key("artifact_id"));
+        let is_artifact = v.is_string() || v.as_object().is_some_and(|m| m.contains_key("artifact_id"));
         if is_artifact {
             ArtifactInput::deserialize(v).map(PsfSpec::Artifact).map_err(serde::de::Error::custom)
         } else {
@@ -432,7 +435,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     }
 
     let t_dep = std::time::Instant::now();
-    let deposited = rs.deposit_multi_band_streaming(
+    let mut deposited = rs.deposit_multi_band_streaming(
         &band_specs,
         rs.geometry.coordinates,
         rs.geometry.width,
@@ -441,6 +444,77 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         ctx.exec.max_grid_pixels,
         InvalidPolicy::Error,
     )?;
+
+    // Optional foreground/field inline stars deposited directly on top of every band before PSF convolution.
+    if let Some(ref inl) = req.source.inline_stars {
+        if inl.stars.len() > ctx.config().limits.max_inline_values {
+            return Err(Error::new(artpop_core::ErrorCode::ResourceLimit, "Inline stars exceed max_inline_values; use a CSV catalog.").at("/source/inline_stars"));
+        }
+        let mut xs = Vec::with_capacity(inl.stars.len());
+        let mut ys = Vec::with_capacity(inl.stars.len());
+        let mut inside = Vec::with_capacity(inl.stars.len());
+        let mut band_weights: Vec<Vec<f64>> = vec![Vec::with_capacity(inl.stars.len()); req.observations.len()];
+        for (r, star) in inl.stars.iter().enumerate() {
+            let x = star.x + req.source.offset_pixels[0];
+            let y = star.y + req.source.offset_pixels[1];
+            if !x.is_finite() || !y.is_finite() {
+                return Err(Error::nonfinite(&format!("/source/inline_stars/{r}"), "Inline star coordinate is not finite."));
+            }
+            let ins = rs.geometry.coordinates.inside(x, y, rs.geometry.width, rs.geometry.height);
+            if !ins {
+                match req.source.outside {
+                    OutsidePolicy::Error => return Err(Error::new(artpop_core::ErrorCode::OutOfDomain, format!("Inline star {r} lies outside the frame.")).at("/source/outside")),
+                    OutsidePolicy::Drop => continue,
+                    OutsidePolicy::RetainMarked => {}
+                }
+            }
+            for (bi, obs) in req.observations.iter().enumerate() {
+                let m = star
+                    .mags
+                    .get(&obs.bandpass)
+                    .or_else(|| star.mags.iter().find(|(k, _)| artpop_core::filters::bands_match(k, &obs.bandpass)).map(|(_, v)| v))
+                    .copied()
+                    .ok_or_else(|| {
+                        Error::invalid(
+                            &format!("/source/inline_stars/{r}/mags"),
+                            format!("Inline star {r} is missing magnitude for observed bandpass '{}'.", obs.bandpass),
+                        )
+                    })?;
+                if !m.is_finite() {
+                    return Err(Error::nonfinite(&format!("/source/inline_stars/{r}/mags/{}", obs.bandpass), "Inline star magnitude must be finite."));
+                }
+                band_weights[bi].push(band_specs[bi].1 * 10f64.powf(-0.4 * m));
+            }
+            xs.push(x);
+            ys.push(y);
+            inside.push(ins);
+        }
+        if !xs.is_empty() {
+            for (bi, (img, st, _)) in deposited.iter_mut().enumerate() {
+                let (add_img, add_st) = artpop_core::image::deposit(
+                    rs.geometry.coordinates,
+                    rs.geometry.width,
+                    rs.geometry.height,
+                    &xs,
+                    &ys,
+                    Some(&band_weights[bi]),
+                    Some(&inside),
+                    InvalidPolicy::Error,
+                )?;
+                for (d, a) in img.data.iter_mut().zip(&add_img.data) {
+                    *d += a;
+                }
+                st.generated += add_st.generated;
+                st.selected += add_st.selected;
+                st.deposited += add_st.deposited;
+                st.outside += add_st.outside;
+                st.selected_signal += add_st.selected_signal;
+                st.deposited_signal += add_st.deposited_signal;
+                st.outside_signal += add_st.outside_signal;
+            }
+            stages.insert("inline_stars_injected".into(), json!(xs.len()));
+        }
+    }
     let dep_ms_each = t_dep.elapsed().as_secs_f64() * 1000.0 / req.observations.len() as f64;
 
     let store = ctx.store();

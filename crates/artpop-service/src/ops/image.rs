@@ -18,13 +18,59 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// An image-like artifact plane.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+/// Accepts either a bare `"sha256:..."` ID string (default plane) or `{"artifact_id": "sha256:...", "plane": "..."}`.
+#[derive(Debug, Clone, Serialize)]
 pub struct ImageRef {
     pub artifact_id: String,
     /// Observation plane (default `image`); ignored for image/psf/grid artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ImageRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Obj {
+            artifact_id: String,
+            #[serde(default)]
+            plane: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Str(String),
+            Obj(Obj),
+        }
+        match Helper::deserialize(deserializer)? {
+            Helper::Str(artifact_id) => Ok(ImageRef { artifact_id, plane: None }),
+            Helper::Obj(Obj { artifact_id, plane }) => Ok(ImageRef { artifact_id, plane }),
+        }
+    }
+}
+
+impl JsonSchema for ImageRef {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ImageRef".into()
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Image or observation plane reference: bare `sha256:...` ID string or `{\"artifact_id\": \"sha256:...\", \"plane\": \"image\"}`.",
+            "anyOf": [
+                { "type": "string" },
+                {
+                    "type": "object",
+                    "required": ["artifact_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "artifact_id": { "type": "string" },
+                        "plane": { "type": ["string", "null"], "default": null }
+                    }
+                }
+            ]
+        })
+    }
 }
 
 pub struct LoadedImage {

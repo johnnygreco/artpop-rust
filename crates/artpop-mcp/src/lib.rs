@@ -33,7 +33,7 @@ const MAX_INLINE_PREVIEW_BYTES: usize = 512 * 1024;
 
 /// Tool surface advertised by `tools/list`.
 /// - `Full` exposes every registered operation (default).
-/// - `Core` exposes a curated 21-tool subset for lean agent context windows;
+/// - `Core` exposes a curated 23-tool subset for lean agent context windows;
 ///   any operation can still be called directly if referenced by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum McpProfile {
@@ -59,10 +59,12 @@ pub const CORE_OPERATIONS: &[&str] = &[
     "psf.build",
     "psf.import",
     "psf.transform",
+    "observe.ideal",
     "observe.artificial",
     "simulate.run",
     "image.preview",
     "image.rgb",
+    "artifact.import",
     "artifact.export",
 ];
 
@@ -89,6 +91,22 @@ fn object(v: Value) -> Arc<serde_json::Map<String, Value>> {
     }
 }
 
+fn compact_mcp_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["schema_version", "status", "operation", "artifacts", "warnings"],
+        "properties": {
+            "schema_version": { "const": "1" },
+            "status": { "enum": ["completed", "accepted", "error"] },
+            "operation": { "type": "string" },
+            "result": { "type": "object" },
+            "artifacts": { "type": "array" },
+            "warnings": { "type": "array" },
+            "error": { "type": ["object", "null"] }
+        }
+    })
+}
+
 pub fn tool_for(d: &OperationDef) -> Tool {
     let e = d.effects;
     let ann = ToolAnnotations::with_title(d.id)
@@ -100,13 +118,17 @@ pub fn tool_for(d: &OperationDef) -> Tool {
         "{} (operation `{}`; {}{}cost: {}).",
         d.summary,
         d.id,
-        if d.stochastic { "stochastic, requires execution.seed (16 hex digits); " } else { "" },
+        if d.stochastic { "stochastic, requires execution.seed (int, 0x hex, 16-hex, or 'random'); " } else { "" },
         if e.writes_artifacts { "writes content-addressed artifacts; " } else if e.writes_files { "writes files; " } else { "" },
         d.cost
     );
-    Tool::new(d.mcp_name(), description, object(d.input_schema()))
+    let mut input_schema = d.input_schema();
+    if let Value::Object(ref mut m) = input_schema {
+        m.remove("$schema");
+    }
+    Tool::new(d.mcp_name(), description, object(input_schema))
         .with_title(d.id)
-        .with_raw_output_schema(object(registry::envelope_schema()))
+        .with_raw_output_schema(object(compact_mcp_output_schema()))
         .with_annotations(ann)
 }
 
@@ -185,12 +207,12 @@ fn render_prompt(name: &str, args: &serde_json::Map<String, Value>) -> Result<Ge
             let dist = arg("distance_mpc", "5");
             let text = format!(
                 "Simulate a mock galaxy at {dist} Mpc with {morph} morphology in bands [{bands}] using artpop-rust:\n\
-                 1. Check available MIST datasets with `artpop_data_list` (or import a CSV/PARSEC isochrone via `artpop_isochrone_import`).\n\
-                 2. Run the entire pipeline in one fast call via `artpop_simulate_run` (it builds the population, spatial model, PSF, and all bands in memory, and exports FITS/PNG directly):\n\
-                    - Pass `execution: {{\"seed\": \"0000000000000064\"}}` (16 lowercase hex digits).\n\
-                    - Set `outputs.retain` (e.g. `[\"observations\"]`) if you do not need intermediate population/source artifacts persisted.\n\
-                 3. Preview any observation plane with `artpop_image_preview` (returns an inline PNG image!) or make a color image with `artpop_image_rgb`.\n\
-                 4. Inspect the schema & example anytime with `artpop_system_schema` (`operation: \"simulate.run\"`)."
+                 1. Check available MIST datasets with `artpop_data_list`. If missing, fetch with `artpop_data_fetch` (e.g. `photometric_system: \"LSST\"`) or import a custom CSV/PARSEC isochrone via `artpop_isochrone_import`.\n\
+                 2. Run the entire pipeline in one fast call via `artpop_simulate_run` (it builds the population, spatial model, optional `source.inline_stars`, PSF, and all bands in memory, and exports FITS/PNG directly):\n\
+                    - Pass `execution: {{\"seed\": 100}}` (integers, `\"0x...\"`, 16-hex strings, or `\"random\"` all work).\n\
+                    - Set `outputs.directory` (defaults `export_formats` to `[\"fits\"]`) and optionally `outputs.retain: [\"observations\"]`.\n\
+                 3. Preview any observation plane with `artpop_image_preview` or render an RGB composite with `artpop_image_rgb` (`preset: \"galaxy\"` or `\"cluster\"`; returns an inline PNG!).\n\
+                 4. Inspect the full schema & runnable example anytime with `artpop_system_schema` (`operation: \"simulate.run\"`)."
             );
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("Guided mock galaxy simulation workflow"))
         }
@@ -199,9 +221,9 @@ fn render_prompt(name: &str, args: &serde_json::Map<String, Value>) -> Result<Ge
             let g = arg("green_band", "LSST_r");
             let b = arg("blue_band", "LSST_g");
             let text = format!(
-                "Produce a 3-band Lupton asinh RGB composite ({r} / {g} / {b}) with artpop-rust:\n\
-                 1. Run `artpop_simulate_run` with observations for `{b}`, `{g}`, and `{r}` so all three bands share the exact same stars and positions.\n\
-                 2. Pass the three returned `observation_artifact_id` values to `artpop_image_rgb` as `red` (`{r}`), `green` (`{g}`), and `blue` (`{b}`) with `q: 8`, `stretch: 5` (the tool returns an inline PNG preview!).\n\
+                "Produce a presentation-grade RGB composite ({r} / {g} / {b}) with artpop-rust:\n\
+                 1. Ensure an isochrone is available (`artpop_data_list` / `artpop_data_fetch` or `artpop_isochrone_import`), then run `artpop_simulate_run` for `{b}`, `{g}`, and `{r}` so all bands share exact star positions.\n\
+                 2. Pass the returned `observation_artifact_id` values directly as bare strings to `artpop_image_rgb` (`red`, `green`, `blue` or N-band `bands`) with `preset: \"cluster\"` or `\"galaxy\"` (returns an inline PNG preview!).\n\
                  3. Export the PNG to disk if requested via `artpop_artifact_export` (`format: \"png\"`)."
             );
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("Guided 3-band RGB composite workflow"))
@@ -211,8 +233,8 @@ fn render_prompt(name: &str, args: &serde_json::Map<String, Value>) -> Result<Ge
             let n = arg("num_stars", "100000");
             let text = format!(
                 "Build and analyze a {n}-star SSP with the {imf} IMF using artpop-rust:\n\
-                 1. Import an isochrone (`artpop_isochrone_import`) or select a MIST isochrone (`artpop_isochrone_mist`).\n\
-                 2. Build the population via `artpop_population_build` with `imf: {{\"kind\": \"{imf}\"}}`, `normalization: {{\"kind\": \"count\", \"value\": {n}}}`, and `execution: {{\"seed\": \"000000000000002a\"}}`.\n\
+                 1. Import an isochrone (`artpop_isochrone_import`) or select a MIST isochrone (`artpop_isochrone_mist`, fetching first with `artpop_data_fetch` if needed).\n\
+                 2. Build the population via `artpop_population_build` with `imf: {{\"kind\": \"{imf}\"}}`, `normalization: {{\"kind\": \"count\", \"value\": {n}}}`, and `execution: {{\"seed\": 42}}`.\n\
                  3. Compute integrated magnitudes, SBF magnitudes, and colors with `artpop_population_photometry`.\n\
                  4. Inspect evolutionary phase counts with `artpop_population_phases` and page sample stars with `artpop_population_query`."
             );
@@ -237,8 +259,8 @@ fn render_prompt(name: &str, args: &serde_json::Map<String, Value>) -> Result<Ge
                 "Simulate a Roman Space Telescope WFI globular cluster ({mass} Msun at {dist} kpc in [{bands}]) with artpop-rust:\n\
                  1. Fetch/load MIST v1.2 WFIRST/Roman isochrones (`artpop_data_fetch` with `photometric_system: \"WFIRST\"` or import an EHB-adjusted Roman AB CSV via `artpop_isochrone_import`).\n\
                  2. Import per-band NASA GSFC WFI PSFs (`artpop_psf_import` with `extname: \"DET_SAMP\"` or `\"OVERSAMP\"`) and optionally apply detector/drizzle blur via `artpop_psf_transform` (`target_fwhm_pixels` + `bin_factor`).\n\
-                 3. Run `artpop_simulate_run` with `spatial_model: {{\"kind\": \"king\", \"core_radius\": {{\"value\": 0.56, \"unit\": \"arcmin\"}}, \"concentration\": 1.53}}` (or `plummer`), `pixel_scale_arcsec: 0.11`, `boundary: \"fill\"`, per-band empirical `observations[i].psf`, and Roman WFI02 AB zero points (`instrument.kind: \"instrumental\"`) with `execution: {{\"seed\": 42}}`.\n\
-                 4. Render an HDR color image with `artpop_image_rgb` using `white_balance: {{\"kind\": \"region\", ...}}`, `chroma_sigma: 0.6`, `neutral_shadows: 0.16`, and `hdr_highlight_rolloff: 0.35`."
+                 3. Run `artpop_simulate_run` with `spatial_model: {{\"kind\": \"king\", \"core_radius\": {{\"value\": 0.56, \"unit\": \"arcmin\"}}, \"concentration\": 1.53}}` (optionally adding bright foreground stars via `source.inline_stars`), `pixel_scale_arcsec: 0.11`, `boundary: \"fill\"`, per-band empirical `observations[i].psf`, and Roman effective-area filters (`artpop_filters_import` with `transmission_kind: \"effective_area_m2\"`) with `execution: {{\"seed\": 42}}`.\n\
+                 4. Render an HDR color image with `artpop_image_rgb` using `bands: [...]` and `preset: \"cluster\"` (warm amber hues `[240, 15]`, full-frame sky, PSF-matched chroma, Malin diffuse HDR, and OKLab saturation)."
             );
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("Guided Roman WFI globular cluster simulation workflow"))
         }

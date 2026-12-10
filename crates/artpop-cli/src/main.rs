@@ -171,7 +171,7 @@ enum McpAction {
     Serve {
         #[arg(long, default_value = "stdio")]
         transport: String,
-        /// Tool surface advertised by `tools/list`: `core` (curated 21-tool subset, default) or `full` (all 69).
+        /// Tool surface advertised by `tools/list`: `core` (curated 23-tool subset, default) or `full` (all 69).
         #[arg(long, value_enum, default_value_t = McpProfileArg::Core)]
         profile: McpProfileArg,
         /// Extra directories requests may read or write (defaults to cwd if safe; artifact & data dirs are always allowed).
@@ -237,9 +237,9 @@ struct SetupArgs {
     /// MCP launcher command: `auto` (uses `uvx` when invoked from uvx cache), `binary`, or `uvx`.
     #[arg(long, value_enum, default_value_t = McpCmdArg::Auto)]
     mcp_command: McpCmdArg,
-    /// Advertise the full 69-tool MCP surface instead of the curated 21-tool `core` profile.
-    #[arg(long)]
-    full_profile: bool,
+    /// Tool surface advertised by MCP `tools/list`: `core` (curated 23-tool subset, default) or `full` (all 69).
+    #[arg(long, value_enum, default_value_t = McpProfileArg::Core)]
+    profile: McpProfileArg,
     /// Preview all planned skill/config changes without writing any files.
     #[arg(long)]
     dry_run: bool,
@@ -270,6 +270,7 @@ enum SkillsAction {
 enum RgbPresetArg {
     Cluster,
     Galaxy,
+    #[value(alias = "wide_mosaic")]
     WideMosaic,
     Lupton,
 }
@@ -860,8 +861,21 @@ fn main() {
                 eprintln!("Unknown domain '{}'. Run `artpop-rust operations` for all domains.", domain.unwrap_or_default());
                 2
             } else {
-                for d in ops {
-                    println!("{:28} {:34} {}", d.id, d.mcp_name(), d.summary);
+                if g.format == Format::Text || (std::io::stdout().is_terminal() && !g.pretty) {
+                    for d in ops {
+                        println!("{:28} {:34} {}", d.id, d.mcp_name(), d.summary);
+                    }
+                } else {
+                    let items: Vec<Value> = ops
+                        .iter()
+                        .map(|d| json!({ "id": d.id, "mcp_name": d.mcp_name(), "domain": d.domain(), "summary": d.summary, "stochastic": d.stochastic }))
+                        .collect();
+                    let payload = json!({ "operations": items });
+                    if g.pretty || std::io::stdout().is_terminal() {
+                        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                    } else {
+                        println!("{}", serde_json::to_string(&payload).unwrap());
+                    }
                 }
                 0
             }
@@ -1114,7 +1128,7 @@ fn run_setup_cli(g: &Global, a: SetupArgs) -> i32 {
             McpCmdArg::Binary => setup::McpCommandMode::Binary,
             McpCmdArg::Uvx => setup::McpCommandMode::Uvx,
         },
-        mcp_profile_full: a.full_profile,
+        mcp_profile_full: a.profile == McpProfileArg::Full,
         dry_run: a.dry_run,
     };
     match setup::run_setup_with_roots(&home, &cwd, exe.as_deref(), &opts) {

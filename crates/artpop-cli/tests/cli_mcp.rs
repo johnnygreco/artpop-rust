@@ -445,6 +445,14 @@ async fn mcp_core_profile_and_config_defaults() {
     assert_eq!(tools.len(), artpop_mcp::CORE_OPERATIONS.len());
     assert!(tools.iter().any(|t| t.name == "artpop_simulate_run"));
     assert!(tools.iter().any(|t| t.name == "artpop_psf_transform"));
+    assert!(tools.iter().any(|t| t.name == "artpop_artifact_import"));
+    assert!(tools.iter().any(|t| t.name == "artpop_observe_ideal"));
+
+    // `operations` respects `--format json` vs `--format text`.
+    let ops_json = Command::new(BIN).args(["--format", "json", "operations", "image"]).output().unwrap();
+    assert!(ops_json.status.success());
+    let ops_val: Value = serde_json::from_slice(&ops_json.stdout).unwrap();
+    assert_eq!(ops_val["operations"].as_array().unwrap().len(), 7);
 
     let caps = client
         .call_tool(CallToolRequestParams::new("artpop_system_capabilities").with_arguments(json!({}).as_object().unwrap().clone()))

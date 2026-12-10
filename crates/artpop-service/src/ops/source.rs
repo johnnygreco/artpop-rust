@@ -113,12 +113,61 @@ pub struct InlineStar {
     pub mags: IndexMap<String, f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+/// Inline foreground/field star list.
+/// Accepts either a bare list `[{"x": 100, "y": 100, "mags": {"F062": 12.0}}]`
+/// or an object `{"stars": [...], "magnitude_system": "AB"}`.
+#[derive(Debug, Clone, Serialize)]
 pub struct InlineStarsInput {
     pub stars: Vec<InlineStar>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnitude_system: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for InlineStarsInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Obj {
+            stars: Vec<InlineStar>,
+            #[serde(default)]
+            magnitude_system: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            List(Vec<InlineStar>),
+            Obj(Obj),
+        }
+        match Helper::deserialize(deserializer)? {
+            Helper::List(stars) => Ok(InlineStarsInput { stars, magnitude_system: None }),
+            Helper::Obj(Obj { stars, magnitude_system }) => Ok(InlineStarsInput { stars, magnitude_system }),
+        }
+    }
+}
+
+impl JsonSchema for InlineStarsInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "InlineStarsInput".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let star_schema = generator.subschema_for::<InlineStar>();
+        schemars::json_schema!({
+            "description": "Inline star list: either a bare array `[{x, y, mags}]` or `{\"stars\": [{x, y, mags}], \"magnitude_system\": \"AB\"}`.",
+            "anyOf": [
+                { "type": "array", "items": star_schema },
+                {
+                    "type": "object",
+                    "required": ["stars"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "stars": { "type": "array", "items": star_schema },
+                        "magnitude_system": { "type": ["string", "null"], "default": null }
+                    }
+                }
+            ]
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -127,7 +176,7 @@ pub struct BuildRequest {
     /// Positions and apparent magnitudes from a CSV table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogInput>,
-    /// Small inline star list (`{"stars": [{"x": 100.0, "y": 100.0, "mags": {"F062": 12.0}}]}`), ideal for injecting bright foreground stars without a CSV file (combine with another source via `source.compose`).
+    /// Small inline star list (`[{"x": 100.0, "y": 100.0, "mags": {"F062": 12.0}}]` or `{"stars": [...]}`), ideal for injecting bright foreground stars without a CSV file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_stars: Option<InlineStarsInput>,
     /// A population to place with `spatial_model`.

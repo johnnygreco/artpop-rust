@@ -385,24 +385,45 @@ fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb(
     );
     assert_eq!(bad_nband_scales["code"], "INVALID_PARAMETER");
 
-    // - simulate.run with outputs.directory defaults export_formats to ["fits"] and preflights overwrite=false.
+    // - simulate.run with outputs.directory defaults export_formats to ["fits"], preflights overwrite=false,
+    //   accepts bare string artifact IDs (`isochrone`, `psf`, `image.rgb` planes), and injects `source.inline_stars`.
     let out_dir = e.dir.join("sim_default_fits");
     let sim_exp = e.ok(
         "simulate.run",
         json!({
-            "population": { "isochrone": { "artifact_id": iso }, "normalization": { "kind": "count", "value": 50 } },
-            "source": { "spatial_model": { "kind": "uniform" }, "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 } },
-            "observations": [{ "bandpass": "LSST_i" }],
+            "population": { "isochrone": iso, "normalization": { "kind": "count", "value": 50 } },
+            "source": {
+                "spatial_model": { "kind": "uniform" },
+                "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 },
+                "inline_stars": [
+                    { "x": 10.0, "y": 10.0, "mags": { "LSST_i": 12.0 } }
+                ]
+            },
+            "observations": [{ "bandpass": "LSST_i", "psf": p_red_id }],
             "render": { "kind": "ideal" },
             "outputs": { "directory": out_dir },
             "execution": { "seed": 7 }
         }),
     );
     assert!(out_dir.join("LSST_i_image.fits").is_file(), "{sim_exp}");
+    assert_eq!(sim_exp["result"]["stages"]["inline_stars_injected"], 1);
+    let obs_id = sim_exp["result"]["stages"]["observations"][0]["observation_artifact_id"].as_str().unwrap().to_string();
+    // Bare string ImageRef in image.rgb + bare array inline_stars in source.build.
+    let bare_rgb = e.ok("image.rgb", json!({ "red": obs_id, "green": obs_id, "blue": obs_id, "preset": "lupton" }));
+    assert_eq!(bare_rgb["result"]["width"], 21);
+    let bare_inl = e.ok(
+        "source.build",
+        json!({
+            "inline_stars": [{ "x": 5.0, "y": 5.0, "mags": { "g": 15.0 } }],
+            "geometry": { "width": 11, "height": 11 }
+        }),
+    );
+    assert_eq!(bare_inl["result"]["num_stars"], 1);
+
     let dup = e.err(
         "simulate.run",
         json!({
-            "population": { "isochrone": { "artifact_id": iso }, "normalization": { "kind": "count", "value": 50 } },
+            "population": { "isochrone": iso, "normalization": { "kind": "count", "value": 50 } },
             "source": { "spatial_model": { "kind": "uniform" }, "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 } },
             "observations": [{ "bandpass": "LSST_i" }],
             "render": { "kind": "ideal" },
