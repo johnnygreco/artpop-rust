@@ -1,12 +1,4 @@
-<p align="center">
-  <img src="docs/images/logo.png" alt="artpop-rust logo" width="160" />
-</p>
-
-<h1 align="center">artpop-rust</h1>
-
-<p align="center">
-  <strong>High-performance synthetic stellar populations and mock telescope images — built for AI agents and astronomers.</strong>
-</p>
+![artpop-rust — Synthetic Stellar Populations & Mock Telescope Images](docs/images/banner.png)
 
 A Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) exposing 69 typed scientific operations through a single native binary (`artpop-rust`), an MCP server (`artpop-rust mcp serve`), and 5 version-locked Agent Skills. Simulate globular clusters, open clusters, spiral galaxies, giant ellipticals, ultra-diffuse galaxies, and multi-component sky scenes across **Roman WFI**, **Hubble ACS/WFC**, **JWST NIRCam**, **Rubin/LSST**, and **Subaru HSC** in seconds.
 
