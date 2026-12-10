@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub struct EmbeddedFile {
     pub rel_path: &'static str,
     pub contents: &'static str,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub executable: bool,
 }
 
