@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/logo.png" alt="artpop-rust logo" width="136" />
+  <img src="docs/images/logo.png" alt="artpop-rust logo" width="160" />
 </p>
 
 <h1 align="center">artpop-rust</h1>
