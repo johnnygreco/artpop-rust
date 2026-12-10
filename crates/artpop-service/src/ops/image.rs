@@ -237,7 +237,12 @@ pub fn render_smooth_components(smooth: &[crate::codec::SmoothComponent], geomet
         if components.is_some_and(|ids| !ids.contains(&c.component_id)) {
             continue;
         }
-        let Some(Some(m)) = c.apparent_mag.get(band).copied() else {
+        let Some(Some(m)) = c
+            .apparent_mag
+            .get(band)
+            .or_else(|| c.apparent_mag.iter().find(|(k, _)| artpop_core::filters::bands_match(k, band)).map(|(_, v)| v))
+            .copied()
+        else {
             diag.push(json!({ "component_id": c.component_id, "status": "no_flux_in_band" }));
             continue;
         };
@@ -265,6 +270,7 @@ pub fn render_smooth_components(smooth: &[crate::codec::SmoothComponent], geomet
         let profile_name = match c.profile {
             SmoothProfile::Sersic { .. } => "sersic",
             SmoothProfile::Plummer { .. } => "plummer",
+            SmoothProfile::King { .. } => "king",
             SmoothProfile::Constant => "constant",
         };
         diag.push(json!({ "component_id": c.component_id, "profile": profile_name, "total_mag": m, "surface_brightness_mag_arcsec2": sb, "amplitude": amp, "intrinsic_total": intrinsic, "captured_in_frame": captured }));
@@ -565,38 +571,372 @@ fn ones3() -> [f64; 3] {
     [1.0, 1.0, 1.0]
 }
 
+/// Named rendering presets for `image.rgb` (explicit request fields always override preset defaults).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RgbPreset {
+    /// Crowded globular cluster / rich starfield (Rector/STScI: warm amber hue_range `[240, 15]`,
+    /// `auto_sky`, `black_sigma=0.5`, PSF-matched chroma, star-peak WB, Malin diffuse HDR `0.5`, OKLab sat `1.25`).
+    Cluster,
+    /// Deep galaxy / LSB field (`hue_range=[240, 15]`, `auto_sky`, `black_sigma=0.3`, percentile WB, OKLab sat `1.15`).
+    Galaxy,
+    /// Wide multi-band mosaic overview (stronger Malin diffuse HDR `0.65` + bright-star halo taming).
+    WideMosaic,
+    /// Classic Astropy/Lupton asinh defaults (`q=8`, `stretch=5`, identity RGB).
+    Lupton,
+}
+
+/// One wavelength-ordered input band for N-band chromatic `image.rgb` rendering.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RgbBandInput {
+    pub image: ImageRef,
+    /// Optional bandpass name (e.g. `"F062"`, `"F158"`, `"LSST_g"`) used to infer wavelength when `wavelength_um` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandpass: Option<String>,
+    /// Optional central wavelength in microns for log-wavelength hue assignment (overrides bandpass/metadata lookup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wavelength_um: Option<f64>,
+    /// Optional explicit hue in degrees `[0, 360)` overriding `hue_range` interpolation for this band.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_deg: Option<f64>,
+    /// Optional multiplicative flux scale for this band (default `1.0`).
+    #[serde(default = "one")]
+    pub scale: f64,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RgbRequest {
-    pub red: ImageRef,
-    pub green: ImageRef,
-    pub blue: ImageRef,
+    /// Red channel (classic 3-band mode; give all of `red`/`green`/`blue` OR `bands`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red: Option<ImageRef>,
+    /// Green channel (classic 3-band mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub green: Option<ImageRef>,
+    /// Blue channel (classic 3-band mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blue: Option<ImageRef>,
+    /// N-band chromatic mode (`>= 2` bands, one hue per filter spaced by log-wavelength).
+    /// Mutually exclusive with `red`/`green`/`blue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bands: Option<Vec<RgbBandInput>>,
+    /// Optional named preset (`cluster`, `galaxy`, `wide_mosaic`, `lupton`); any explicit field below overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<RgbPreset>,
+    /// Hue endpoints `[blue_deg, red_deg]` for chromatic blending (e.g. `[240.0, 15.0]` so red giants render
+    /// warm amber-orange; defaults to `[240.0, 15.0]` for `bands` and identity RGB for 3-band mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_range: Option<[f64; 2]>,
     #[serde(default = "ones3")]
     pub scales: [f64; 3],
-    /// Lupton et al. (2004) asinh softening (Astropy make_lupton_rgb defaults Q=8, stretch=5).
-    #[serde(default = "q8")]
-    pub q: f64,
-    #[serde(default = "stretch5")]
-    pub stretch: f64,
+    /// Lupton et al. (2004) asinh softening (Astropy make_lupton_rgb default Q=8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<f64>,
+    /// Asinh linear stretch scale (default 5; presets may choose a tailored value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<f64>,
     #[serde(default)]
     pub minimum: f64,
+    /// Estimate and subtract per-band sky from the 2nd percentile of 16x16 block means on the full image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sky: Option<bool>,
+    /// Black-point offset in units of measured luminance sky sigma (`black = black_sigma * sigma_L`, e.g. `0.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub black_sigma: Option<f64>,
     #[serde(default = "lower")]
     pub origin: Origin,
     #[serde(default = "max1024")]
     pub max_size: usize,
+    /// PSF-match narrower bands to the broadest band for chroma ONLY (luminance keeps full sharpness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psf_match_chroma: Option<bool>,
+    /// Optional automatic white balancing (`region` with optional `median_size`, `stars`, or `percentile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_balance: Option<artpop_io::preview::WhiteBalance>,
+    /// Optional Malin diffuse-light HDR compression strength (`0` = off, `0.5`–`0.8` resolves crowded cluster cores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_diffuse_strength: Option<f64>,
+    /// Smoothing scale (output pixels) for the diffuse-light HDR model (default `40.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_diffuse_scale: Option<f64>,
+    /// Percentile of the diffuse-light model above which HDR compression engages (default `99.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_diffuse_ref_percentile: Option<f64>,
+    /// Optional soft tanh highlight roll-off knee in `(0, 1)` (e.g. `0.70`) to prevent flat white cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_highlight_rolloff: Option<f64>,
+    /// Optional Gaussian sigma (in output pixels) for chroma-only smoothing while preserving sharp luminance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_sigma: Option<f64>,
+    /// Optional perceptual OKLab saturation multiplier (default `1.0`, e.g. `1.25`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
+    /// Optional display gamma on stretched lightness (`> 1.0` brightens midtones, default `1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma: Option<f64>,
+    /// Smoothly neutralize shadows below this luminance in `(0, 1)` (e.g. `0.12`) for clean dark sky.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_shadows: Option<f64>,
+    /// Smoothly desaturate bright star cores above this luminance in `(0, 1)` (e.g. `0.88`) toward white.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desaturate_cores: Option<f64>,
+    /// Optional bright-star halo desaturation for stars with filter-mismatched outer PSF wings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tame_halos: Option<artpop_io::preview::HaloTaming>,
+}
+
+/// Resolve `RgbPreset` defaults merged with explicit overrides.
+pub fn resolve_rgb_preset(preset: Option<RgbPreset>) -> (f64, f64, artpop_io::preview::RgbAdvancedOptions) {
+    use artpop_io::preview::{HaloTaming, RgbAdvancedOptions, WhiteBalance};
+    match preset {
+        Some(RgbPreset::Cluster) => (
+            10.0,
+            12.0,
+            RgbAdvancedOptions {
+                hue_range: Some([240.0, 15.0]),
+                auto_sky: true,
+                black_sigma: Some(0.5),
+                psf_match_chroma: true,
+                white_balance: Some(WhiteBalance::Stars { percentile_low: 25.0, percentile_high: 90.0 }),
+                hdr_diffuse_strength: Some(0.5),
+                hdr_diffuse_scale: Some(30.0),
+                hdr_diffuse_ref_percentile: None,
+                hdr_highlight_rolloff: None,
+                chroma_sigma: Some(0.7),
+                saturation: Some(1.25),
+                gamma: None,
+                neutral_shadows: Some(0.12),
+                desaturate_cores: Some(0.88),
+                tame_halos: None,
+            },
+        ),
+        Some(RgbPreset::Galaxy) => (
+            8.0,
+            5.0,
+            RgbAdvancedOptions {
+                hue_range: Some([240.0, 15.0]),
+                auto_sky: true,
+                black_sigma: Some(0.3),
+                psf_match_chroma: false,
+                white_balance: Some(WhiteBalance::Percentile { q: 99.0 }),
+                hdr_diffuse_strength: None,
+                hdr_diffuse_scale: None,
+                hdr_diffuse_ref_percentile: None,
+                hdr_highlight_rolloff: None,
+                chroma_sigma: Some(0.5),
+                saturation: Some(1.15),
+                gamma: None,
+                neutral_shadows: Some(0.10),
+                desaturate_cores: None,
+                tame_halos: None,
+            },
+        ),
+        Some(RgbPreset::WideMosaic) => (
+            10.0,
+            12.0,
+            RgbAdvancedOptions {
+                hue_range: Some([240.0, 15.0]),
+                auto_sky: true,
+                black_sigma: Some(0.5),
+                psf_match_chroma: true,
+                white_balance: Some(WhiteBalance::Stars { percentile_low: 25.0, percentile_high: 90.0 }),
+                hdr_diffuse_strength: Some(0.65),
+                hdr_diffuse_scale: Some(40.0),
+                hdr_diffuse_ref_percentile: None,
+                hdr_highlight_rolloff: None,
+                chroma_sigma: Some(0.8),
+                saturation: Some(1.25),
+                gamma: None,
+                neutral_shadows: Some(0.14),
+                desaturate_cores: Some(0.88),
+                tame_halos: Some(HaloTaming { threshold: 15.0, radius: 60.0, strength: 0.85 }),
+            },
+        ),
+        Some(RgbPreset::Lupton) | None => (q8(), stretch5(), RgbAdvancedOptions::default()),
+    }
+}
+
+fn infer_wavelength_um(explicit: Option<f64>, bandpass: Option<&str>, meta: &Value) -> Option<f64> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if let Some(bp) = bandpass
+        && let Some(wl) = artpop_io::preview::filter_wavelength_um(bp)
+    {
+        return Some(wl);
+    }
+    meta.get("bandpass")
+        .and_then(|v| v.as_str())
+        .and_then(artpop_io::preview::filter_wavelength_um)
+}
+
+struct RenderedRgb {
+    png: Vec<u8>,
+    diag: artpop_io::preview::RgbDiagnostics,
+    adv: artpop_io::preview::RgbAdvancedOptions,
+    q: f64,
+    stretch: f64,
+    inputs: Vec<String>,
+    channels_meta: Value,
+}
+
+fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<RenderedRgb> {
+    let (def_q, def_stretch, base_adv) = resolve_rgb_preset(req.preset);
+    let q = req.q.unwrap_or(def_q);
+    let stretch = req.stretch.unwrap_or(def_stretch);
+    if !(q > 0.0 && stretch > 0.0) {
+        return Err(Error::invalid("/q", "q and stretch must be positive."));
+    }
+    let has_rgb = req.red.is_some() || req.green.is_some() || req.blue.is_some();
+    let (loaded, scales, wavelengths, hues, identity_3band, inputs, channels_meta) = match (&req.bands, has_rgb) {
+        (Some(_), true) => {
+            return Err(Error::invalid("/bands", "Provide either `red`/`green`/`blue` OR `bands`, not both."));
+        }
+        (None, false) => {
+            return Err(Error::invalid("", "Provide either `red`, `green`, and `blue` OR `bands` (>= 2 entries)."));
+        }
+        (None, true) => {
+            let r_ref = req.red.as_ref().ok_or_else(|| Error::invalid("/red", "3-band mode requires red, green, and blue."))?;
+            let g_ref = req.green.as_ref().ok_or_else(|| Error::invalid("/green", "3-band mode requires red, green, and blue."))?;
+            let b_ref = req.blue.as_ref().ok_or_else(|| Error::invalid("/blue", "3-band mode requires red, green, and blue."))?;
+            let r = load_image_ref(ctx, r_ref, "/red")?;
+            let g = load_image_ref(ctx, g_ref, "/green")?;
+            let b = load_image_ref(ctx, b_ref, "/blue")?;
+            let wls = vec![
+                infer_wavelength_um(None, None, &r.meta),
+                infer_wavelength_um(None, None, &g.meta),
+                infer_wavelength_um(None, None, &b.meta),
+            ];
+            let inputs = vec![r_ref.artifact_id.clone(), g_ref.artifact_id.clone(), b_ref.artifact_id.clone()];
+            let cmeta = json!([r_ref, g_ref, b_ref]);
+            (vec![r, g, b], req.scales.to_vec(), wls, vec![None; 3], true, inputs, cmeta)
+        }
+        (Some(bands), false) => {
+            if bands.len() < 2 {
+                return Err(Error::invalid("/bands", "bands must contain at least 2 entries."));
+            }
+            if req.scales != [1.0, 1.0, 1.0] {
+                return Err(Error::invalid("/scales", "In N-band mode, set per-band `scale` inside `bands` rather than 3-element `scales`."));
+            }
+            let mut loaded = Vec::with_capacity(bands.len());
+            let mut scales = Vec::with_capacity(bands.len());
+            let mut wls = Vec::with_capacity(bands.len());
+            let mut hues = Vec::with_capacity(bands.len());
+            let mut inputs = Vec::with_capacity(bands.len());
+            for (i, b) in bands.iter().enumerate() {
+                let im = load_image_ref(ctx, &b.image, &format!("/bands/{i}/image"))?;
+                wls.push(infer_wavelength_um(b.wavelength_um, b.bandpass.as_deref(), &im.meta));
+                scales.push(b.scale);
+                hues.push(b.hue_deg);
+                inputs.push(b.image.artifact_id.clone());
+                loaded.push(im);
+            }
+            let cmeta = serde_json::to_value(bands).unwrap_or(Value::Null);
+            (loaded, scales, wls, hues, false, inputs, cmeta)
+        }
+    };
+
+    let adv = artpop_io::preview::RgbAdvancedOptions {
+        hue_range: req.hue_range.or(base_adv.hue_range),
+        auto_sky: req.auto_sky.unwrap_or(base_adv.auto_sky),
+        black_sigma: req.black_sigma.or(base_adv.black_sigma),
+        psf_match_chroma: req.psf_match_chroma.unwrap_or(base_adv.psf_match_chroma),
+        white_balance: req.white_balance.clone().or(base_adv.white_balance),
+        hdr_diffuse_strength: req.hdr_diffuse_strength.or(base_adv.hdr_diffuse_strength),
+        hdr_diffuse_scale: req.hdr_diffuse_scale.or(base_adv.hdr_diffuse_scale),
+        hdr_diffuse_ref_percentile: req.hdr_diffuse_ref_percentile.or(base_adv.hdr_diffuse_ref_percentile),
+        hdr_highlight_rolloff: req.hdr_highlight_rolloff.or(base_adv.hdr_highlight_rolloff),
+        chroma_sigma: req.chroma_sigma.or(base_adv.chroma_sigma),
+        saturation: req.saturation.or(base_adv.saturation),
+        gamma: req.gamma.or(base_adv.gamma),
+        neutral_shadows: req.neutral_shadows.or(base_adv.neutral_shadows),
+        desaturate_cores: req.desaturate_cores.or(base_adv.desaturate_cores),
+        tame_halos: req.tame_halos.clone().or(base_adv.tame_halos),
+    };
+    let band_inputs: Vec<artpop_io::preview::BandInput<'_>> = loaded
+        .iter()
+        .enumerate()
+        .map(|(i, im)| artpop_io::preview::BandInput {
+            image: &im.image,
+            scale: scales[i],
+            wavelength_um: wavelengths[i],
+            hue_deg: hues[i],
+        })
+        .collect();
+    let (png, diag) = artpop_io::preview::render_multiband_rgb(&band_inputs, identity_3band, q, stretch, req.minimum, req.origin, max_size, &adv)?;
+    Ok(RenderedRgb { png, diag, adv, q, stretch, inputs, channels_meta })
 }
 
 pub fn rgb(ctx: &Ctx, req: RgbRequest) -> Result<OpOutput> {
-    let r = load_image_ref(ctx, &req.red, "/red")?;
-    let g = load_image_ref(ctx, &req.green, "/green")?;
-    let b = load_image_ref(ctx, &req.blue, "/blue")?;
-    if !(req.q > 0.0 && req.stretch > 0.0) {
-        return Err(Error::invalid("/q", "q and stretch must be positive."));
+    let rendered = render_rgb_request(ctx, &req, req.max_size.clamp(16, 8192))?;
+    if rendered.adv.white_balance.is_some() && !rendered.diag.white_balance_applied {
+        ctx.warn("WHITE_BALANCE_SKIPPED", "white_balance could not find enough positive reference flux in all bands; fell back to explicit scales.");
     }
-    let (png, info) = artpop_io::preview::render_rgb([&r.image, &g.image, &b.image], req.scales, req.q, req.stretch, req.minimum, req.origin, req.max_size.clamp(16, 8192))?;
-    let meta = json!({ "channels": [req.red, req.green, req.blue], "scales": req.scales, "q": req.q, "stretch": req.stretch, "minimum": req.minimum, "info": info, "media_type": "image/png" });
-    let a = ctx.put("preview", meta, vec![Member::file("png", png, "image/png")], vec![req.red.artifact_id.clone(), req.green.artifact_id.clone(), req.blue.artifact_id.clone()])?;
-    Ok(OpOutput::new(json!({ "preview_artifact_id": a.artifact_id, "width": info.width, "height": info.height })).with(a))
+    if rendered.adv.psf_match_chroma && !rendered.diag.psf_match_applied {
+        ctx.warn("PSF_MATCH_SKIPPED", "psf_match_chroma could not find enough isolated unsaturated stars to measure PSF widths; left chroma bands unblurred.");
+    }
+    let meta = json!({
+        "channels": rendered.channels_meta,
+        "preset": req.preset,
+        "scales": req.scales,
+        "q": rendered.q,
+        "stretch": rendered.stretch,
+        "minimum": req.minimum,
+        "advanced": rendered.adv,
+        "diagnostics": rendered.diag,
+        "media_type": "image/png"
+    });
+    let a = ctx.put("preview", meta, vec![Member::file("png", rendered.png, "image/png")], rendered.inputs)?;
+    Ok(OpOutput::new(json!({
+        "preview_artifact_id": a.artifact_id,
+        "width": rendered.diag.width,
+        "height": rendered.diag.height,
+        "diagnostics": rendered.diag
+    }))
+    .with(a))
+}
+
+/// Render a compact PNG directly in memory (without writing any artifact to disk)
+/// for MCP inline preview fallback when the full-resolution preview exceeds the inline byte cap.
+pub fn render_inline_png_ephemeral(svc: &crate::Service, op_id: &str, args: &Value, max_size: usize) -> Result<Vec<u8>> {
+    let mut obj = match args {
+        Value::Object(m) => m.clone(),
+        _ => return Err(Error::invalid("", "Expected object request.")),
+    };
+    obj.remove("schema_version");
+    obj.remove("execution");
+    let ctx = crate::Ctx {
+        svc,
+        exec: crate::Execution {
+            algorithm_profile: artpop_core::ALGORITHM_PROFILE.into(),
+            seed: None,
+            max_stars: svc.config.limits.max_stars,
+            max_grid_pixels: svc.config.limits.max_grid_pixels,
+            max_memory_bytes: svc.config.limits.max_memory_bytes,
+            idempotency_key: None,
+        },
+        operation: if op_id == "image.rgb" { "image.rgb" } else { "image.preview" },
+        warnings: std::cell::RefCell::new(Vec::new()),
+        seed_used: std::cell::RefCell::new(false),
+        data_ids: std::cell::RefCell::new(Vec::new()),
+    };
+    if op_id == "image.rgb" {
+        let req: RgbRequest = crate::parse_request(Value::Object(obj), "")?;
+        Ok(render_rgb_request(&ctx, &req, max_size)?.png)
+    } else {
+        let req: PreviewRequest = crate::parse_request(Value::Object(obj), "")?;
+        let im = load_image_ref(&ctx, &req.image, "/image")?;
+        let opts = DisplayOptions {
+            percentile_low: req.percentile_low,
+            percentile_high: req.percentile_high,
+            stretch: req.stretch,
+            colormap: req.colormap,
+            origin: req.origin,
+            max_size,
+        };
+        Ok(artpop_io::preview::render_png(&im.image, &opts)?.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

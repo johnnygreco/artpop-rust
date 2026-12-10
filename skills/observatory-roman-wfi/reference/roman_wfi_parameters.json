@@ -1,0 +1,128 @@
+{
+  "schema_version": "1",
+  "source": {
+    "technical_repo": "https://github.com/RomanSpaceTelescope/roman-technical-information",
+    "effective_area_file": "Roman_effarea_v8_SCA02_20240301.ecsv",
+    "zeropoints_file": "Roman_zeropoints_20240301.ecsv",
+    "psf_archive": "https://asd.gsfc.nasa.gov/roman/wfi_obs_perf/PSF_20221019/psf_imaging_basic_K0V.zip",
+    "detector": "WFI02 (SCA02 center)"
+  },
+  "instrument": {
+    "primary_mirror_diameter_m": 2.4,
+    "effective_aperture_diameter_m": 2.36,
+    "telescope_effective_area_m2": 3.6076,
+    "native_pixel_scale_arcsec": 0.11,
+    "detectors": 18,
+    "detector_pixels": [4096, 4096],
+    "fov_deg2": 0.281,
+    "tvac2_median_total_noise_e": 5.6,
+    "etc_single_read_noise_e_wfi02": 10.02,
+    "dark_current_e_per_s": 0.018
+  },
+  "mjy_sr_output_zpt": {
+    "0.055_arcsec": 26.77,
+    "0.11_arcsec": 25.27,
+    "0.44_arcsec": 22.26
+  },
+  "filters": {
+    "F062": {
+      "mist_v12_name": "R062",
+      "lam_pivot_angstrom": 6280.3,
+      "dlam_angstrom": 2415.3,
+      "peak_eff_area_m2": 2.068,
+      "optical_psf_fwhm_arcsec": 0.058,
+      "coadd_psf_fwhm_arcsec": 0.26,
+      "zp_ab_wfi02": 26.606876,
+      "zp_vega_wfi02": 26.456552,
+      "min_zodi_e_per_s_pix": 0.25,
+      "thermal_e_per_s_pix": 0.003,
+      "sky_1p5_zodi_ab_mag_arcsec2": 22.82
+    },
+    "F087": {
+      "mist_v12_name": "Z087",
+      "lam_pivot_angstrom": 8742.8,
+      "dlam_angstrom": 2051.7,
+      "peak_eff_area_m2": 2.564,
+      "optical_psf_fwhm_arcsec": 0.073,
+      "zp_ab_wfi02": 26.298118,
+      "zp_vega_wfi02": 25.692021,
+      "min_zodi_e_per_s_pix": 0.251,
+      "thermal_e_per_s_pix": 0.003,
+      "sky_1p5_zodi_ab_mag_arcsec2": 22.507
+    },
+    "F106": {
+      "mist_v12_name": "Y106",
+      "lam_pivot_angstrom": 10634.0,
+      "dlam_angstrom": 2598.5,
+      "peak_eff_area_m2": 2.587,
+      "optical_psf_fwhm_arcsec": 0.087,
+      "coadd_psf_fwhm_arcsec": 0.23,
+      "zp_ab_wfi02": 26.351672,
+      "zp_vega_wfi02": 25.68846,
+      "min_zodi_e_per_s_pix": 0.277,
+      "thermal_e_per_s_pix": 0.003,
+      "sky_1p5_zodi_ab_mag_arcsec2": 22.459
+    },
+    "F129": {
+      "mist_v12_name": "J129",
+      "lam_pivot_angstrom": 12869.4,
+      "dlam_angstrom": 3226.8,
+      "peak_eff_area_m2": 2.491,
+      "optical_psf_fwhm_arcsec": 0.106,
+      "zp_ab_wfi02": 26.338611,
+      "zp_vega_wfi02": 25.315314,
+      "min_zodi_e_per_s_pix": 0.267,
+      "thermal_e_per_s_pix": 0.003,
+      "sky_1p5_zodi_ab_mag_arcsec2": 22.484
+    },
+    "F146": {
+      "mist_v12_name": "W146",
+      "lam_pivot_angstrom": 14365.7,
+      "dlam_angstrom": 10183.8,
+      "peak_eff_area_m2": 2.699,
+      "optical_psf_fwhm_arcsec": 0.105,
+      "zp_ab_wfi02": 27.577595,
+      "zp_vega_wfi02": 26.412642,
+      "min_zodi_e_per_s_pix": 0.781,
+      "thermal_e_per_s_pix": 1.03,
+      "sky_1p5_zodi_ab_mag_arcsec2": 21.919
+    },
+    "F158": {
+      "mist_v12_name": "H158",
+      "lam_pivot_angstrom": 15835.7,
+      "dlam_angstrom": 3832.8,
+      "peak_eff_area_m2": 2.654,
+      "optical_psf_fwhm_arcsec": 0.128,
+      "zp_ab_wfi02": 26.369361,
+      "zp_vega_wfi02": 25.039038,
+      "min_zodi_e_per_s_pix": 0.244,
+      "thermal_e_per_s_pix": 0.048,
+      "sky_1p5_zodi_ab_mag_arcsec2": 22.488
+    },
+    "F184": {
+      "mist_v12_name": "F184",
+      "lam_pivot_angstrom": 18419.6,
+      "dlam_angstrom": 3175.5,
+      "peak_eff_area_m2": 2.451,
+      "optical_psf_fwhm_arcsec": 0.146,
+      "coadd_psf_fwhm_arcsec": 0.19,
+      "zp_ab_wfi02": 25.912885,
+      "zp_vega_wfi02": 24.352153,
+      "min_zodi_e_per_s_pix": 0.141,
+      "thermal_e_per_s_pix": 0.155,
+      "sky_1p5_zodi_ab_mag_arcsec2": 22.158
+    },
+    "F213": {
+      "mist_v12_name": null,
+      "lam_pivot_angstrom": 21356.4,
+      "dlam_angstrom": 3457.1,
+      "peak_eff_area_m2": 2.48,
+      "optical_psf_fwhm_arcsec": 0.169,
+      "zp_ab_wfi02": 25.857202,
+      "zp_vega_wfi02": 24.017079,
+      "min_zodi_e_per_s_pix": 0.118,
+      "thermal_e_per_s_pix": 4.38,
+      "sky_1p5_zodi_ab_mag_arcsec2": 19.413
+    }
+  }
+}

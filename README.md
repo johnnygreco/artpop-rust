@@ -2,15 +2,50 @@
 
 A Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) 0.1.2 (commit [`38a8869`](https://github.com/ArtificialStellarPopulations/ArtPop/commit/38a886906ed175d0205bf48b6dc03f54aeb4a81a)). It builds artificial stellar populations and mock images, and exposes every capability through one typed operation registry. That registry is served by a command-line interface (`artpop-rust`) and by an MCP server (`artpop-rust mcp serve`) for agents. Scientific code is Rust only; the single native dependency is CFITSIO for FITS, vendored and statically linked. There is no Python runtime.
 
-**Status:** all 68 operations in the [CLI/MCP contract](docs/CLI_MCP_CONTRACT.md) are implemented and covered by tests. Parity with ArtPop and performance were measured against the built binary; see [Implementation status](docs/IMPLEMENTATION_STATUS.md) and [Benchmark results](docs/BENCHMARK_RESULTS.md).
+**Status:** all 69 operations (the 68 original operations in the [CLI/MCP contract](docs/CLI_MCP_CONTRACT.md) plus `psf.transform`) are implemented and covered by tests, along with native King (1962) profiles, exact `effective_area_m2` filter calibration, per-band empirical PSFs in `simulate.run`, HDR/white-balanced `image.rgb`, curated MCP tool profiles, and bundled Agent Skills in [`skills/`](skills/). Parity with ArtPop and performance were measured against the built binary; see [Implementation status](docs/IMPLEMENTATION_STATUS.md) and [Benchmark results](docs/BENCHMARK_RESULTS.md).
+
+## Install
+
+### Recommended: `uv` (native Rust binary wheel from PyPI, zero Python runtime)
+
+```bash
+uv tool install artpop-rust
+artpop-rust setup                           # auto-detects Cursor / Claude Code / Codex, installs skills, configures MCP
+```
+
+Or run ephemerally with zero install via `uvx`:
+
+```bash
+uvx artpop-rust setup
+uvx artpop-rust rgb out.png F062=a.fits F106=b.fits F184=c.fits --preset cluster
+```
+
+### Standalone binary (`curl | sh`) or from source
+
+```bash
+# Prebuilt binary (Linux x86_64/arm64, macOS Apple Silicon/Intel) with SHA-256 verification
+curl -fsSL https://raw.githubusercontent.com/johnnygreco/artpop-rust/main/install.sh | sh
+
+# Install binary AND run one-command agent setup (skills + MCP config)
+curl -fsSL https://raw.githubusercontent.com/johnnygreco/artpop-rust/main/install.sh | sh -s -- --setup
+```
+
+Or build from source (needs Rust >= 1.88, a C/C++ compiler, CMake >= 3.5):
+
+```bash
+cargo build --release
+```
 
 ## Quick start
 
 ```bash
-cargo build --release                      # needs Rust >= 1.88, a C/C++ compiler, CMake >= 3.5
-B=./target/release/artpop-rust
+B=artpop-rust                               # or ./target/release/artpop-rust
 
-$B operations                               # all 68 operations and their MCP tool names (filter by domain: `$B operations population`)
+$B setup                                    # auto-detect Cursor/Claude/Codex, install skills, wire MCP (--dry-run to preview)
+$B skills list                              # list embedded Agent Skills (`skills install` installs without touching MCP)
+$B rgb m13.png F062=a.fits F106=b.fits F184=c.fits --preset cluster   # one-line Rector/STScI multi-band RGB render
+
+$B operations                               # all 69 operations and their MCP tool names (filter by domain: `$B operations population`)
 $B population --help                        # list every operation in a domain
 $B population build --help                  # schema-driven fields, defaults, and runnable JSON example
 $B example simulate.run                     # print a ready-to-run JSON request for any operation
@@ -28,19 +63,38 @@ examples/run.sh                              # the same chain as a script
 # Streaming batch session over one warm cached process (zero startup overhead; --ephemeral skips disk)
 $B --ephemeral batch --input -
 
-# MCP over stdio (auto-defaults schema_version, inline PNG previews, guided prompts, warm LRU cache)
-$B mcp serve --artifact-dir ./artifacts --data-dir ./models
-$B mcp config --artifact-dir ./artifacts --data-dir ./models   # ready-to-paste client JSON config
+# MCP over stdio (defaults: --profile core, ~/.artpop-rust/{artifacts,data}, safe cwd allowed, inline PNG previews, warm LRU cache)
+$B mcp serve
+$B mcp config                                # harness-agnostic config snippet (--style json | toml | command)
 
-# MIST grids are explicit data: fetch (verified, atomically published) or register a local copy.
-$B data fetch --set photometric_system=LSST --data-dir ./models
+# MIST grids are explicit data (stored in ~/.artpop-rust/data by default; override with --data-dir or $ARTPOP_DATA_DIR).
+$B data fetch --set photometric_system=LSST
+$B data fetch --set photometric_system=WFIRST                                 # Roman / WFIRST v1.2 (R062..F184, aliases F062..F184)
 ```
+
+### Bundled Agent Skills
+
+Ready-to-install skills for Cursor, Claude Code, Codex, and other Agent Skills clients are both embedded directly in the `artpop-rust` binary and published under top-level [`skills/`](skills/):
+
+```bash
+# Built-in (version-locked to your installed binary; auto-detects Cursor / Claude Code / Codex)
+artpop-rust setup                           # installs skills + configures MCP
+artpop-rust skills install                  # installs skills only
+
+# Or via the open Skills CLI
+npx skills add johnnygreco/artpop-rust
+```
+
+- [`skills/artpop-operator`](skills/artpop-operator/SKILL.md) — driving `artpop-rust` cleanly over MCP or CLI (`simulate.run`, `batch --ephemeral`, `MJy/sr` calibration, artifact reuse).
+- [`skills/observatory-roman-wfi`](skills/observatory-roman-wfi/SKILL.md) — official NASA GSFC PSFs, `RomanSpaceTelescope/roman-technical-information` effective areas & zero points, coadd PSF broadening (`psf.transform`), and a 1-command kit fetcher ([`fetch_roman_kit.py`](skills/observatory-roman-wfi/scripts/fetch_roman_kit.py)).
+- [`skills/astro-scene-modeling`](skills/astro-scene-modeling/SKILL.md) — King globular clusters, extended blue horizontal branches, multi-component spiral galaxies, foreground MW starfields, and parity checks.
+- [`skills/astro-rgb-rendering`](skills/astro-rgb-rendering/SKILL.md) — region white-balanced HDR `image.rgb` composites and visual QA loops.
 
 Every command prints one JSON result envelope on stdout (`--format text` for a human summary with elapsed time and peak RSS). Diagnostics go to stderr. Exit codes are 0 for success, 2 for validation errors, 3 for missing data, 4 for resource limits, 5 for I/O or network errors, 6 for numerical failures, 7 for job conflicts, and 130 for cancellation. Producing operations return content-addressed artifact IDs (`sha256:…`) that later requests reference; files are written only by `artifact.export` and `simulate.run`. Stochastic operations require `execution.seed` (16 hex digits in JSON; the CLI `--seed` flag also accepts integers like `--seed 42`, `0x` hex, or `--random-seed`), and identical requests yield identical artifacts. Use `--set KEY=JSON` to fill fields absent from `--input`, or `--override KEY=JSON` to explicitly replace template fields. MIST grids are never downloaded implicitly. Register one with `data import` or fetch it with `data fetch`; every read of a registered file is digest-verified. See [examples/](examples/) for complete requests.
 
 ## Verification
 
-- **Rust tests:** 107, covering unit, accuracy (`<= 2` ULP fastmath, bit-exact NEON ChaCha8, bit-exact fused detector noise, guide-table CDF/IMF, separable/sparse FFT, streaming populations), deviation-regression, workflow, bundle round-trip, coverage, CLI, and MCP-client tests (`cargo test --workspace`). Each of the 68 operations is exercised directly. Unit tests also pin the FITS encoder to CFITSIO's bytes and the parallel histogram, sums, samplers, and CSV parser to their sequential forms.
+- **Rust tests:** 117, covering unit, accuracy (`<= 2` ULP fastmath, bit-exact NEON ChaCha8, bit-exact fused detector noise, guide-table CDF/IMF, separable/sparse FFT, streaming populations), deviation-regression, workflow, bundle round-trip, coverage, CLI, and MCP-client tests (`cargo test --workspace`). Each of the 69 operations is exercised directly. Unit tests also pin the FITS encoder to CFITSIO's bytes and the parallel histogram, sums, samplers, and CSV parser to their sequential forms.
 - **Python reference comparisons:** 36 tests (`validation/`, run with `--require-rust`). These are the 5 original end-to-end workflows (histogram exactly equal, ideal image to 1.1e-15 relative L1, statistical noise, population, and grid checks), 4 comparator self-tests, and 27 extended checks: IMFs, isochrone integrals against a 50-digit oracle, magnitude limits and inversion, all SciPy interpolation kinds, all four PSF modes, wrap/fill convolution, smooth amplitudes, detector conversions, 164 filters and zero points, MIST selection bit-for-bit, and sampler statistics.
 - **MIST data:** a live `data.fetch` from mist.science reproduced the analysis grid byte for byte. MIST isochrones (on- and off-grid [Fe/H]) match ArtPop's `MISTIsochrone` exactly.
 - **Deliberate differences** from ArtPop (corrected defects, documented options) are listed with their regression tests in [IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md#deliberate-differences-from-artpop-012-rust-v1).

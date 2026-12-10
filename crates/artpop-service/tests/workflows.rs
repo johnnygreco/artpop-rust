@@ -182,7 +182,7 @@ fn every_operation_has_a_strict_object_schema() {
         assert_eq!(s["additionalProperties"], false, "{}", d.id);
         assert_eq!(s["required"][0], "schema_version", "{}", d.id);
     }
-    assert_eq!(artpop_service::registry::all().len(), 68);
+    assert_eq!(artpop_service::registry::all().len(), 69);
 }
 
 #[test]

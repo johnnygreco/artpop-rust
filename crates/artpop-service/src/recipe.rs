@@ -141,7 +141,7 @@ impl RecipePopulation {
     }
 
     pub fn filter_index(&self, band: &str, pointer: &str) -> Result<usize> {
-        self.filters.iter().position(|f| f == band).ok_or_else(|| Error::unknown_filter(pointer, band, &self.filters))
+        artpop_core::filters::find_band(&self.filters, band).ok_or_else(|| Error::unknown_filter(pointer, band, &self.filters))
     }
 
     /// Compute apparent flux sums for multiple bands in O(1) RAM.
@@ -491,6 +491,18 @@ pub enum PositionsRecipe {
         offset: [f64; 2],
         outside: OutsidePolicy,
     },
+    King {
+        seed_hex: String,
+        stage: String,
+        keys: Vec<String>,
+        count: usize,
+        core_radius_pix: f64,
+        tidal_radius_pix: f64,
+        ellipticity: f64,
+        theta_rad: f64,
+        offset: [f64; 2],
+        outside: OutsidePolicy,
+    },
     Sersic {
         seed_hex: String,
         stage: String,
@@ -530,6 +542,7 @@ impl PositionsRecipe {
         match *self {
             PositionsRecipe::Uniform { count, .. }
             | PositionsRecipe::Plummer { count, .. }
+            | PositionsRecipe::King { count, .. }
             | PositionsRecipe::Sersic { count, .. }
             | PositionsRecipe::Grid { count, .. } => count,
         }
@@ -539,6 +552,7 @@ impl PositionsRecipe {
         match *self {
             PositionsRecipe::Uniform { .. } => OutsidePolicy::RetainMarked,
             PositionsRecipe::Plummer { outside, .. }
+            | PositionsRecipe::King { outside, .. }
             | PositionsRecipe::Sersic { outside, .. }
             | PositionsRecipe::Grid { outside, .. } => outside,
         }
@@ -580,6 +594,11 @@ impl PositionsRecipe {
                 let seed = Seed::parse(seed_hex, "/recipe/seed")?;
                 let ks: Vec<&str> = keys.iter().map(String::as_str).collect();
                 spatial::sample_plummer_block(*scale_radius_pix, (geom.width, geom.height), (offset[0], offset[1]), geom.coordinates, Draws { seed, stage, keys: &ks }, bi, xs, ys);
+            }
+            PositionsRecipe::King { seed_hex, stage, keys, core_radius_pix, tidal_radius_pix, ellipticity, theta_rad, offset, .. } => {
+                let seed = Seed::parse(seed_hex, "/recipe/seed")?;
+                let ks: Vec<&str> = keys.iter().map(String::as_str).collect();
+                spatial::sample_king_block(*core_radius_pix, *tidal_radius_pix, *ellipticity, *theta_rad, (geom.width, geom.height), (offset[0], offset[1]), geom.coordinates, Draws { seed, stage, keys: &ks }, bi, xs, ys);
             }
             PositionsRecipe::Sersic { seed_hex, stage, keys, offset, .. } | PositionsRecipe::Grid { seed_hex, stage, keys, offset, .. } => {
                 let seed = Seed::parse(seed_hex, "/recipe/seed")?;
@@ -777,7 +796,7 @@ impl RecipeSource {
     }
 
     pub fn band_index(&self, band: &str, pointer: &str) -> Result<usize> {
-        self.bands.iter().position(|b| b == band).ok_or_else(|| Error::unknown_filter(pointer, band, &self.bands))
+        artpop_core::filters::find_band(&self.bands, band).ok_or_else(|| Error::unknown_filter(pointer, band, &self.bands))
     }
 
     /// Stream `(x, y)` and weighted `flux`/`counts` (or unit weights) for `band`
@@ -1186,7 +1205,7 @@ impl RecipeSource {
         let prep = self.recipe.spatial.prepare(self.grid_weights.as_ref(), max_grid_pixels)?;
         let pos = self.recipe.spatial.materialize(&prep, &self.geometry)?;
         let n_ret = pos.len();
-        let wanted: Vec<bool> = self.bands.iter().map(|b| load.bands.as_ref().is_none_or(|w| w.contains(b))).collect();
+        let wanted: Vec<bool> = self.bands.iter().map(|b| load.bands.as_ref().is_none_or(|w| w.iter().any(|q| artpop_core::filters::bands_match(b, q)))).collect();
         let mut mags: Vec<Vec<f64>> = wanted.iter().map(|&w| if w { artpop_core::mem::with_capacity(n_ret) } else { Vec::new() }).collect();
         let mut component = if load.component { artpop_core::mem::with_capacity(n_ret) } else { Vec::new() };
         let mut label_vals = if load.labels && self.labels.is_some() { Some(artpop_core::mem::with_capacity(n_ret)) } else { None };

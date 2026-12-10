@@ -106,11 +106,36 @@ impl InstrumentSpec {
             InstrumentSpec::FilterCurves { catalog: c, diameter, efficiency, read_noise_electrons, magnitude_system } => {
                 let l = ctx.store().load(&c.artifact_id, &format!("{pointer}/catalog/artifact_id"), &["filters"])?;
                 let entries: Vec<serde_json::Value> = l.meta("filters")?;
-                let bands = entries
-                    .iter()
-                    .map(|e| BandProperties { name: e["name"].as_str().unwrap_or_default().to_string(), dlam_angstrom: e["dlam_angstrom"].as_f64().unwrap_or(f64::NAN), lam_eff_angstrom: e["lam_eff_angstrom"].as_f64().unwrap_or(f64::NAN) })
-                    .collect();
-                Instrument { calibration: Calibration::Physical { bands, diameter_m: meters(diameter)?, efficiency: *efficiency }, read_noise: *read_noise_electrons, magnitude_system: magnitude_system.clone() }
+                let with_zp = entries.iter().filter(|e| e.get("ab_zero_point").and_then(|v| v.as_f64()).is_some()).count();
+                if with_zp > 0 && with_zp < entries.len() {
+                    return Err(Error::invalid(
+                        &format!("{pointer}/catalog"),
+                        "Filter catalog mixes effective_area_m2 and dimensionless throughput curves; import them in separate catalogs.",
+                    ));
+                }
+                // If every curve was imported as an effective area in m^2, use its exact integrated
+                // AB zero point directly (matches synphot/Pandeia without top-hat peak approximations).
+                if with_zp > 0 {
+                    if !magnitude_system.eq_ignore_ascii_case("AB") {
+                        return Err(Error::invalid(
+                            &format!("{pointer}/magnitude_system"),
+                            "Effective-area filter curves yield AB zero points and require magnitude_system = \"AB\" (convert Vega/ST magnitudes first).",
+                        ));
+                    }
+                    artpop_core::error::require_positive(*efficiency, &format!("{pointer}/efficiency"), "Efficiency")?;
+                    let eff_off = 2.5 * efficiency.log10();
+                    let zero_points = entries
+                        .iter()
+                        .map(|e| (e["name"].as_str().unwrap_or_default().to_string(), e["ab_zero_point"].as_f64().unwrap() + eff_off))
+                        .collect();
+                    Instrument { calibration: Calibration::Instrumental { zero_points }, read_noise: *read_noise_electrons, magnitude_system: magnitude_system.clone() }
+                } else {
+                    let bands = entries
+                        .iter()
+                        .map(|e| BandProperties { name: e["name"].as_str().unwrap_or_default().to_string(), dlam_angstrom: e["dlam_angstrom"].as_f64().unwrap_or(f64::NAN), lam_eff_angstrom: e["lam_eff_angstrom"].as_f64().unwrap_or(f64::NAN) })
+                        .collect();
+                    Instrument { calibration: Calibration::Physical { bands, diameter_m: meters(diameter)?, efficiency: *efficiency }, read_noise: *read_noise_electrons, magnitude_system: magnitude_system.clone() }
+                }
             }
             InstrumentSpec::Instrumental { zero_points, magnitude_system, read_noise_electrons } => Instrument {
                 calibration: Calibration::Instrumental { zero_points: zero_points.iter().map(|(k, v)| (k.clone(), *v)).collect() },

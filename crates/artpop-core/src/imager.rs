@@ -101,12 +101,21 @@ impl Instrument {
     fn count_factor(&self, band: &str, exptime: f64) -> Result<f64> {
         match &self.calibration {
             Calibration::Physical { bands, efficiency, .. } => {
-                let b = bands.iter().find(|b| b.name == band).ok_or_else(|| self.missing(band))?;
+                let b = bands
+                    .iter()
+                    .find(|b| b.name == band)
+                    .or_else(|| bands.iter().find(|b| crate::filters::bands_match(&b.name, band)))
+                    .ok_or_else(|| self.missing(band))?;
                 let area = self.area_cm2().unwrap();
                 Ok((b.dlam_angstrom / b.lam_eff_angstrom) * fnu_from_ab(0.0) / H_ERG_S * area * exptime * efficiency)
             }
             Calibration::Instrumental { zero_points } => {
-                let z = zero_points.iter().find(|z| z.0 == band).ok_or_else(|| self.missing(band))?.1;
+                let z = zero_points
+                    .iter()
+                    .find(|z| z.0 == band)
+                    .or_else(|| zero_points.iter().find(|z| crate::filters::bands_match(&z.0, band)))
+                    .ok_or_else(|| self.missing(band))?
+                    .1;
                 Ok(10f64.powf(0.4 * z) * exptime)
             }
         }
@@ -147,7 +156,12 @@ impl Instrument {
                 Ok(10f64.powf(0.4 * zpt) / f)
             }
             Calibration::Instrumental { zero_points } => {
-                let z = zero_points.iter().find(|z| z.0 == band).ok_or_else(|| self.missing(band))?.1;
+                let z = zero_points
+                    .iter()
+                    .find(|z| z.0 == band)
+                    .or_else(|| zero_points.iter().find(|z| crate::filters::bands_match(&z.0, band)))
+                    .ok_or_else(|| self.missing(band))?
+                    .1;
                 Ok(10f64.powf(0.4 * (zpt - z)) / exptime)
             }
         }

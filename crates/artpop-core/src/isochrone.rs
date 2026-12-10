@@ -362,7 +362,7 @@ impl Isochrone {
     }
 
     pub fn filter_index(&self, band: &str) -> Result<usize> {
-        self.filters.iter().position(|f| f == band).ok_or_else(|| Error::unknown_filter("/band", band, &self.filters))
+        crate::filters::find_band(&self.filters, band).ok_or_else(|| Error::unknown_filter("/band", band, &self.filters))
     }
 
     pub fn band(&self, band: &str) -> Result<&[f64]> {

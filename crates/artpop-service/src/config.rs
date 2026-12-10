@@ -80,7 +80,10 @@ impl ServiceConfig {
             if !ok {
                 return Err(Error::new(ErrorCode::InvalidParameter, format!("Path {} is outside the configured file roots.", normalized.display()))
                     .at(pointer)
-                    .with_details(serde_json::json!({ "allowed_roots": roots })));
+                    .with_details(serde_json::json!({
+                        "allowed_roots": roots,
+                        "hint": "Restart `artpop-rust mcp serve` with `--allow-path <DIR>` (or `--unrestricted-paths` for trusted local use)."
+                    })));
             }
         }
         Ok(normalized)

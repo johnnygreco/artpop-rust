@@ -56,7 +56,7 @@ pub fn capabilities(ctx: &Ctx, req: CapabilitiesRequest) -> Result<OpOutput> {
             "psf_discretization": ["center", "linear_interp", "oversample", "integrate"],
             "convolution": { "boundaries": ["wrap", "fill"], "methods": ["auto", "direct", "fft"] },
             "interpolation": ["linear", "nearest", "nearest-up", "previous", "next", "zero", "slinear", "quadratic", "cubic", "integer spline order"],
-            "spatial_models": ["sersic", "plummer", "constant", "ring", "gaussian", "sum"],
+            "spatial_models": ["sersic", "plummer", "king", "constant", "ring", "gaussian", "sum"],
         },
         "limits": ctx.config().limits,
         "formats": {
@@ -153,6 +153,7 @@ pub fn example(id: &str) -> Value {
         "spatial.grid-build" => json!({ "schema_version": "1", "weights_yx": [[0, 1], [2, 3]], "width": 2, "height": 2 }),
         "spatial.sample" => json!({ "schema_version": "1", "distribution": { "kind": "uniform" }, "count": 100000, "geometry": { "width": 501, "height": 501 }, "execution": seed }),
         "psf.build" => json!({ "schema_version": "1", "kind": "moffat", "fwhm": { "value": 0.6, "unit": "arcsec" }, "pixel_scale_arcsec": 0.2, "width": 41, "height": 41 }),
+        "psf.transform" => json!({ "schema_version": "1", "psf": { "artifact_id": "sha256:..." }, "target_fwhm_pixels": 2.36, "bin_factor": 8, "normalize": true }),
         "image.histogram" => json!({ "schema_version": "1", "positions": { "artifact_id": "sha256:..." } }),
         "image.convolve" => json!({ "schema_version": "1", "image": { "artifact_id": "sha256:..." }, "psf": { "artifact_id": "sha256:..." } }),
         "image.preview" => json!({ "schema_version": "1", "image": { "artifact_id": "sha256:..." }, "stretch": "asinh", "colormap": "magma" }),

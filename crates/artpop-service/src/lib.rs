@@ -57,9 +57,9 @@ pub struct Ctx<'a> {
     pub svc: &'a Service,
     pub exec: Execution,
     pub operation: &'static str,
-    warnings: RefCell<Vec<Warning>>,
-    seed_used: RefCell<bool>,
-    data_ids: RefCell<Vec<String>>,
+    pub(crate) warnings: RefCell<Vec<Warning>>,
+    pub(crate) seed_used: RefCell<bool>,
+    pub(crate) data_ids: RefCell<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -100,8 +100,8 @@ impl<'a> Ctx<'a> {
     /// The request seed; stochastic operations fail without one.
     pub fn seed(&self) -> Result<Seed> {
         let s = self.exec.seed.as_deref().ok_or_else(|| {
-            Error::invalid("/execution/seed", "This operation is stochastic and requires execution.seed (16 hexadecimal digits).")
-                .with_details(json!({ "example": { "execution": { "seed": "000000000000002a" } } }))
+            Error::invalid("/execution/seed", "This operation is stochastic and requires execution.seed (16 hex digits, non-negative integer, or \"random\").")
+                .with_details(json!({ "example": { "execution": { "seed": 42 } } }))
         })?;
         *self.seed_used.borrow_mut() = true;
         Seed::parse(s, "/execution/seed")
@@ -232,6 +232,39 @@ fn process_peak_rss() -> Option<u64> {
     None
 }
 
+fn normalize_seed_input(input: &types::SeedInput) -> Result<String> {
+    match input {
+        types::SeedInput::Integer(v) => Ok(format!("{v:016x}")),
+        types::SeedInput::Text(raw) => {
+            if raw.eq_ignore_ascii_case("random") {
+                let id = uuid::Uuid::new_v4();
+                let bytes = id.as_bytes();
+                let hi = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                let lo = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                return Ok(format!("{:016x}", hi ^ lo));
+            }
+            if raw.len() == 16 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Ok(raw.to_ascii_lowercase());
+            }
+            if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                let v = u64::from_str_radix(hex, 16)
+                    .map_err(|_| Error::invalid("/execution/seed", format!("Invalid hex seed '{raw}'.")))?;
+                return Ok(format!("{v:016x}"));
+            }
+            if !raw.is_empty() && raw.chars().all(|c| c.is_ascii_digit()) {
+                let v = raw.parse::<u64>()
+                    .map_err(|_| Error::invalid("/execution/seed", format!("Seed integer '{raw}' overflows u64.")))?;
+                return Ok(format!("{v:016x}"));
+            }
+            Err(Error::invalid(
+                "/execution/seed",
+                format!("Invalid seed '{raw}'; expected 16 hex digits, 0x-hex, non-negative integer (e.g. 42), or \"random\"."),
+            )
+            .with_details(json!({ "example": { "execution": { "seed": 42 } } })))
+        }
+    }
+}
+
 impl Service {
     pub fn new(config: ServiceConfig) -> Service {
         let store = Store::with_options(config.artifact_root.clone(), config.cache_bytes, config.ephemeral);
@@ -243,7 +276,8 @@ impl Service {
             return Err(Error::invalid("/execution/algorithm_profile", format!("Unsupported algorithm profile '{}'.", spec.algorithm_profile))
                 .with_details(json!({ "supported": [artpop_core::ALGORITHM_PROFILE] })));
         }
-        if let Some(s) = &spec.seed {
+        let seed = spec.seed.as_ref().map(normalize_seed_input).transpose()?;
+        if let Some(ref s) = seed {
             Seed::parse(s, "/execution/seed")?;
         }
         let l = &self.config.limits;
@@ -258,7 +292,7 @@ impl Service {
         };
         Ok(Execution {
             algorithm_profile: spec.algorithm_profile.clone(),
-            seed: spec.seed.clone(),
+            seed,
             max_stars: tighten(spec.max_stars, l.max_stars, "max_stars")?,
             max_grid_pixels: tighten(spec.max_grid_pixels, l.max_grid_pixels, "max_grid_pixels")?,
             max_memory_bytes: tighten(spec.max_memory_bytes, l.max_memory_bytes, "max_memory_bytes")?,

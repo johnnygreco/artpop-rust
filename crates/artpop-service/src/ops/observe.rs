@@ -108,6 +108,19 @@ fn render(
     let mut convolution = Value::Null;
     if let Some(p) = psf {
         let (k, kmeta) = load_psf(ctx, &p.artifact_id, "/psf/artifact_id")?;
+        if let (Some(psf_ps), Some(geom_ps)) = (kmeta.get("pixel_scale_arcsec").and_then(Value::as_f64), s.geometry.pixel_scale_arcsec)
+            && psf_ps > 0.0
+            && geom_ps > 0.0
+            && ((psf_ps - geom_ps).abs() / geom_ps) > 0.02
+        {
+            ctx.warn(
+                "PSF_PIXEL_SCALE_MISMATCH",
+                format!(
+                    "PSF {} pixel scale ({psf_ps:.5}\"/px) differs from source geometry ({geom_ps:.5}\"/px); use psf.transform (bin_factor) if this is an oversampled kernel.",
+                    p.artifact_id
+                ),
+            );
+        }
         let (out, info) = convolve::convolve(&img, &k, boundary, method, true)?;
         img = out;
         convolution = json!({ "psf_artifact_id": p.artifact_id, "info": info, "psf": kmeta });
@@ -155,6 +168,19 @@ fn render_recipe(
         inputs.push(pid.to_string());
     } else if let Some(p) = psf_ref {
         let (k, kmeta) = load_psf(ctx, &p.artifact_id, "/psf/artifact_id")?;
+        if let (Some(psf_ps), Some(geom_ps)) = (kmeta.get("pixel_scale_arcsec").and_then(Value::as_f64), rs.geometry.pixel_scale_arcsec)
+            && psf_ps > 0.0
+            && geom_ps > 0.0
+            && ((psf_ps - geom_ps).abs() / geom_ps) > 0.02
+        {
+            ctx.warn(
+                "PSF_PIXEL_SCALE_MISMATCH",
+                format!(
+                    "PSF {} pixel scale ({psf_ps:.5}\"/px) differs from source geometry ({geom_ps:.5}\"/px); use psf.transform (bin_factor) if this is an oversampled kernel.",
+                    p.artifact_id
+                ),
+            );
+        }
         let (out, info) = convolve::convolve(&img, &k, boundary, method, true)?;
         img = out;
         convolution = json!({ "psf_artifact_id": p.artifact_id, "info": info, "psf": kmeta });
