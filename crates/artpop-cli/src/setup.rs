@@ -663,7 +663,7 @@ mod tests {
         assert!(find_bundled_skill(ENTRY_SKILL_NAME).is_some());
         for s in BUNDLED_SKILLS {
             let md = s.files.iter().find(|f| f.rel_path == "SKILL.md").expect("SKILL.md");
-            assert!(md.contents.starts_with("---\n"), "{} missing YAML frontmatter", s.name);
+            assert!(md.contents.lines().next() == Some("---"), "{} missing YAML frontmatter", s.name);
             assert!(md.contents.contains(&format!("name: {}", s.name)), "{} name mismatch", s.name);
         }
     }

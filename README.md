@@ -1,4 +1,4 @@
-![artpop-rust — Building synthetic galaxies one star at a time. Mosaic of eight synthetic observations: Hubble Ultra Deep Field, M13 Globular Cluster, Whirlpool Galaxy, Young Open Cluster, Markarian's Chain, Giant Elliptical & GC Halo, Ultra-Diffuse Galaxy (DF2), and Double Cluster (h & χ Persei).](assets/artpop-rust-hero.png)
+![artpop-rust — Building synthetic galaxies one star at a time. Mosaic of eight synthetic observations: Hubble Ultra Deep Field, M13 Globular Cluster, Whirlpool Galaxy, Young Open Cluster, Markarian's Chain, Giant Elliptical & GC Halo, Ultra-Diffuse Galaxy (DF2), and Double Cluster (h & χ Persei).](assets/artpop-rust-hero.jpg)
 
 `artpop-rust` is a fast Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) for simulating stellar populations and realistic mock telescope images. Build star clusters, galaxies, and deep-sky fields as seen by **Roman**, **Hubble**, **JWST**, **Rubin/LSST**, or **Subaru HSC** in seconds — from the command line or through a coding agent using its built-in skills and MCP server.
 
@@ -33,9 +33,9 @@ Paste this prompt into your **coding agent**, replacing `<object to simulate>` w
 
 Here is a full-footprint **Nancy Grace Roman Space Telescope** observation of the globular cluster **M13** (F062 / F106 / F184, 52′ × 33′, ~126 Hubble ACS/WFC fields) compared side by side with an `artpop-rust` synthetic reproduction — including M13's core and halo, 12-spoke Roman diffraction spikes, and the background spiral galaxies **NGC 6207** and **IC 4617**:
 
-![Real Roman WFI L3 coadd of M13 compared side by side with an artpop-rust synthetic reproduction, including zoomed insets of M13's core and halo, 12-spoke diffraction spikes on a bright star, NGC 6207, and IC 4617.](assets/m13-roman-wfi-real-vs-sim.png)
+![Real Roman WFI L3 coadd of M13 compared side by side with an artpop-rust synthetic reproduction, including zoomed insets of M13's core and halo, 12-spoke diffraction spikes on a bright star, NGC 6207, and IC 4617.](assets/m13-roman-wfi-real-vs-sim.jpg)
 
-*See also the [full-resolution annotated simulation](assets/m13-roman-wfi-sim.png).*
+*See also the [full-resolution annotated simulation](assets/m13-roman-wfi-sim.jpg).*
 
 ---
 
