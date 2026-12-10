@@ -1,6 +1,6 @@
 ---
 name: artpop-operator
-description: Run astronomical image and stellar population simulations via the artpop-rust CLI or MCP server. Use when invoking artpop-rust operations, configuring MCP, importing isochrones/PSFs/filters, or exporting FITS and PNG products.
+description: Operate artpop-rust to simulate astronomical images and stellar populations.
 ---
 
 # Operating `artpop-rust` (CLI & MCP)

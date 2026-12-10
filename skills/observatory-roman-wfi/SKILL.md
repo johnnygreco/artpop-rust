@@ -1,6 +1,6 @@
 ---
 name: observatory-roman-wfi
-description: Simulate Nancy Grace Roman Space Telescope Wide Field Instrument (WFI) observations in artpop-rust using official NASA PSFs, effective areas, zero points, and coadd PSF broadening. Use when the user mentions Roman, WFIRST, WFI, or filters F062–F213.
+description: Simulate Roman Space Telescope WFI observations in artpop-rust.
 ---
 
 # Roman Space Telescope (WFI) Simulation Kit

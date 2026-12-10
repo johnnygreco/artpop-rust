@@ -1,6 +1,6 @@
 ---
 name: astro-scene-modeling
-description: Build realistic sky scenes in artpop-rust including King globular clusters, blue horizontal branches, multi-component spiral galaxies, and Milky Way foreground starfields. Use when modeling star clusters, nearby galaxies, or survey fields to match real observations.
+description: Model realistic star clusters, galaxies, and starfields in artpop-rust.
 ---
 
 # Realistic Astronomical Scene Modeling with `artpop-rust`
