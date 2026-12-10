@@ -83,7 +83,7 @@ Use this skill as the **primary end-to-end playbook** whenever a user asks to si
    - **Giant elliptical (M87, M49):** `log_age_yr: 10.05`, `feh: +0.1`, `current_mass: 1e10–5e10 Msun`, `d: 16 Mpc`, `sersic` (`n: 4.0`, `r_eff: 3–5 kpc`), `mag_limit` + `smooth_light: true`, plus luminous GCs (`inline_stars`), `preset: "galaxy"`.
    - **Grand-design spiral galaxy (M51, M83, M101, NGC 628):** Build two components directly with `source.build` (which accepts **inline populations!**) and combine via `source.compose`:
      1. **Old golden bulge:** `log_age_yr: 10.05`, `feh: 0.0`, `spatial_model: {"kind": "sersic", "n": 2.6, "effective_radius": {"value": 0.5, "unit": "kpc"}, ...}`, `mag_limit` + `smooth_light: true`.
-     2. **Young blue spiral disk (native pure-Rust `spiral` model!):** `log_age_yr: 8.3`, `feh: -0.2`, `spatial_model: {"kind": "spiral", "scale_radius": {"value": 2.0, "unit": "kpc"}, "arms": 2, "pitch_deg": 18, "arm_contrast": 0.80, "clumpiness": 0.65, "ellipticity": 0.25, "theta": {"value": 30, "unit": "deg"}}`, `mag_limit` + `smooth_light: true`.
+     2. **Young blue spiral disk (built-in `spiral` model):** `log_age_yr: 8.3`, `feh: -0.2`, `spatial_model: {"kind": "spiral", "scale_radius": {"value": 2.0, "unit": "kpc"}, "arms": 2, "pitch_deg": 18, "arm_contrast": 0.80, "clumpiness": 0.65, "ellipticity": 0.25, "theta": {"value": 30, "unit": "deg"}}`, `mag_limit` + `smooth_light: true`.
      3. Sprinkle foreground stars (`inline_stars`) and optionally a companion dwarf galaxy (`offset_pixels`).
 4. **Always set `render.boundary: "fill"`** when bright stars or wide PSFs could otherwise wrap across frame edges.
 
