@@ -7,6 +7,7 @@
 # Options (pass via `sh -s -- ...`):
 #   --version <tag>          Install a specific release tag (default: latest release)
 #   --dir <path>             Installation directory (default: $ARTPOP_INSTALL_DIR or ~/.local/bin)
+#   --setup                  Run `artpop-rust setup` after install (auto-detects Cursor/Claude/Codex, installs skills & MCP)
 #   --with-skills [dir]      Also install bundled Agent Skills (default: ~/.agents/skills)
 #   --repo <owner/repo>      Override GitHub repository (default: johnnygreco/artpop-rust)
 #   -h, --help               Show this help message
@@ -15,6 +16,7 @@ set -eu
 REPO="${ARTPOP_REPO:-johnnygreco/artpop-rust}"
 VERSION="${ARTPOP_VERSION:-}"
 INSTALL_DIR="${ARTPOP_INSTALL_DIR:-$HOME/.local/bin}"
+RUN_SETUP=0
 INSTALL_SKILLS=0
 SKILLS_DIR="${ARTPOP_SKILLS_DIR:-$HOME/.agents/skills}"
 
@@ -29,6 +31,7 @@ Usage:
 Options:
   --version <tag>       Release tag to install (e.g. v0.2.0; default: latest)
   --dir <path>          Destination directory for artpop-rust (default: ~/.local/bin)
+  --setup               Run `artpop-rust setup` after install (install skills + register MCP for detected agents)
   --with-skills [dir]   Install bundled Agent Skills into [dir] (default: ~/.agents/skills)
   --repo <owner/repo>   GitHub repository (default: johnnygreco/artpop-rust)
   -h, --help            Show help
@@ -44,6 +47,10 @@ while [ "$#" -gt 0 ]; do
         --dir)
             INSTALL_DIR="${2:?--dir requires a path}"
             shift 2
+            ;;
+        --setup)
+            RUN_SETUP=1
+            shift 1
             ;;
         --with-skills)
             INSTALL_SKILLS=1
@@ -185,7 +192,9 @@ mv -f "${INSTALL_DIR}/artpop-rust.tmp" "${INSTALL_DIR}/artpop-rust"
 
 echo "Installed binary: ${INSTALL_DIR}/artpop-rust"
 
-if [ "$INSTALL_SKILLS" -eq 1 ] && [ -d "${EXTRACTED}/skills" ]; then
+if [ "$RUN_SETUP" -eq 1 ]; then
+    "${INSTALL_DIR}/artpop-rust" setup
+elif [ "$INSTALL_SKILLS" -eq 1 ] && [ -d "${EXTRACTED}/skills" ]; then
     mkdir -p "$SKILLS_DIR"
     for skill in "${EXTRACTED}/skills"/*; do
         [ -d "$skill" ] || continue
@@ -206,7 +215,6 @@ case ":${PATH}:" in
 esac
 
 echo ""
-echo "Verify, configure MCP (JSON / TOML / command), or install skills:"
+echo "Next: auto-configure Cursor / Claude Code / Codex skills & MCP in one command:"
+echo "  ${INSTALL_DIR}/artpop-rust setup"
 echo "  ${INSTALL_DIR}/artpop-rust --version"
-echo "  ${INSTALL_DIR}/artpop-rust mcp config                 # or --style toml | command"
-echo "  npx skills add ${REPO}"

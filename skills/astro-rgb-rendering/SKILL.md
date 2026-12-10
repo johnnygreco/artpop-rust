@@ -40,7 +40,26 @@ Presentation-grade astronomical composites follow **Rector et al. (2007, 2017)**
 
 ## 2. Preset Starting Points
 
-- **Multi-Band Roman Globular Cluster Core (3–6 bands, e.g. `F062 / F087 / F106 / F129 / F158 / F184`):**
+`image.rgb` ships four built-in presets (`"preset": "cluster" | "galaxy" | "wide_mosaic" | "lupton"`) — any explicit field overrides the preset — and the CLI provides a direct one-liner from aligned FITS files with zero import/export boilerplate:
+
+```bash
+artpop-rust rgb m13.png F062=a.fits F106=b.fits F184=c.fits --preset cluster --stretch 6 --max-size 1200
+```
+
+- **Minimal MCP / JSON call with preset (`cluster`, `galaxy`, or `wide_mosaic`):**
+  ```json
+  {
+    "bands": [
+      { "image": { "artifact_id": "<f062>" }, "bandpass": "F062" },
+      { "image": { "artifact_id": "<f106>" }, "bandpass": "F106" },
+      { "image": { "artifact_id": "<f184>" }, "bandpass": "F184" }
+    ],
+    "preset": "cluster",
+    "stretch": 6.0
+  }
+  ```
+
+- **Explicit Multi-Band Roman Globular Cluster Core (3–6 bands, e.g. `F062 / F087 / F106 / F129 / F158 / F184`):**
   ```json
   {
     "bands": [

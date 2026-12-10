@@ -10,6 +10,11 @@ on:
         description: 'Existing release tag to build & publish (e.g. v0.2.0)'
         required: true
         type: string
+      publish_pypi:
+        description: 'Publish wheels and sdist to PyPI'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -23,27 +28,42 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.value }}
+      publish_pypi: ${{ steps.tag.outputs.publish_pypi }}
     steps:
-      - name: Resolve and validate tag
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Resolve and validate tag vs Cargo.toml
         id: tag
         env:
           INPUT_TAG: ${{ inputs.tag }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          INPUT_PYPI: ${{ inputs.publish_pypi }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="$INPUT_TAG"
+            PYPI="${INPUT_PYPI:-true}"
           else
             TAG="$REF_NAME"
+            PYPI="true"
           fi
           if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
             echo "error: release tag '$TAG' must match vMAJOR.MINOR.PATCH (e.g. v0.2.0)" >&2
             exit 1
           fi
+          TAG_VER="${TAG#v}"
+          CARGO_VER="$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"(?ms)^\[workspace\.package\]\s*(.*?)^(?:\[|\Z)", txt); print(re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", m.group(1)).group(1))')"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "error: tag version ($TAG_VER) does not match Cargo.toml workspace version ($CARGO_VER)" >&2
+            exit 1
+          fi
           echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "publish_pypi=${PYPI}" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build tarball (${{ matrix.target }})
     needs: validate
     runs-on: ${{ matrix.os }}
     strategy:
@@ -95,6 +115,7 @@ jobs:
         run: |
           BIN="target/${{ matrix.target }}/release/artpop-rust"
           "$BIN" --version
+          "$BIN" skills list
           TMP_OPS="$(mktemp)"
           "$BIN" operations > "$TMP_OPS"
           head -n 5 "$TMP_OPS"
@@ -133,9 +154,87 @@ jobs:
             dist/artpop-rust-*.tar.gz
             dist/artpop-rust-*.tar.gz.sha256
 
+  build-wheels:
+    name: Build wheel (${{ matrix.target }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64
+            manylinux: 2_28
+          - os: ubuntu-22.04-arm
+            target: aarch64
+            manylinux: 2_28
+          - os: macos-15
+            target: aarch64-apple-darwin
+            manylinux: ""
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            manylinux: ""
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - name: Install Rust toolchain (macOS)
+        if: runner.os == 'macOS'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          targets: ${{ matrix.target }}
+
+      - name: Ensure CMake is available (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: Build wheel with maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --locked --out dist
+          manylinux: ${{ matrix.manylinux }}
+          before-script-linux: |
+            if ! command -v cmake >/dev/null 2>&1; then
+              (dnf install -y cmake || yum install -y cmake)
+            fi
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/*.whl
+
+  build-sdist:
+    name: Build source distribution
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - name: Build sdist with maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: dist/*.tar.gz
+
   publish:
     name: Publish GitHub Release
-    needs: [validate, build]
+    needs: [validate, build, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -144,10 +243,18 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
-      - name: Download all release archives
+      - name: Download release archives
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-artifacts
+          merge-multiple: true
+
+      - name: Download Python wheels and sdist
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: wheel-artifacts
           merge-multiple: true
 
       - name: Assemble combined SHA256SUMS.txt
@@ -156,6 +263,7 @@ jobs:
           cat *.sha256 | sort -k2 > SHA256SUMS.txt
           rm -f *.sha256
           sha256sum -c SHA256SUMS.txt
+          cp ../wheel-artifacts/* .
           ls -lh
 
       - name: Create or update GitHub Release
@@ -167,25 +275,34 @@ jobs:
           NOTES=$(cat <<EOF
           ## Install \`artpop-rust\` ${TAG}
 
+          ### Via \`uv\` (recommended — native binary wheel from PyPI, zero Python runtime)
+
+          \`\`\`sh
+          uv tool install artpop-rust
+          artpop-rust setup          # auto-detect Cursor / Claude Code / Codex, install skills, configure MCP
+          \`\`\`
+
+          Or run ephemerally with zero install:
+
+          \`\`\`sh
+          uvx artpop-rust setup
+          uvx artpop-rust rgb out.png F062=a.fits F106=b.fits F184=c.fits --preset cluster
+          \`\`\`
+
+          ### Via \`curl | sh\` (standalone binary tarball with SHA-256 verification)
+
           \`\`\`sh
           curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh
           \`\`\`
 
-          Or pin this exact release (with bundled Agent Skills):
+          Or pin this exact release and run setup immediately:
 
           \`\`\`sh
-          curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh -s -- --version ${TAG} --with-skills
-          \`\`\`
-
-          ### MCP Setup (Any MCP Client)
-
-          \`\`\`sh
-          artpop-rust mcp config                  # JSON (default), or --style toml | command
-          npx skills add ${REPO}
+          curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh -s -- --version ${TAG} --setup
           \`\`\`
 
           ### Checksums
-          All release tarballs are verified against \`SHA256SUMS.txt\`.
+          All release tarballs are verified against \`SHA256SUMS.txt\`. Native Python wheels (\`.whl\`) and sdist are also attached below.
           EOF
           )
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -198,3 +315,42 @@ jobs:
               --notes "${NOTES}" \
               --generate-notes
           fi
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [validate, build-wheels, build-sdist]
+    if: needs.validate.outputs.publish_pypi == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheels and sdist
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check PyPI authentication mode
+        id: auth
+        env:
+          TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to PyPI (API token)
+        if: steps.auth.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+      - name: Publish to PyPI (Trusted Publishing OIDC)
+        if: steps.auth.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

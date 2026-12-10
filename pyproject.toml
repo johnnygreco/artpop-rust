@@ -1,0 +1,37 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "artpop-rust"
+description = "High-performance artificial stellar populations and mock astronomical images (Rust port of ArtPop)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "Apache-2.0" }
+authors = [{ name = "artpop-rust contributors" }]
+keywords = ["astronomy", "astrophysics", "stellar-populations", "mock-images", "fits", "mcp", "roman"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/johnnygreco/artpop-rust"
+Repository = "https://github.com/johnnygreco/artpop-rust"
+Issues = "https://github.com/johnnygreco/artpop-rust/issues"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/artpop-cli/Cargo.toml"
+strip = true
+include = [
+    { path = "LICENSE", format = "sdist" },
+    { path = "LICENSE-ArtPop", format = "sdist" },
+    { path = "skills/**/*", format = "sdist" },
+]

@@ -270,17 +270,8 @@ fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb(
                 { "image": { "artifact_id": obs[1]["observation_artifact_id"] }, "bandpass": "LSST_r" },
                 { "image": { "artifact_id": obs[2]["observation_artifact_id"] }, "bandpass": "LSST_i" }
             ],
-            "hue_range": [240.0, 15.0],
-            "auto_sky": true,
-            "black_sigma": 0.5,
-            "psf_match_chroma": true,
-            "white_balance": { "kind": "stars", "percentile_low": 25.0, "percentile_high": 90.0 },
-            "hdr_diffuse_strength": 0.5,
-            "chroma_sigma": 0.7,
-            "saturation": 1.3,
-            "neutral_shadows": 0.12,
+            "preset": "cluster",
             "tame_halos": { "threshold": 15.0, "radius": 25.0, "strength": 0.85 },
-            "q": 10.0,
             "stretch": 15.0
         }),
     );
