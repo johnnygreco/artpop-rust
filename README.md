@@ -6,7 +6,7 @@ A Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) 
 
 ![artpop-rust synthetic astronomical gallery: Markarian's Chain Virgo Galaxy Group (Rubin/LSST), Hubble Deep Field (Hubble ACS/WFC), M13 Globular Cluster (Roman WFI), Interacting Spiral Pair (Hubble ACS/WFC), Young Open Cluster (Rubin/LSST), Giant Elliptical & GC Halo (Hubble ACS/WFC), Ultra-Diffuse Galaxy DF2 (Hubble ACS/WFC), and Double Cluster h & χ Persei (Roman WFI)](docs/images/simulation_gallery.png)
 
-*All eight scenes above — from ~165-galaxy deep fields and Virgo galaxy groups to million-star clusters and semi-resolved ultra-diffuse galaxies — are 100% synthetic observations rendered end-to-end by AI agents using `artpop-rust` and its bundled skills.*
+*All eight scenes above — from ~195-galaxy deep fields and Virgo galaxy groups to million-star clusters and semi-resolved ultra-diffuse galaxies — are 100% synthetic observations rendered end-to-end by AI agents using `artpop-rust` and its bundled skills.*
 
 ---
 
