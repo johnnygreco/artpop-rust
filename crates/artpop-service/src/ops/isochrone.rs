@@ -206,8 +206,14 @@ fn clone_req(r: &ImportRequest) -> ImportRequest {
 }
 
 fn native_label(photometric_system: &str) -> String {
-    // e.g. "LSST (AB)" / "HST_WFC3 (Vega)"
-    photometric_system.split('(').nth(1).map(|s| s.trim_end_matches(')').trim().to_string()).unwrap_or_else(|| "native".into())
+    // Use the LAST parenthesized token so headers like
+    // `"UBV(RI)c, 2MASS, Kepler, Hipparcos, Gaia (Vega)"` extract `"Vega"` (not `"RI)c, ..."`).
+    photometric_system
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.split(')').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "native".into())
 }
 
 fn mist_block_to_isochrone(block: &mist::Block, filters: &[String], system: String, meta: Value) -> Result<Isochrone> {
@@ -369,6 +375,52 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
         };
         let manifest = data::load_manifest_for(ctx, &req.data_dir, ver, req.rotation, &system, &p)?;
         ctx.note_data(manifest.manifest_id.clone());
+
+        // For partially fetched v2.5 subsets, fail upfront with an actionable merging `data.fetch` hint
+        // instead of dumping dozens of filenames.
+        if ver == mist::MistVersion::V2_5 {
+            let have_rot = if manifest.rotations.is_empty() {
+                (manifest.rotation - req.rotation).abs() < 1e-6
+            } else {
+                manifest.rotations.iter().any(|&r| (r - req.rotation).abs() < 1e-6)
+            };
+            let needed_afes: Vec<f64> = if (afe_bracket.0 - afe_bracket.1).abs() < 1e-9 {
+                vec![afe_bracket.0]
+            } else {
+                vec![afe_bracket.0, afe_bracket.1]
+            };
+            let missing_afes: Vec<f64> = needed_afes
+                .iter()
+                .copied()
+                .filter(|&a| !manifest.alpha_enhancements.iter().any(|&have| (have - a).abs() < 1e-6))
+                .collect();
+            if !have_rot || !missing_afes.is_empty() {
+                let mut fetch_req = json!({
+                    "schema_version": "1",
+                    "version": "2.5",
+                    "photometric_system": system,
+                    "rotation": req.rotation,
+                });
+                if !missing_afes.is_empty() {
+                    fetch_req["alpha_enhancements"] = json!(missing_afes);
+                }
+                return Err(Error::new(
+                    ErrorCode::DataMissing,
+                    format!(
+                        "Dataset {} is missing required MIST v2.5 slice (rotation={}, missing [a/Fe]={:?}). Re-run data.fetch to merge the missing files into the existing dataset.",
+                        manifest.dataset_id, req.rotation, missing_afes
+                    ),
+                )
+                .at(&p)
+                .with_details(json!({
+                    "dataset_id": manifest.dataset_id,
+                    "available_rotations": manifest.rotations,
+                    "available_alpha_enhancements": manifest.alpha_enhancements,
+                    "missing_alpha_enhancements": missing_afes,
+                    "fetch_request": { "operation": "data.fetch", "request": fetch_req },
+                })));
+            }
+        }
         let read_block = |feh: f64, afe: f64| -> Result<(mist::Header, mist::Block)> {
             let fname = mist::file_name_for(ver, feh, afe, req.rotation, &system);
             let (h, _ages, b) = data::read_verified_parse(&manifest, &fname, |text| mist::read_nearest_block(text, nominal_age))?;
@@ -417,35 +469,57 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
             mist::MistVersion::V1_2 => cat.system_filters(&system).unwrap().iter().map(|f| f.name.clone()).collect(),
             mist::MistVersion::V2_5 => mist::filter_columns(&block),
         };
-        let header_native = MagSystem::parse(&native_label(&header.photometric_system), &p).ok();
+        let header_native_str = native_label(&header.photometric_system);
+        let header_native = MagSystem::parse(&header_native_str, &p).ok();
         let mut iso = mist_block_to_isochrone(&block, &filters, String::new(), Value::Null)?;
         // Magnitude system conversion per filter.
-        let mut system_label = native_label(&header.photometric_system);
+        let mut system_label = header_native_str.clone();
+        let mut converted_count = 0usize;
+        let mut kept_native_count = 0usize;
         if let Some(t) = target {
-            system_label = t.name().to_string();
             for (fi, f) in iso.filters.clone().iter().enumerate() {
                 // Trust the MIST file's own header magnitude system first (e.g. v2.5 `Roman (AB)` is natively AB,
-                // whereas v1.2 `WFIRST (Vega)` was natively Vega); fall back to bundled table only if absent.
-                let native = header_native.or_else(|| cat.native_system(f).ok());
-                if native == Some(t) {
+                // `NIRISS` is natively `Sirius`, whereas v1.2 `WFIRST` was natively `Vega`).
+                if header_native == Some(t) {
+                    converted_count += 1;
                     continue;
                 }
-                let res = match native {
-                    Some(nat) => cat.offset(f, nat, t),
-                    None => Err(Error::new(ErrorCode::MissingZeropoint, format!("No native magnitude system known for filter '{f}'."))),
+                let res = if let Some(nat) = header_native {
+                    cat.offset(f, nat, t)
+                } else if header_native_str != "native" {
+                    Err(Error::new(
+                        ErrorCode::MissingZeropoint,
+                        format!(
+                            "Filter '{f}' is natively in the '{header_native_str}' magnitude system; no automatic conversion to {} is bundled (request magnitude_system: \"native\" to use native magnitudes).",
+                            t.name()
+                        ),
+                    ))
+                } else {
+                    cat.native_system(f).and_then(|nat| cat.offset(f, nat, t))
                 };
                 match res {
                     Ok(off) => {
                         for v in &mut iso.mags[fi] {
                             *v += off;
                         }
+                        converted_count += 1;
                     }
                     Err(e) => match req.missing_zeropoint {
                         MissingZeropoint::Error => return Err(e.at(&p)),
-                        MissingZeropoint::KeepNative => zp_notes.push(f.clone()),
+                        MissingZeropoint::KeepNative => {
+                            kept_native_count += 1;
+                            zp_notes.push(f.clone());
+                        }
                     },
                 }
             }
+            system_label = if kept_native_count == 0 {
+                t.name().to_string()
+            } else if converted_count == 0 {
+                header_native_str.clone()
+            } else {
+                "mixed".into()
+            };
         }
         iso.magnitude_system = system_label;
         provenance.push(json!({
@@ -465,6 +539,16 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
                     && base.eep.as_ref().zip(iso.eep.as_ref()).is_none_or(|(a, b)| a == b);
                 if !same {
                     return Err(Error::new(ErrorCode::ModelAlignment, format!("MIST tables for {} and {} do not share identical EEPs/initial masses.", req.photometric_systems[0], system)).at(&p));
+                }
+                if !base.magnitude_system.eq_ignore_ascii_case(&iso.magnitude_system) {
+                    ctx.warn(
+                        "MIXED_MAGNITUDE_SYSTEMS",
+                        format!(
+                            "Joined systems have different magnitude systems ('{}' vs '{}'); labeling combined isochrone as 'mixed'.",
+                            base.magnitude_system, iso.magnitude_system
+                        ),
+                    );
+                    base.magnitude_system = "mixed".into();
                 }
                 for (f, m) in iso.filters.into_iter().zip(iso.mags) {
                     if base.filters.contains(&f) {

@@ -241,12 +241,13 @@ fn render_prompt(name: &str, args: &serde_json::Map<String, Value>) -> Result<Ge
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("Guided stellar population photometry workflow"))
         }
         "setup_mist_data" => {
-            let sys = arg("photometric_system", "LSST");
+            let raw_sys = arg("photometric_system", "LSST");
+            let sys = artpop_core::mist::canonical_v2_5_system(&raw_sys).unwrap_or(&raw_sys);
             let text = format!(
                 "Set up verified MIST v2.5 (alpha-enhanced; Dotter et al. 2026) isochrone data for photometric system `{sys}`:\n\
-                 1. Call `artpop_data_list` to see if `mist-v2.5-{sys}` is already registered.\n\
+                 1. Call `artpop_data_list` to see if `mist-v2.5-{sys}` (or an existing v1.2 grid) is already registered.\n\
                  2. If you have a local MIST v2.5 or v1.2 directory, register it offline with `artpop_data_import`.\n\
-                 3. Otherwise fetch and checksum-verify the archive explicitly with `artpop_data_fetch` (`photometric_system: \"{sys}\"`, optional `rotation: 0.4` / `alpha_enhancements: [0.0, 0.4]` to reduce disk footprint, or `version: \"1.2\"` for legacy ArtPop parity).\n\
+                 3. Otherwise download explicitly via `artpop_data_fetch` (note: MIST v2.5 tarballs are 0.8–2.6 GB compressed and ~4–24 GB extracted; prefer running `artpop-rust data fetch --set photometric_system={sys}` from the CLI or via `artpop_job_submit` to avoid MCP timeouts. Optional `rotation: 0.4` / `alpha_enhancements: [0.0, 0.4]` reduce extracted disk size; re-fetching merges new slices cleanly. Or pass `version: \"1.2\"` for ~75 MB legacy ArtPop parity).\n\
                  4. Verify integrity anytime with `artpop_data_verify`."
             );
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("MIST v2.5 dataset setup workflow"))

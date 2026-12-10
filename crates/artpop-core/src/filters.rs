@@ -156,24 +156,44 @@ impl Catalog {
         Some(self.filters.iter().filter(|f| f.system == canonical).collect())
     }
 
-    /// Case-insensitive lookup of a photometric system name (accepts `"Roman"` / `"Roman_WFI"` -> `"WFIRST"`).
+    /// Case-insensitive lookup of a bundled photometric system name
+    /// (accepts `"Roman"` / `"Roman_WFI"` -> `"WFIRST"`, `"HST_ACS_WFC"` -> `"HST_ACSWF"`).
     pub fn canonical_system(&self, system: &str) -> Option<&str> {
         if let Some(s) = self.systems.iter().find(|s| s.eq_ignore_ascii_case(system)) {
             return Some(s.as_str());
         }
-        if system.eq_ignore_ascii_case("roman") || system.eq_ignore_ascii_case("roman_wfi") || system.eq_ignore_ascii_case("roman-wfi") {
-            return self.systems.iter().find(|s| s.as_str() == "WFIRST").map(|s| s.as_str());
+        match system.to_ascii_lowercase().as_str() {
+            "roman" | "roman_wfi" | "roman-wfi" => self.systems.iter().find(|s| s.as_str() == "WFIRST").map(|s| s.as_str()),
+            "hst_acs_wfc" | "acs_wfc" => self.systems.iter().find(|s| s.as_str() == "HST_ACSWF").map(|s| s.as_str()),
+            "rubin" | "rubin_lsst" => self.systems.iter().find(|s| s.as_str() == "LSST").map(|s| s.as_str()),
+            _ => None,
         }
-        None
     }
 
     pub fn zeropoint(&self, filter: &str) -> Option<&ZeroPoint> {
         if let Some(z) = self.zeropoints.get(filter) {
             return Some(z);
         }
+        // Do NOT silently map MIST v2.5 `Roman_F*` (modern AB Roman curves) to 2018 WFIRST Vega zero points.
+        if filter.starts_with("Roman_") || filter.starts_with("roman_") {
+            return None;
+        }
+        // Map MIST v2.5 JWST NIRCam (`NIRCAM_F070W` -> `JWST_F070W` / `F070W`) and IRAC (`IRAC_36` -> `IRAC_3.6`).
+        if let Some(tail) = filter.strip_prefix("NIRCAM_")
+            && let Some(z) = self.zeropoints.get(&format!("JWST_{tail}")).or_else(|| self.zeropoints.get(tail))
+        {
+            return Some(z);
+        }
+        match filter {
+            "IRAC_36" => return self.zeropoints.get("IRAC_3.6"),
+            "IRAC_45" => return self.zeropoints.get("IRAC_4.5"),
+            "IRAC_58" => return self.zeropoints.get("IRAC_5.8"),
+            "IRAC_80" => return self.zeropoints.get("IRAC_8.0"),
+            _ => {}
+        }
         // MIST's `zeropoints.txt` prefixes WFIRST bands as `WFIRST_R062`, while
         // the `.iso.cmd` columns and `filters.json` omit the prefix (`R062`).
-        // Also resolve canonical Roman WFI aliases (`F062` -> `WFIRST_R062`, etc.).
+        // Also resolve canonical Roman WFI short aliases (`F062` -> `WFIRST_R062`, etc.) for v1.2 WFIRST.
         let resolved = self.resolve_filter_alias(filter);
         if let Some(z) = self.zeropoints.get(resolved) {
             return Some(z);

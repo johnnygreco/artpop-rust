@@ -110,12 +110,12 @@ def run_rust(case, out, binary, data_dir):
         cli.export(cli.ref(r, "image"), out / "image.fits", "fits")
         dump(out / "summary.json", {"deposited": r["result"]["sum"]})
     elif case == "mist_mass_cutoff":
-        r = cli.invoke("population.build", isochrone={"kind": "mist", "log_age_yr": 10.0, "feh": -1.5, "photometric_systems": ["LSST"]}, normalization={"kind": "current_mass", "value": 1e7}, distance={"value": 5, "unit": "Mpc"}, mag_limit={"magnitude": 29.0, "band": "LSST_i", "frame": "intrinsic_apparent"}, mass_tolerance=0.05, execution={"seed": "0000000000000008"})
+        r = cli.invoke("population.build", isochrone={"kind": "mist", "version": "1.2", "log_age_yr": 10.0, "feh": -1.5, "photometric_systems": ["LSST"]}, normalization={"kind": "current_mass", "value": 1e7}, distance={"value": 5, "unit": "Mpc"}, mag_limit={"magnitude": 29.0, "band": "LSST_i", "frame": "intrinsic_apparent"}, mass_tolerance=0.05, execution={"seed": "0000000000000008"})
         p = cli.ref(r, "population")
         phot = cli.invoke("population.photometry", **p, bands=BANDS, metrics=["total_mag", "sbf_mag"])["result"]
         dump(out / "summary.json", {"num_stars": r["result"]["num_stars_discrete"], "total_mass_msun": r["result"]["total_mass_msun"], "total_mag": phot["total_mag"], "sbf_mag": phot["sbf_mag"]})
     elif case == "mist_full_1e7":
-        r = cli.invoke("population.build", isochrone={"kind": "mist", "log_age_yr": 10.0, "feh": -1.5, "photometric_systems": ["LSST"]}, normalization={"kind": "current_mass", "value": 1e7}, distance={"value": 5, "unit": "Mpc"}, mass_tolerance=0.05, execution={"seed": "0000000000000009"})
+        r = cli.invoke("population.build", isochrone={"kind": "mist", "version": "1.2", "log_age_yr": 10.0, "feh": -1.5, "photometric_systems": ["LSST"]}, normalization={"kind": "current_mass", "value": 1e7}, distance={"value": 5, "unit": "Mpc"}, mass_tolerance=0.05, execution={"seed": "0000000000000009"})
         p = cli.ref(r, "population")
         phot = cli.invoke("population.photometry", **p, bands=BANDS, metrics=["total_mag", "sbf_mag"])["result"]
         dump(out / "summary.json", {"num_stars": r["result"]["num_stars_discrete"], "total_mass_msun": r["result"]["total_mass_msun"], "total_mag": phot["total_mag"], "sbf_mag": phot["sbf_mag"]})

@@ -46,6 +46,7 @@ In real drizzled Roman WFI coadds (e.g. Program 1055 M13 L3 coadds), `0.11"` pix
 
 ### C. MIST v2.5 Native `Roman` (Default) & Filter Naming
 - MIST v2.5 (default) ships native AB **Roman** isochrones (`photometric_system: "Roman"`) covering **all 8 WFI imaging filters** (`Roman_F062`, `Roman_F087`, `Roman_F106`, `Roman_F129`, `Roman_F146`, `Roman_F158`, `Roman_F184`, `Roman_F213`, plus `Roman_Grism`/`Roman_Prism`) and self-consistent α-enhanced models (`alpha_enhancement: -0.2..+0.6`, e.g. `+0.4` for metal-poor globular clusters like M13).
+- Note on download size: `Roman.txz` is ~956 MB compressed (~8.5 GB extracted for both rotations × 5 `[a/Fe]` values; `rotation: 0.4` / `alpha_enhancements: [0.0, 0.4]` cut extracted disk space while still downloading the full tarball — run `artpop-rust data fetch` via CLI or `job.submit` rather than a synchronous MCP call).
 - `artpop-rust` resolves short names (`F062..F213`), MIST v2.5 (`Roman_F062..Roman_F213`), and legacy MIST v1.2 WFIRST (`R062..F184`) aliases transparently.
 - Pass `version: "1.2"` to `data.fetch` / `isochrone.mist` if you want the smaller (~80 MB) legacy MIST v1.2 `WFIRST` 7-band grid.
 

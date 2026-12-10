@@ -282,7 +282,7 @@ def test_mist_selection_matches_upstream(rust, ap):
         pytest.skip("Downloaded MIST LSST grid and ARTPOP_PARITY_DATA_DIR are required")
     rust("data.import", path=str(mist))
     for age, feh in [(10.0, -1.0), (9.35, -1.1), (8.0, 0.3), (7.12, -2.7)]:
-        r = rust("isochrone.mist", log_age_yr=age, feh=feh, photometric_systems=["LSST"])
+        r = rust("isochrone.mist", version="1.2", log_age_yr=age, feh=feh, photometric_systems=["LSST"])
         rows, cursor = [], None
         while True:
             page = rust("isochrone.inspect", artifact_id=r["isochrone_artifact_id"], columns=["initial_mass", "current_mass", "eep", "LSST_g", "LSST_i"], page={"limit": 1000, **({"cursor": cursor} if cursor else {})})["page"]

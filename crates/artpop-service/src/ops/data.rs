@@ -137,14 +137,26 @@ pub fn load_manifest_for(ctx: &Ctx, data_dir_override: &Option<String>, ver: Mis
             MistVersion::V2_5 => json!({ "schema_version": "1", "version": "2.5", "photometric_system": system }),
             MistVersion::V1_2 => json!({ "schema_version": "1", "version": "1.2", "photometric_system": system, "rotation": rotation }),
         };
+        let mut details = json!({
+            "dataset_id": id,
+            "version": ver.as_str(),
+            "fetch_request": { "operation": "data.fetch", "request": fetch_req },
+            "import_request": { "operation": "data.import", "request": { "schema_version": "1", "path": format!("/path/to/{}", mist::grid_directory_for(ver, rotation, system)) } },
+        });
+        // If a MIST v2.5 dataset is missing but an existing MIST v1.2 grid for the same system
+        // is already registered, point the caller at `version: "1.2"` before suggesting a ~1 GB download.
+        if ver == MistVersion::V2_5
+            && let Some(v12_sys) = artpop_core::filters::catalog().canonical_system(system)
+        {
+            let v12_id = dataset_id_for(MistVersion::V1_2, rotation, v12_sys);
+            if manifest_path(&dir, &v12_id).is_file() {
+                details["existing_v1_2_dataset"] = json!(v12_id);
+                details["use_v1_2_hint"] = json!(format!("MIST v1.2 dataset '{v12_id}' is already registered; pass version=\"1.2\" to use it without downloading MIST v2.5."));
+            }
+        }
         Error::new(ErrorCode::DataMissing, format!("MIST dataset {id} is not registered in {}.", dir.display()))
             .at(pointer)
-            .with_details(json!({
-                "dataset_id": id,
-                "version": ver.as_str(),
-                "fetch_request": { "operation": "data.fetch", "request": fetch_req },
-                "import_request": { "operation": "data.import", "request": { "schema_version": "1", "path": format!("/path/to/{}", mist::grid_directory_for(ver, rotation, system)) } },
-            }))
+            .with_details(details)
     })?;
     serde_json::from_slice(&bytes).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Dataset manifest {} is malformed: {e}", p.display())))
 }
@@ -206,6 +218,8 @@ fn header_matches_system(header_psys: &str, system: &str) -> bool {
         "SDSSugriz" => hp.contains("sdss"),
         "WashDDOuvby" => hp.contains("washington") || hp.contains("ddo51"),
         "SPITZER" => hp.contains("spitzer") || hp.contains("irac"),
+        "SPLUS" => hp.contains("splus") || hp.contains("s-plus"),
+        "PanSTARRS" => hp.contains("panstarrs") || hp.contains("pan-starrs"),
         "IPHAS" => hp.contains("iphas"),
         "NIRISS" => hp.contains("niriss"),
         _ => false,
@@ -424,12 +438,29 @@ pub struct ListRequest {
 
 pub fn list(ctx: &Ctx, req: ListRequest) -> Result<OpOutput> {
     let mut sets = registered(ctx)?;
-    if let Some(s) = &req.photometric_system {
-        sets.retain(|d| d["photometric_system"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(s)));
-    }
     let catalog = artpop_core::filters::catalog();
+    let matches_filter = |sys: &str, q: &str| -> bool {
+        if sys.eq_ignore_ascii_case(q) {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (mist::canonical_v2_5_system(sys), mist::canonical_v2_5_system(q))
+            && a == b
+        {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (catalog.canonical_system(sys), catalog.canonical_system(q))
+            && a == b
+        {
+            return true;
+        }
+        false
+    };
+    if let Some(s) = &req.photometric_system {
+        sets.retain(|d| d["photometric_system"].as_str().is_some_and(|x| matches_filter(x, s)));
+    }
     let mut remote: Vec<Value> = mist::V2_5_SYSTEMS
         .iter()
+        .filter(|s| req.photometric_system.as_deref().is_none_or(|q| matches_filter(s, q)))
         .map(|s| {
             json!({
                 "dataset_id": dataset_id_for(MistVersion::V2_5, 0.4, s),
@@ -441,6 +472,9 @@ pub fn list(ctx: &Ctx, req: ListRequest) -> Result<OpOutput> {
         })
         .collect();
     for s in &catalog.systems {
+        if req.photometric_system.as_deref().is_some_and(|q| !matches_filter(s, q)) {
+            continue;
+        }
         for &r in &mist::ROTATIONS {
             remote.push(json!({
                 "dataset_id": dataset_id_for(MistVersion::V1_2, r, s),
@@ -660,13 +694,36 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
             scan(&final_dir, "data.fetch")?
         }
         MistVersion::V2_5 => {
-            // MIST v2.5 tarballs store files directly at root (`feh_*_full.iso.<SYSTEM>`);
-            // stream-extract + SHA-256 hash + parse headers in one pass!
+            // MIST v2.5 tarballs store files directly at root (`feh_*_full.iso.<SYSTEM>`).
+            // Stream-extract + SHA-256 hash + parse headers in one pass, and MERGE into any
+            // existing partial v2.5 subset so fetching additional rotations / [a/Fe] slices
+            // never wipes previously downloaded files or leaks replaced directories.
             let extract_dir = staging.join(&grid_name);
             std::fs::create_dir_all(&extract_dir).map_err(|e| Error::io(e.to_string()))?;
-            let entries = extract_txz_v2_5(&archive, &extract_dir, &system, req.rotation, req.alpha_enhancements.as_deref(), limit)?;
-            swap_in_dir(&dir, &extract_dir, &final_dir, &grid_name)?;
-            build_v2_5_manifest(&final_dir, system, entries, "data.fetch")?
+            let new_entries = extract_txz_v2_5(&archive, &extract_dir, &system, req.rotation, req.alpha_enhancements.as_deref(), limit)?;
+            let merged_entries = if final_dir.is_dir() {
+                let mut by_name: std::collections::BTreeMap<String, FileEntry> = std::collections::BTreeMap::new();
+                if let Ok(existing_bytes) = std::fs::read(manifest_path(&dir, &id))
+                    && let Ok(existing_manifest) = serde_json::from_slice::<DatasetManifest>(&existing_bytes)
+                {
+                    for f in existing_manifest.files {
+                        if final_dir.join(&f.name).is_file() {
+                            by_name.insert(f.name.clone(), f);
+                        }
+                    }
+                }
+                for f in new_entries {
+                    let src = extract_dir.join(&f.name);
+                    let dst = final_dir.join(&f.name);
+                    std::fs::rename(&src, &dst).map_err(|e| Error::io(e.to_string()))?;
+                    by_name.insert(f.name.clone(), f);
+                }
+                by_name.into_values().collect()
+            } else {
+                swap_in_dir(&dir, &extract_dir, &final_dir, &grid_name)?;
+                new_entries
+            };
+            build_v2_5_manifest(&final_dir, system, merged_entries, "data.fetch")?
         }
     };
 
@@ -685,11 +742,21 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
 }
 
 fn swap_in_dir(dir: &Path, extracted: &Path, final_dir: &Path, grid_name: &str) -> Result<()> {
+    let mut replaced: Option<PathBuf> = None;
     if final_dir.exists() {
         let old = dir.join("staging").join(format!("{grid_name}-replaced-{}", uuid::Uuid::new_v4().simple()));
         std::fs::rename(final_dir, &old).map_err(|e| Error::io(e.to_string()))?;
+        replaced = Some(old);
     }
-    std::fs::rename(extracted, final_dir).map_err(|e| Error::io(e.to_string()))
+    let res = std::fs::rename(extracted, final_dir).map_err(|e| Error::io(e.to_string()));
+    if let Some(old) = replaced {
+        if res.is_ok() {
+            let _ = std::fs::remove_dir_all(&old);
+        } else {
+            let _ = std::fs::rename(&old, final_dir);
+        }
+    }
+    res
 }
 
 /// Extract a MIST v1.2 `.tar.xz` with path, link, and size limits.
