@@ -85,6 +85,7 @@ Use this skill as the **primary end-to-end playbook** whenever a user asks to si
      1. **Old golden bulge:** `log_age_yr: 10.05`, `feh: 0.0`, `spatial_model: {"kind": "sersic", "n": 2.6, "effective_radius": {"value": 0.5, "unit": "kpc"}, ...}`, `mag_limit` + `smooth_light: true`.
      2. **Young blue spiral disk (built-in `spiral` model):** `log_age_yr: 8.3`, `feh: -0.2`, `spatial_model: {"kind": "spiral", "scale_radius": {"value": 2.0, "unit": "kpc"}, "arms": 2, "pitch_deg": 18, "arm_contrast": 0.80, "clumpiness": 0.65, "ellipticity": 0.25, "theta": {"value": 30, "unit": "deg"}}`, `mag_limit` + `smooth_light: true`.
      3. Sprinkle foreground stars (`inline_stars`) and optionally a companion dwarf galaxy (`offset_pixels`).
+   - **Deep survey fields & galaxy groups (Markarian's Chain, Hubble Deep Field):** Compose 50–170 varied `sersic` and `spiral` galaxies + foreground stars on one frame. **Use realistic background-galaxy colors (never neon cyan):** model distant star-forming disks with composite ages (`log_age_yr: 9.15–9.50`) + internal dust/K-correction `extinction_mag` (`A_V ≈ 0.35–0.75`) for soft pearl-white / dusty slate-blue; intermediate galaxies (`log_age_yr: 9.55–9.85`, `A_V ≈ 0.45–0.90`) for ivory/champagne; and red-sequence / high-z passive galaxies (`log_age_yr: 9.9–10.1`, `A_V ≈ 0.45–1.6`) for golden-ochre to russet-amber.
 4. **Always set `render.boundary: "fill"`** when bright stars or wide PSFs could otherwise wrap across frame edges.
 
 ## 5. One-Shot Pretty PNG (Default) vs. Optional FITS
