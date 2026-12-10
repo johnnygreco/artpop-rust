@@ -20,7 +20,7 @@ use std::path::PathBuf;
     long_about = None,
     after_help = "\
 Quick start:
-  artpop-rust operations [DOMAIN]                       List all 68 operations (or filter by domain)
+  artpop-rust operations [DOMAIN]                       List all 69 operations (or filter by domain)
   artpop-rust <domain> --help                           List operations in a domain (e.g. `population --help`)
   artpop-rust <domain> <action> --help                  Show fields, defaults, and example for any operation
   artpop-rust example <operation>                       Print a ready-to-run JSON request for any operation

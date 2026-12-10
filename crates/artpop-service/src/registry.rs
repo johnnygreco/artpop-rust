@@ -169,7 +169,7 @@ fn build() -> Vec<OperationDef> {
         op!("image.embed", image::EmbedRequest, image::embed, PRODUCE, false, "light", "Add or place an image into another at a pixel center with clipping (FITS headers preserved)."),
         op!("image.combine", image::CombineRequest, image::combine, PRODUCE, false, "light", "Linear combination of same-geometry images with unit and band checks."),
         op!("image.preview", image::PreviewRequest, image::preview, PRODUCE, false, "light", "Percentile-clipped PNG preview of an image or observation plane."),
-        op!("image.rgb", image::RgbRequest, image::rgb, PRODUCE, false, "light", "Asinh RGB composite PNG from three registered planes."),
+        op!("image.rgb", image::RgbRequest, image::rgb, PRODUCE, false, "light", "Asinh/HDR RGB composite PNG from three RGB planes or N wavelength-ordered bands (OKLab saturation, Malin diffuse HDR, PSF-matched chroma, white balancing)."),
         op!("plot.render", image::PlotRequest, image::plot, PRODUCE, false, "light", "SVG color-magnitude, HR, spatial, or IMF plot."),
         op!("observe.ideal", observe::IdealRequest, observe::ideal, PRODUCE, false, "moderate", "Noise-free observation: stars and smooth light in flux units, optionally PSF-convolved."),
         op!("observe.artificial", observe::ArtificialRequest, observe::artificial, PRODUCE, true, "heavy", "Detector observation: expected counts, sky, Poisson and read noise, calibrated image, variances."),

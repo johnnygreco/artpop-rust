@@ -5,46 +5,95 @@ description: Render multi-band astronomical RGB composites in artpop-rust.
 
 # Astronomical RGB Rendering & Visual QA (`image.rgb`)
 
-Raw Lupton asinh defaults (`q = 8, stretch = 5, scales = [1, 1, 1]`) work for moderate-dynamic-range dwarf galaxies, but look unnatural on crowded globular clusters or wide deep-space mosaics unless calibrated to the scene's dynamic range and white point.
+Presentation-grade astronomical composites follow **Rector et al. (2007, 2017)**, **Lupton et al. (2004)**, and **STScI Webb/Roman imaging practice**. Raw Lupton defaults (`q = 8, stretch = 5, scales = [1, 1, 1]`) work for moderate-dynamic-range dwarf galaxies, but produce flat blown cores, blue-biased faint stars, or chromatic halos on crowded globular clusters and wide multi-band mosaics unless configured properly.
 
-## 1. Key Principles (Built Directly Into `image.rgb`)
+## 1. Core Principles Built Into `image.rgb`
 
-1. **Always downsample linear flux before nonlinear stretching:** `artpop-rust`'s `image.rgb` block-averages the linear `f64` planes to `max_size` *before* applying asinh tone mapping. Never post-stretch and then heavily shrink an image — averaging post-stretch pixels dims pinpoint stars by the area factor.
-2. **White-balance on a physical reference (`white_balance`):**
-   - For globular clusters, pass `white_balance: {"kind": "region", "x": <cx>, "y": <cy>, "radius": <r_core_px>}` so the unresolved cluster core renders neutral/cool white while RGB giants naturally shift warm golden-orange and hot HB stars shift ice-blue.
-   - For sparse galaxy fields, pass `white_balance: {"kind": "percentile", "q": 99.0}`.
-   - Combine with mild `scales` (e.g. `[0.95, 1.0, 1.05]`) for subtle cool/warm artistic balance.
-3. **Compress dense cores without blowing them flat (`hdr_highlight_rolloff`):**
-   - Set `hdr_highlight_rolloff: 0.68`–`0.75` to apply a smooth `tanh` shoulder above the knee so dense cluster cores retain radial gradient while individual bright star peaks still reach `1.0`.
-   - Pair with `desaturate_cores: 0.88` so saturated star peaks turn crisp pure white instead of clipped magenta/red blotches.
-4. **Keep dark sky clean and pinpoint luminance sharp (`chroma_sigma`, `neutral_shadows`):**
-   - `chroma_sigma: 0.6` smooths only the R/G/B color ratios while preserving 100% full-resolution luminance — eliminates chromatic pixel noise and residual PSF color fringing.
-   - `neutral_shadows: 0.14`–`0.18` smoothly desaturates faint sky noise near zero so empty space renders deep neutral charcoal-black.
+1. **One hue per filter in log-wavelength (`bands` + `hue_range`):**
+   - When rendering 3–7 bands (e.g., Roman WFI `F062 / F087 / F106 / F129 / F158 / F184`), pass `bands: [{ "image": ..., "bandpass": "F062" }, ...]` instead of collapsing filters into 3 averaged channels.
+   - `image.rgb` spaces hues by \(\log\lambda\) across `hue_range` (default `[240.0, 15.0]`, stopping at `15°` amber-orange rather than harsh `0°` brick-red) and normalizes RGB weights so equal flux across all bands renders exact neutral white.
+   - You can also set `hue_range: [240.0, 15.0]` on classic 3-band `{red, green, blue}` calls to warm up red giants.
+2. **True sky & noise-regularized LRGB chroma (`auto_sky`, `black_sigma`, `chroma_sigma`):**
+   - On raw FITS/mosaics or crowded cluster crops, set `auto_sky: true` to estimate sky from the **2nd percentile of 16×16 block means on the full uncropped image** (avoids over-subtracting unresolved cluster light, which turns faint stars blue).
+   - Set `black_sigma: 0.5` to anchor the black point just above the clipped sky noise (`black = black_sigma * sigma_L`).
+   - `chroma_sigma: 0.6`–`0.8` smooths only the color ratios with a `3σ_L` noise pedestal so empty sky fades smoothly to neutral black while luminance stays 100% sharp and inverse-variance weighted across all bands.
+3. **PSF-match chroma ONLY (`psf_match_chroma: true`):**
+   - Measures isolated unsaturated star widths per band and Gaussian-blurs narrower bands to match the broadest band *for chroma only*, while keeping full unblurred bands for luminance. Eliminates red/blue chromatic rings around stars without softening the image.
+   - Always runs *before* white balance so PSF core/wing bias does not leak into the color calibration.
+4. **Unbiased white balance (`white_balance`):**
+   - `{"kind": "stars", "percentile_low": 25.0, "percentile_high": 90.0}` — anchors neutral white on the median color of typical isolated star peaks (not the brightest red giants). Best default for star fields and clusters.
+   - `{"kind": "region", "x": cx, "y": cy, "radius": r, "median_size": 15}` — median-filters the cluster core before integrating so unresolved typical stars set the white point without being skewed by bright giants.
+   - `{"kind": "percentile", "q": 99.0}` — good for sparse galaxy fields.
+   - Combine with mild `scales` (e.g. `[0.96, 1.0, 1.04]`) for subtle warm/cool artistic tint (applied *after* white balancing).
+5. **Malin diffuse-light HDR compression (`hdr_diffuse_strength`, `hdr_diffuse_scale`):**
+   - For crowded globular cluster cores or bright galaxy bulges, set `hdr_diffuse_strength: 0.5`–`0.8` and `hdr_diffuse_scale: 25`–`40` (output pixels).
+   - Builds a smooth median+Gaussian model of ONLY the unresolved diffuse glow and divides luminance by `(1 + model / ref)^strength`, resolving dense cores into crisp pinpoint stars without flattening star contrast.
+   - Optionally combine with `hdr_highlight_rolloff: 0.72` and `desaturate_cores: 0.88` for gentle peak shoulders and clean white star cores.
+6. **Perceptual OKLab saturation, neutral shadows, and halo taming:**
+   - `saturation: 1.2`–`1.35` boosts chroma in **OKLab** (preserves perceptual lightness, unlike HSV or linear RGB) with Lupton hue-preserving highlight scaling.
+   - `neutral_shadows: 0.12`–`0.16` quadratically fades chroma to neutral gray near black (Rector et al.: dark space must be neutral).
+   - `tame_halos: {"threshold": 15.0, "radius": 60.0, "strength": 0.85}` neutralizes garish single-color outer PSF halos around saturated foreground stars while leaving cluster giants untouched.
+7. **Linear binning before stretch & "photogenic resolution":**
+   - `image.rgb` block-averages linear `f64` flux to `max_size` *before* stretching and outputs pixel-exact PNGs.
+   - Match output pixel scale to viewing size: for Roman WFI M13, `0.11″/px` (2× binned from `0.055″/px` coadds) is sharpest for screen hero views; `0.44″/px` suits full-field wide overviews (`30′–45′`) but reads as "sand" when zoomed in.
+   - Pair globular clusters with secondary composition elements (background spiral/edge-on galaxies or bright foreground stars on rule-of-thirds diagonals) for depth and scale contrast.
 
 ## 2. Preset Starting Points
 
-- **Crowded Globular Cluster (Roman `F184 / F106 / F062`, `MJy/sr`):**
+- **Multi-Band Roman Globular Cluster Core (3–6 bands, e.g. `F062 / F087 / F106 / F129 / F158 / F184`):**
   ```json
   {
-    "white_balance": { "kind": "region", "x": 1200, "y": 1200, "radius": 350 },
-    "scales": [0.96, 1.0, 1.04],
+    "bands": [
+      { "image": { "artifact_id": "<f062>" }, "bandpass": "F062" },
+      { "image": { "artifact_id": "<f106>" }, "bandpass": "F106" },
+      { "image": { "artifact_id": "<f158>" }, "bandpass": "F158" },
+      { "image": { "artifact_id": "<f184>" }, "bandpass": "F184" }
+    ],
+    "hue_range": [240.0, 15.0],
+    "auto_sky": true,
+    "black_sigma": 0.5,
+    "psf_match_chroma": true,
+    "white_balance": { "kind": "stars", "percentile_low": 25.0, "percentile_high": 90.0 },
+    "hdr_diffuse_strength": 0.55,
+    "hdr_diffuse_scale": 30.0,
+    "chroma_sigma": 0.7,
+    "saturation": 1.25,
+    "neutral_shadows": 0.12,
+    "desaturate_cores": 0.88,
     "q": 10.0,
-    "stretch": 15.0,
-    "hdr_highlight_rolloff": 0.70,
+    "stretch": 15.0
+  }
+  ```
+- **Classic 3-Band Crowded Cluster (`F184 / F106 / F062`, already sky-subtracted):**
+  ```json
+  {
+    "red": { "artifact_id": "<f184>" },
+    "green": { "artifact_id": "<f106>" },
+    "blue": { "artifact_id": "<f062>" },
+    "hue_range": [240.0, 15.0],
+    "white_balance": { "kind": "region", "x": 1200, "y": 1200, "radius": 350, "median_size": 15 },
+    "scales": [0.96, 1.0, 1.04],
+    "psf_match_chroma": true,
+    "hdr_diffuse_strength": 0.5,
+    "hdr_diffuse_scale": 30.0,
+    "hdr_highlight_rolloff": 0.72,
     "chroma_sigma": 0.6,
     "saturation": 1.25,
-    "neutral_shadows": 0.16,
-    "desaturate_cores": 0.88
+    "neutral_shadows": 0.14,
+    "desaturate_cores": 0.88,
+    "q": 10.0,
+    "stretch": 15.0
   }
   ```
 - **Low-Surface-Brightness Dwarf Galaxy (LSST `i / r / g`, `zpt = 27`):**
-  `q: 8.0`, `stretch: 5.0`, `neutral_shadows: 0.10`, `chroma_sigma: 0.5`.
+  `q: 8.0`, `stretch: 5.0`, `neutral_shadows: 0.10`, `chroma_sigma: 0.5`, `saturation: 1.15`.
 
 ## 3. Mandatory Visual QA Loop
 
-1. Call `image.rgb` (MCP returns an inline PNG automatically; CLI: export via `artifact.export` and inspect).
-2. Check four failure modes immediately:
-   - **Red/blue halos around bright stars:** PSF widths are mismatched across bands — broaden the narrower optical PSF(s) with `psf.transform` or raise `chroma_sigma`.
-   - **Flat whiteout core:** Raise `stretch` or lower `hdr_highlight_rolloff`.
-   - **Rainbow speckled sky:** Raise `neutral_shadows` (e.g. `0.14 → 0.20`) or verify sky subtraction (`minimum`).
-   - **Dim/washed-out stars on wide mosaics:** Render `image.rgb` directly from the full-resolution FITS/observation artifacts at the final display `max_size` so linear flux binning runs prior to stretching.
+1. Call `image.rgb` (MCP returns an inline PNG automatically; CLI: export via `artifact.export` and inspect). Check `diagnostics` (`effective_scales`, `psf_sigmas_px`, `sky_levels`, `tamed_halo_count`) and any warnings (`WHITE_BALANCE_SKIPPED`, `PSF_MATCH_SKIPPED`).
+2. Diagnose and fix five common failure modes immediately:
+   - **Red/blue halos around stars:** Enable `psf_match_chroma: true` (or broaden narrower PSFs with `psf.transform`) and keep `chroma_sigma: 0.6–0.8`.
+   - **Garish single-color halos around bright foreground stars:** Enable `tame_halos: {"threshold": 15.0, "radius": 60.0, "strength": 0.85}`.
+   - **Burned-out flat cluster core:** Raise `hdr_diffuse_strength` (`0.5 → 0.75`), tune `hdr_diffuse_scale` (`25–45`), or lower `hdr_highlight_rolloff`.
+   - **Blue-tinted faint stars or rainbow sky:** Enable `auto_sky: true`, raise `black_sigma` (`0.5`), switch `white_balance` to `stars` or median-filtered `region`, and raise `neutral_shadows` (`0.12 → 0.18`).
+   - **Dim/sandy stars on wide mosaics:** Render `image.rgb` directly from full-resolution science planes at final `max_size` so linear flux binning runs prior to stretching, and pick a photogenic pixel scale (`~0.11″/px` for core heroes).

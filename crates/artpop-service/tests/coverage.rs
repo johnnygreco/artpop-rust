@@ -238,16 +238,20 @@ fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb(
     assert_eq!(obs.len(), 3);
     assert_eq!(sim["provenance"]["seed"], "000000000000002a");
 
-    // 5. HDR/white-balanced image.rgb with region WB, highlight rolloff, chroma smoothing, neutral shadows, and core desat.
+    // 5. HDR/white-balanced image.rgb (classic 3-band with median-filtered region WB, Malin diffuse HDR, OKLab saturation)
+    //    AND N-band chromatic hue rendering with `bands` + `hue_range` + `auto_sky` + `white_balance: stars`.
     let rgb = e.ok(
         "image.rgb",
         json!({
             "red": { "artifact_id": obs[2]["observation_artifact_id"] },
             "green": { "artifact_id": obs[1]["observation_artifact_id"] },
             "blue": { "artifact_id": obs[0]["observation_artifact_id"] },
+            "hue_range": [240.0, 15.0],
             "q": 10.0,
             "stretch": 15.0,
-            "white_balance": { "kind": "region", "x": 50.0, "y": 50.0, "radius": 15.0 },
+            "white_balance": { "kind": "region", "x": 50.0, "y": 50.0, "radius": 15.0, "median_size": 7 },
+            "hdr_diffuse_strength": 0.5,
+            "hdr_diffuse_scale": 25.0,
             "hdr_highlight_rolloff": 0.70,
             "chroma_sigma": 0.6,
             "saturation": 1.25,
@@ -256,6 +260,32 @@ fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb(
         }),
     );
     assert_eq!(rgb["result"]["width"], 101);
+    assert_eq!(rgb["result"]["diagnostics"]["num_bands"], 3);
+
+    let rgb_nband = e.ok(
+        "image.rgb",
+        json!({
+            "bands": [
+                { "image": { "artifact_id": obs[0]["observation_artifact_id"] }, "bandpass": "LSST_g" },
+                { "image": { "artifact_id": obs[1]["observation_artifact_id"] }, "bandpass": "LSST_r" },
+                { "image": { "artifact_id": obs[2]["observation_artifact_id"] }, "bandpass": "LSST_i" }
+            ],
+            "hue_range": [240.0, 15.0],
+            "auto_sky": true,
+            "black_sigma": 0.5,
+            "psf_match_chroma": true,
+            "white_balance": { "kind": "stars", "percentile_low": 25.0, "percentile_high": 90.0 },
+            "hdr_diffuse_strength": 0.5,
+            "chroma_sigma": 0.7,
+            "saturation": 1.3,
+            "neutral_shadows": 0.12,
+            "tame_halos": { "threshold": 15.0, "radius": 25.0, "strength": 0.85 },
+            "q": 10.0,
+            "stretch": 15.0
+        }),
+    );
+    assert_eq!(rgb_nband["result"]["width"], 101);
+    assert_eq!(rgb_nband["result"]["diagnostics"]["num_bands"], 3);
 
     // 6. Guardrails from code review:
     // - Effective-area FilterCurves reject Vega magnitude_system (H2) and mixed catalogs.
@@ -341,4 +371,26 @@ fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb(
         }),
     );
     assert_eq!(bad_rgb["code"], "INVALID_PARAMETER");
+    let mixed_rgb = e.err(
+        "image.rgb",
+        json!({
+            "red": { "artifact_id": obs[2]["observation_artifact_id"] },
+            "bands": [
+                { "image": { "artifact_id": obs[0]["observation_artifact_id"] } },
+                { "image": { "artifact_id": obs[1]["observation_artifact_id"] } }
+            ]
+        }),
+    );
+    assert_eq!(mixed_rgb["code"], "INVALID_PARAMETER");
+    let bad_nband_scales = e.err(
+        "image.rgb",
+        json!({
+            "bands": [
+                { "image": { "artifact_id": obs[0]["observation_artifact_id"] } },
+                { "image": { "artifact_id": obs[1]["observation_artifact_id"] } }
+            ],
+            "scales": [0.9, 1.0, 1.1]
+        }),
+    );
+    assert_eq!(bad_nband_scales["code"], "INVALID_PARAMETER");
 }
