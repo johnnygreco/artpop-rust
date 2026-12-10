@@ -48,9 +48,9 @@ struct Global {
     /// Model data directory (MIST manifests). Default: $ARTPOP_DATA_DIR or ~/.artpop-rust/data.
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
-    /// Output format for results.
-    #[arg(long, global = true, value_enum, default_value_t = Format::Json)]
-    format: Format,
+    /// Output format for results (default: json for operations; text at terminal for setup/operations/skills).
+    #[arg(long, global = true, value_enum)]
+    format: Option<Format>,
     /// Pretty-print JSON (default when stdout is a terminal).
     #[arg(long, global = true)]
     pretty: bool,
@@ -550,7 +550,7 @@ fn emit(g: &Global, v: &Value) -> bool {
             }
         }
     }
-    if g.format == Format::Text {
+    if g.format == Some(Format::Text) {
         let _ = writeln!(out, "{}", text_summary(v));
     } else if pretty {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(v).unwrap());
@@ -739,11 +739,11 @@ fn parse_domain(args: &[String], g: &mut Global) -> Result<DomainParsed, String>
             "--artifact-dir" | "--output-dir" => g.artifact_dir = Some(PathBuf::from(take(flag)?)),
             "--data-dir" => g.data_dir = Some(PathBuf::from(take(flag)?)),
             "--format" => {
-                g.format = match take(flag)?.as_str() {
+                g.format = Some(match take(flag)?.as_str() {
                     "json" => Format::Json,
                     "text" => Format::Text,
                     other => return Err(format!("Unknown format '{other}' (json or text).")),
-                }
+                })
             }
             "--pretty" => g.pretty = true,
             "--get" => g.get = Some(take(flag)?),
@@ -804,7 +804,7 @@ fn run_batch_lines<R: BufRead>(g: &Global, svc: &Service, reader: R, continue_on
             }
             Err(e) => error_envelope("batch", "INVALID_PARAMETER", &format!("Line {} is not JSON: {e}", n + 1), ""),
         };
-        if g.format == Format::Text {
+        if g.format == Some(Format::Text) {
             let _ = writeln!(out, "{}", text_summary(&env));
         } else {
             let _ = writeln!(out, "{}", serde_json::to_string(&env).unwrap());
@@ -861,7 +861,8 @@ fn main() {
                 eprintln!("Unknown domain '{}'. Run `artpop-rust operations` for all domains.", domain.unwrap_or_default());
                 2
             } else {
-                if g.format == Format::Text || (std::io::stdout().is_terminal() && !g.pretty) {
+                let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && !g.pretty);
+                if want_text {
                     for d in ops {
                         println!("{:28} {:34} {}", d.id, d.mcp_name(), d.summary);
                     }
@@ -1051,7 +1052,8 @@ fn parse_agent_targets(args: &[AgentArg]) -> (Vec<setup::Harness>, bool) {
 
 fn print_setup_summary(g: &Global, result: &Value) {
     let pretty = g.pretty || std::io::stdout().is_terminal();
-    if g.format == Format::Text || (std::io::stdout().is_terminal() && g.get.is_none() && !g.pretty) {
+    let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && g.get.is_none() && !g.pretty);
+    if want_text {
         let dry = result["dry_run"].as_bool().unwrap_or(false);
         let harnesses: Vec<&str> = result["harnesses"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         println!(
@@ -1146,7 +1148,8 @@ fn run_setup_cli(g: &Global, a: SetupArgs) -> i32 {
 fn run_skills_cli(g: &Global, action: SkillsAction) -> i32 {
     match action {
         SkillsAction::List => {
-            if g.format == Format::Text || std::io::stdout().is_terminal() {
+            let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && !g.pretty);
+            if want_text {
                 for s in setup::BUNDLED_SKILLS {
                     println!("{:24} {}", s.name, s.description);
                 }
@@ -1345,7 +1348,7 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
         "stretch": stretch,
         "diagnostics": diag,
     });
-    if g.format == Format::Text {
+    if g.format == Some(Format::Text) {
         println!(
             "wrote {} ({}x{}, {} bands [{}], {:.1} KiB)",
             a.output.display(),

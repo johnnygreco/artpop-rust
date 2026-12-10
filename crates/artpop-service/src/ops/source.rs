@@ -121,6 +121,19 @@ pub struct InlineStarsInput {
     pub stars: Vec<InlineStar>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnitude_system: Option<String>,
+    #[serde(skip)]
+    pub from_bare_array: bool,
+}
+
+impl InlineStarsInput {
+    /// JSON pointer prefix for star index `r` matching the caller's input form.
+    pub fn star_pointer(&self, root: &str, idx: usize) -> String {
+        if self.from_bare_array {
+            format!("{root}/{idx}")
+        } else {
+            format!("{root}/stars/{idx}")
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for InlineStarsInput {
@@ -132,16 +145,22 @@ impl<'de> Deserialize<'de> for InlineStarsInput {
             #[serde(default)]
             magnitude_system: Option<String>,
         }
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Helper {
-            List(Vec<InlineStar>),
-            Obj(Obj),
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = InlineStarsInput;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array `[{x, y, mags}]` or `{\"stars\": [{x, y, mags}], \"magnitude_system\": \"AB\"}` object")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> std::result::Result<Self::Value, A::Error> {
+                let stars = Vec::<InlineStar>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(InlineStarsInput { stars, magnitude_system: None, from_bare_array: true })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+                let Obj { stars, magnitude_system } = Obj::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(InlineStarsInput { stars, magnitude_system, from_bare_array: false })
+            }
         }
-        match Helper::deserialize(deserializer)? {
-            Helper::List(stars) => Ok(InlineStarsInput { stars, magnitude_system: None }),
-            Helper::Obj(Obj { stars, magnitude_system }) => Ok(InlineStarsInput { stars, magnitude_system }),
-        }
+        deserializer.deserialize_any(Vis)
     }
 }
 
@@ -723,10 +742,11 @@ fn inline_stars_source(ctx: &Ctx, inl: &InlineStarsInput, req: &BuildRequest) ->
     };
     let (mut invalid, mut dropped) = (0u64, 0u64);
     for (r, star) in inl.stars.iter().enumerate() {
+        let sp = inl.star_pointer("/inline_stars", r);
         let (x, y) = (star.x + req.offset_pixels[0], star.y + req.offset_pixels[1]);
         if !x.is_finite() || !y.is_finite() {
             if req.invalid == InvalidPolicy::Error {
-                return Err(Error::nonfinite(&format!("/inline_stars/stars/{r}"), "Inline star coordinate is not finite."));
+                return Err(Error::nonfinite(&sp, "Inline star coordinate is not finite."));
             }
             invalid += 1;
             continue;
@@ -743,14 +763,14 @@ fn inline_stars_source(ctx: &Ctx, inl: &InlineStarsInput, req: &BuildRequest) ->
             }
         }
         for (k, b) in bands.iter().enumerate() {
-            let m = star.mags.get(b).copied().ok_or_else(|| Error::invalid(&format!("/inline_stars/stars/{r}/mags"), format!("Star {r} is missing magnitude for band '{b}'.")))?;
+            let m = star.mags.get(b).copied().ok_or_else(|| Error::invalid(&format!("{sp}/mags"), format!("Star {r} is missing magnitude for band '{b}'.")))?;
             if !m.is_finite() {
-                return Err(Error::nonfinite(&format!("/inline_stars/stars/{r}/mags/{b}"), "Magnitude must be finite."));
+                return Err(Error::nonfinite(&format!("{sp}/mags/{b}"), "Magnitude must be finite."));
             }
             s.mags[k].push(m);
         }
         if let Some(extra) = star.mags.keys().find(|k| !bands.contains(k)) {
-            return Err(Error::invalid(&format!("/inline_stars/stars/{r}/mags/{extra}"), format!("Star {r} has extra band '{extra}' not present on star 0; every inline star must share the same band keys.")));
+            return Err(Error::invalid(&format!("{sp}/mags/{extra}"), format!("Star {r} has extra band '{extra}' not present on star 0; every inline star must share the same band keys.")));
         }
         s.x.push(x);
         s.y.push(y);

@@ -38,16 +38,24 @@ impl<'de> Deserialize<'de> for ArtifactInput {
         struct Obj {
             artifact_id: String,
         }
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Helper {
-            Str(String),
-            Obj(Obj),
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = ArtifactInput;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a `sha256:...` artifact ID string or `{\"artifact_id\": \"sha256:...\"}` object")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ArtifactInput { artifact_id: v.to_owned() })
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(ArtifactInput { artifact_id: v })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+                let Obj { artifact_id } = Obj::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(ArtifactInput { artifact_id })
+            }
         }
-        match Helper::deserialize(deserializer)? {
-            Helper::Str(artifact_id) => Ok(ArtifactInput { artifact_id }),
-            Helper::Obj(Obj { artifact_id }) => Ok(ArtifactInput { artifact_id }),
-        }
+        deserializer.deserialize_any(Vis)
     }
 }
 
