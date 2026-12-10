@@ -498,11 +498,26 @@ fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
     assert!(proj.join(".agents/skills/simulate-astro-object/SKILL.md").is_file());
     assert!(proj.join(".claude/skills/simulate-astro-object/SKILL.md").is_file());
 
-    // 2. `artpop-rust skills show` prints the primary playbook skill directly.
+    // 2. `artpop-rust skill <name>` and `artpop-rust skills show` print bundled skills directly.
+    let skill_out = Command::new(BIN).args(["skill", "simulate-astro-object"]).output().unwrap();
+    assert!(skill_out.status.success());
+    let skill_txt = String::from_utf8(skill_out.stdout).unwrap();
+    assert!(skill_txt.contains("name: simulate-astro-object"), "{skill_txt}");
+
+    let rgb_skill_out = Command::new(BIN).args(["skill", "astro-rgb-rendering"]).output().unwrap();
+    assert!(rgb_skill_out.status.success());
+    let rgb_skill_txt = String::from_utf8(rgb_skill_out.stdout).unwrap();
+    assert!(rgb_skill_txt.contains("name: astro-rgb-rendering"), "{rgb_skill_txt}");
+
+    let bad_skill_out = Command::new(BIN).args(["skill", "does-not-exist"]).output().unwrap();
+    assert_eq!(bad_skill_out.status.code(), Some(2));
+    let bad_skill_err = String::from_utf8(bad_skill_out.stderr).unwrap();
+    assert!(bad_skill_err.contains("simulate-astro-object"), "{bad_skill_err}");
+
     let show_out = Command::new(BIN).args(["skills", "show"]).output().unwrap();
     assert!(show_out.status.success());
     let show_txt = String::from_utf8(show_out.stdout).unwrap();
-    assert!(show_txt.contains("name: simulate-astro-object"), "{show_txt}");
+    assert_eq!(show_txt, skill_txt);
 
     // 3. `artpop-rust skills install` defaults to project scope (`--path`).
     let proj2 = d.0.join("proj-default-scope");

@@ -550,7 +550,7 @@ where
                 } else {
                     dest.clone()
                 };
-                let act = if opts.copy_skills {
+                let act = if opts.copy_skills || cfg!(not(unix)) {
                     if skill_dir_matches(&link_path, skill) {
                         "unchanged"
                     } else if opts.dry_run {
@@ -627,7 +627,7 @@ where
     let entry_skill_path = canonical_skills_dir.join(ENTRY_SKILL_NAME).join("SKILL.md");
     let mut next_steps = Vec::new();
     next_steps.push(format!(
-        "Ready immediately via CLI (no client restart needed): read {} or run `artpop-rust skills show {}`.",
+        "Ready immediately via CLI (no client restart needed): read {} or run `artpop-rust skill {}`.",
         entry_skill_path.display(),
         ENTRY_SKILL_NAME
     ));

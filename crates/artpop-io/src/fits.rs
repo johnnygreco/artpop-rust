@@ -11,9 +11,13 @@
 
 use artpop_core::error::{Error, ErrorCode, Result};
 use artpop_core::image::Image;
+#[cfg(unix)]
 use fitsio::FitsFile;
+#[cfg(unix)]
 use fitsio::hdu::HduInfo;
+#[cfg(unix)]
 use fitsio::images::{ImageDescription, ImageType};
+#[cfg(unix)]
 use std::ffi::{CStr, CString};
 use std::path::Path;
 
@@ -24,13 +28,21 @@ pub enum Key {
     Bool(bool),
 }
 
+#[cfg(unix)]
 fn fits_err(e: fitsio::errors::Error, path: &Path) -> Error {
     Error::new(ErrorCode::IoError, format!("FITS error for {}: {e}", path.display()))
 }
 
 pub fn cfitsio_version() -> String {
-    let v = fitsio::cfitsio_version();
-    format!("{v}")
+    #[cfg(unix)]
+    {
+        let v = fitsio::cfitsio_version();
+        format!("{v}")
+    }
+    #[cfg(not(unix))]
+    {
+        "native".to_string()
+    }
 }
 
 const STRUCTURAL: [&str; 14] = ["SIMPLE", "BITPIX", "NAXIS", "EXTEND", "XTENSION", "PCOUNT", "GCOUNT", "BSCALE", "BZERO", "BLANK", "END", "CHECKSUM", "DATASUM", "EXTNAME"];
@@ -314,6 +326,7 @@ pub fn write_image(path: &Path, image: &Image, keys: &[(&str, Key, &str)], extra
 
 /// Reference writer through CFITSIO; kept to prove [`encode_image`] produces
 /// identical bytes.
+#[cfg(unix)]
 #[doc(hidden)]
 pub fn write_image_cfitsio(path: &Path, image: &Image, keys: &[(&str, Key, &str)], extra_cards: &[String]) -> Result<()> {
     let desc = ImageDescription { data_type: ImageType::Double, dimensions: &[image.height, image.width] };
@@ -355,6 +368,18 @@ pub struct FitsImage {
 
 /// Read an image HDU: by index, by EXTNAME, or the first HDU with data.
 pub fn read_image(path: &Path, hdu_index: Option<usize>, extname: Option<&str>) -> Result<FitsImage> {
+    #[cfg(unix)]
+    {
+        read_image_cfitsio(path, hdu_index, extname)
+    }
+    #[cfg(not(unix))]
+    {
+        read_image_native(path, hdu_index, extname)
+    }
+}
+
+#[cfg(unix)]
+fn read_image_cfitsio(path: &Path, hdu_index: Option<usize>, extname: Option<&str>) -> Result<FitsImage> {
     if !path.is_file() {
         return Err(Error::new(ErrorCode::ArtifactNotFound, format!("FITS file {} does not exist.", path.display())));
     }
@@ -409,6 +434,350 @@ pub fn read_image(path: &Path, hdu_index: Option<usize>, extname: Option<&str>) 
     Ok(FitsImage { image, hdu_index: idx, image_type, cards })
 }
 
+#[cfg(any(not(unix), test))]
+fn parse_fits_string(rhs: &str) -> Option<String> {
+    let rest = rhs.trim_start().strip_prefix('\'')?;
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return Some(out);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(any(not(unix), test))]
+fn parse_fits_scalar(rhs: &str) -> &str {
+    rhs.split('/').next().unwrap_or(rhs).trim()
+}
+
+#[cfg(any(not(unix), test))]
+fn parse_fits_f64(rhs: &str) -> Option<f64> {
+    let s = parse_fits_scalar(rhs);
+    if s.contains('D') || s.contains('d') {
+        s.replace(['D', 'd'], "E").parse().ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn parse_fits_i64(rhs: &str) -> Option<i64> {
+    parse_fits_scalar(rhs).parse().ok()
+}
+
+#[cfg(any(not(unix), test))]
+fn parse_fits_bool(rhs: &str) -> Option<bool> {
+    match parse_fits_scalar(rhs) {
+        "T" => Some(true),
+        "F" => Some(false),
+        _ => None,
+    }
+}
+
+/// Match CFITSIO's `fits_get_img_equivtype` (`ffgiet`) effective image type name.
+#[cfg(any(not(unix), test))]
+fn equiv_image_type(bitpix: i32, bscale: f64, bzero: f64) -> &'static str {
+    let base = match bitpix {
+        8 => "UnsignedByte",
+        16 => "Short",
+        32 => "Long",
+        64 => "LongLong",
+        -32 => "Float",
+        -64 => "Double",
+        _ => unreachable!(),
+    };
+    if bscale == 1.0 && bzero == 0.0 {
+        return base;
+    }
+    let (raw_min, raw_max) = match bitpix {
+        8 => (0.0, 255.0),
+        16 => (-32768.0, 32767.0),
+        32 => (-2_147_483_648.0, 2_147_483_647.0),
+        _ => return base,
+    };
+    let (min_val, max_val) = if bscale >= 0.0 {
+        (bzero + bscale * raw_min, bzero + bscale * raw_max)
+    } else {
+        (bzero + bscale * raw_max, bzero + bscale * raw_min)
+    };
+    let bzero_int = bzero == 2_147_483_648.0 || (bzero.fract() == 0.0 && bzero >= i64::MIN as f64 && bzero < 2_147_483_648.0);
+    let bscale_int = bscale.fract() == 0.0 && bscale >= i64::MIN as f64 && bscale <= i64::MAX as f64;
+    if !bzero_int || !bscale_int {
+        if bitpix == 8 || bitpix == 16 { "Float" } else { "Double" }
+    } else if min_val == -128.0 && max_val == 127.0 {
+        "Byte"
+    } else if min_val >= -32768.0 && max_val <= 32767.0 {
+        "Short"
+    } else if min_val >= 0.0 && max_val <= 65535.0 {
+        "UnsignedShort"
+    } else if min_val >= -2_147_483_648.0 && max_val <= 2_147_483_647.0 {
+        "Long"
+    } else if min_val >= 0.0 && max_val < 4_294_967_296.0 {
+        "UnsignedLong"
+    } else {
+        "Double"
+    }
+}
+
+/// Pure-Rust FITS image reader supporting uncompressed and gzip-compressed
+/// primary and `IMAGE` extension HDUs across all standard FITS `BITPIX` types,
+/// `BSCALE`/`BZERO`, `BLANK`, `EXTNAME`, and non-structural header cards.
+/// Used on Windows (where vendored CFITSIO requires pthreads) and cross-tested
+/// directly against CFITSIO on Unix.
+#[cfg(any(not(unix), test))]
+fn read_image_native(path: &Path, hdu_index: Option<usize>, extname: Option<&str>) -> Result<FitsImage> {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+
+    if !path.is_file() {
+        return Err(Error::new(ErrorCode::ArtifactNotFound, format!("FITS file {} does not exist.", path.display())));
+    }
+    let raw = std::fs::read(path).map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot read {}: {e}", path.display())))?;
+    let bytes = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot decompress gzipped FITS {}: {e}", path.display())))?;
+        out
+    } else {
+        raw
+    };
+
+    let io_err = |msg: &str| Error::new(ErrorCode::IoError, format!("FITS error for {}: {msg}", path.display()));
+    let mut offset = 0usize;
+    let mut idx = 0usize;
+    let mut saw_zimage = false;
+
+    while offset < bytes.len() {
+        let mut simple: Option<bool> = None;
+        let mut xtension: Option<String> = None;
+        let mut bitpix: Option<i32> = None;
+        let mut naxis: Option<usize> = None;
+        let mut naxes: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut pcount: u64 = 0;
+        let mut gcount: u64 = 1;
+        let mut bscale: f64 = 1.0;
+        let mut bzero: f64 = 0.0;
+        let mut blank: Option<i64> = None;
+        let mut hdu_extname: Option<String> = None;
+        let mut zimage = false;
+        let mut cards: Vec<String> = Vec::new();
+        let mut found_end = false;
+
+        while offset + RECORD <= bytes.len() {
+            let block = &bytes[offset..offset + RECORD];
+            offset += RECORD;
+            for card_bytes in block.as_chunks::<80>().0 {
+                let card_str = String::from_utf8_lossy(card_bytes);
+                if card_str.trim_end() == "END" {
+                    found_end = true;
+                    break;
+                }
+                if !is_structural(&card_str) {
+                    cards.push(card_str.trim_end().to_string());
+                }
+                if card_str.get(8..10) == Some("= ") {
+                    let key = card_str[..8].trim();
+                    let rhs = &card_str[10..];
+                    match key {
+                        "SIMPLE" => simple = parse_fits_bool(rhs),
+                        "XTENSION" => xtension = parse_fits_string(rhs),
+                        "BITPIX" => bitpix = parse_fits_i64(rhs).and_then(|v| i32::try_from(v).ok()),
+                        "NAXIS" => naxis = parse_fits_i64(rhs).and_then(|v| usize::try_from(v).ok()),
+                        "PCOUNT" => {
+                            if let Some(v) = parse_fits_i64(rhs).and_then(|v| u64::try_from(v).ok()) {
+                                pcount = v;
+                            }
+                        }
+                        "GCOUNT" => {
+                            if let Some(v) = parse_fits_i64(rhs).and_then(|v| u64::try_from(v).ok()) {
+                                gcount = v;
+                            }
+                        }
+                        "BSCALE" => {
+                            if let Some(v) = parse_fits_f64(rhs) {
+                                bscale = v;
+                            }
+                        }
+                        "BZERO" => {
+                            if let Some(v) = parse_fits_f64(rhs) {
+                                bzero = v;
+                            }
+                        }
+                        "BLANK" => blank = parse_fits_i64(rhs),
+                        "EXTNAME" => hdu_extname = parse_fits_string(rhs),
+                        "ZIMAGE" => {
+                            if parse_fits_bool(rhs) == Some(true) {
+                                zimage = true;
+                            }
+                        }
+                        _ if key.starts_with("NAXIS") && key.len() > 5 && key[5..].bytes().all(|b| b.is_ascii_digit()) => {
+                            if let (Ok(axis), Some(dim)) = (key[5..].parse::<usize>(), parse_fits_i64(rhs).and_then(|v| usize::try_from(v).ok())) {
+                                naxes.insert(axis, dim);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if found_end {
+                break;
+            }
+        }
+
+        if !found_end {
+            if idx == 0 {
+                return Err(io_err("malformed FITS header (missing END card)"));
+            }
+            break;
+        }
+        if idx == 0 && simple != Some(true) {
+            return Err(io_err("file does not begin with a valid FITS primary header (SIMPLE = T)"));
+        }
+
+        let bp = bitpix.ok_or_else(|| io_err("missing BITPIX keyword"))?;
+        let elem_bytes: u64 = match bp {
+            8 => 1,
+            16 => 2,
+            32 | -32 => 4,
+            64 | -64 => 8,
+            other => return Err(Error::new(ErrorCode::UnsupportedFormat, format!("Unsupported FITS BITPIX {other} in HDU {idx}."))),
+        };
+        let na = naxis.ok_or_else(|| io_err("missing NAXIS keyword"))?;
+        let mut axis_dims = Vec::with_capacity(na);
+        for axis in 1..=na {
+            let dim = *naxes.get(&axis).ok_or_else(|| io_err("missing NAXISn keyword"))?;
+            axis_dims.push(dim);
+        }
+        let axis_elems: u64 = if na == 0 {
+            0
+        } else {
+            axis_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d as u64)).ok_or_else(|| io_err("FITS axis dimensions overflow"))?
+        };
+        let raw_data_bytes = elem_bytes
+            .checked_mul(gcount)
+            .and_then(|v| v.checked_mul(pcount.checked_add(axis_elems)?))
+            .ok_or_else(|| io_err("FITS HDU data size overflow"))?;
+        let padded_data_bytes = raw_data_bytes.div_ceil(RECORD as u64) * RECORD as u64;
+        let data_start = offset;
+        let data_end = data_start.checked_add(usize::try_from(raw_data_bytes).map_err(|_| io_err("FITS data size exceeds address space"))?).ok_or_else(|| io_err("FITS offset overflow"))?;
+        let next_offset = data_start.saturating_add(usize::try_from(padded_data_bytes).unwrap_or(usize::MAX));
+
+        if zimage {
+            saw_zimage = true;
+        }
+
+        let index_matches = hdu_index.is_none_or(|h| h == idx);
+        let name_matches = extname.is_none_or(|want| hdu_extname.as_deref().map(str::trim) == Some(want));
+        if index_matches && name_matches {
+            let is_image_hdu = idx == 0 || xtension.as_deref().map(str::trim) == Some("IMAGE");
+            if !is_image_hdu {
+                if hdu_index.is_some() || extname.is_some() {
+                    if zimage {
+                        return Err(Error::new(
+                            ErrorCode::UnsupportedFormat,
+                            format!("HDU {idx} is a tile-compressed FITS image (ZIMAGE), which is not supported by the native FITS reader on this platform."),
+                        ));
+                    }
+                    return Err(Error::new(ErrorCode::UnsupportedFormat, format!("HDU {idx} is not an image HDU.")));
+                }
+            } else if na == 2 && axis_dims[0] > 0 && axis_dims[1] > 0 {
+                if data_end > bytes.len() {
+                    return Err(io_err("unexpected end of file in FITS image data"));
+                }
+                let width = axis_dims[0];
+                let height = axis_dims[1];
+                let npix = width.checked_mul(height).ok_or_else(|| io_err("image dimensions overflow"))?;
+                let slice = &bytes[data_start..data_end];
+                let identity_scale = bscale == 1.0 && bzero == 0.0;
+                let mut pixels = Vec::with_capacity(npix);
+                match bp {
+                    8 => {
+                        for &b in slice.iter().take(npix) {
+                            if blank == Some(b as i64) {
+                                pixels.push(f64::NAN);
+                            } else {
+                                pixels.push((b as f64) * bscale + bzero);
+                            }
+                        }
+                    }
+                    16 => {
+                        for chunk in slice.as_chunks::<2>().0.iter().take(npix) {
+                            let v = i16::from_be_bytes(*chunk);
+                            if blank == Some(v as i64) {
+                                pixels.push(f64::NAN);
+                            } else {
+                                pixels.push((v as f64) * bscale + bzero);
+                            }
+                        }
+                    }
+                    32 => {
+                        for chunk in slice.as_chunks::<4>().0.iter().take(npix) {
+                            let v = i32::from_be_bytes(*chunk);
+                            if blank == Some(v as i64) {
+                                pixels.push(f64::NAN);
+                            } else {
+                                pixels.push((v as f64) * bscale + bzero);
+                            }
+                        }
+                    }
+                    64 => {
+                        let unsigned_u64 = bscale == 1.0 && bzero == 9_223_372_036_854_775_808.0;
+                        for chunk in slice.as_chunks::<8>().0.iter().take(npix) {
+                            let v = i64::from_be_bytes(*chunk);
+                            if blank == Some(v) {
+                                pixels.push(f64::NAN);
+                            } else if unsigned_u64 {
+                                pixels.push((v.wrapping_sub(i64::MIN) as u64) as f64);
+                            } else {
+                                pixels.push((v as f64) * bscale + bzero);
+                            }
+                        }
+                    }
+                    -32 => {
+                        for chunk in slice.as_chunks::<4>().0.iter().take(npix) {
+                            let v = f32::from_be_bytes(*chunk) as f64;
+                            pixels.push(if identity_scale { v } else { v * bscale + bzero });
+                        }
+                    }
+                    -64 => {
+                        for chunk in slice.as_chunks::<8>().0.iter().take(npix) {
+                            let v = f64::from_be_bytes(*chunk);
+                            pixels.push(if identity_scale { v } else { v * bscale + bzero });
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let image_type = equiv_image_type(bp, bscale, bzero);
+                let image = Image::new(width, height, pixels)?;
+                return Ok(FitsImage { image, hdu_index: idx, image_type: image_type.to_string(), cards });
+            } else if hdu_index.is_some() || extname.is_some() {
+                let shape_rev: Vec<usize> = axis_dims.iter().rev().copied().collect();
+                return Err(Error::new(ErrorCode::UnsupportedFormat, format!("HDU {idx} is not a two-dimensional image (shape {shape_rev:?}).")));
+            }
+        }
+
+        offset = next_offset;
+        idx += 1;
+    }
+
+    if saw_zimage {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFormat,
+            "Only tile-compressed FITS image HDUs (ZIMAGE) were found, which are not supported by the native FITS reader on this platform.",
+        ));
+    }
+    Err(Error::new(ErrorCode::UnsupportedFormat, "No two-dimensional image HDU matched the request."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +800,99 @@ mod tests {
         assert_eq!(r.image, img);
         assert!(r.cards.iter().any(|c| c.starts_with("BUNIT")));
         assert!(r.cards.iter().any(|c| c.starts_with("OBSERVER")));
+        let r_native = read_image_native(&p, None, None).unwrap();
+        assert_eq!(r_native.image, img);
+        assert_eq!(r_native.hdu_index, r.hdu_index);
+        assert_eq!(r_native.image_type, r.image_type);
+        assert_eq!(r_native.cards, r.cards);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn native_reader_supports_gzip_and_extensions() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("artpop-fits-native-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a multi-HDU FITS file: empty primary HDU (NAXIS=0) + i16 scaled IMAGE extension ("SCI").
+        let mut fits_bytes = Vec::new();
+        let mut h0 = vec![b' '; RECORD];
+        let p_cards = [
+            card("SIMPLE", "T", false, ""),
+            card("BITPIX", "8", false, ""),
+            card("NAXIS", "0", false, ""),
+            card("EXTEND", "T", false, ""),
+            pad_card("END"),
+        ];
+        for (i, c) in p_cards.iter().enumerate() {
+            h0[i * 80..(i + 1) * 80].copy_from_slice(c);
+        }
+        fits_bytes.extend_from_slice(&h0);
+
+        let mut h1 = vec![b' '; RECORD];
+        let e_cards = [
+            card("XTENSION", "'IMAGE   '", true, ""),
+            card("BITPIX", "16", false, ""),
+            card("NAXIS", "2", false, ""),
+            card("NAXIS1", "3", false, ""),
+            card("NAXIS2", "2", false, ""),
+            card("PCOUNT", "0", false, ""),
+            card("GCOUNT", "1", false, ""),
+            card("EXTNAME", "'SCI     '", true, ""),
+            card("BSCALE", "0.5", false, ""),
+            card("BZERO", "10.0", false, ""),
+            card("FILTER", "'LSST_r  '", true, "band"),
+            pad_card("END"),
+        ];
+        for (i, c) in e_cards.iter().enumerate() {
+            h1[i * 80..(i + 1) * 80].copy_from_slice(c);
+        }
+        fits_bytes.extend_from_slice(&h1);
+
+        let mut data_block = vec![0u8; RECORD];
+        for (i, &v) in [-2i16, 0, 4, 10, -20, 100].iter().enumerate() {
+            data_block[i * 2..(i + 1) * 2].copy_from_slice(&v.to_be_bytes());
+        }
+        fits_bytes.extend_from_slice(&data_block);
+
+        let plain = dir.join("multi.fits");
+        std::fs::write(&plain, &fits_bytes).unwrap();
+        let gz = dir.join("multi.fits.gz");
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&fits_bytes).unwrap();
+        std::fs::write(&gz, enc.finish().unwrap()).unwrap();
+
+        let want = vec![9.0, 10.0, 12.0, 15.0, 0.0, 60.0];
+        for p in [&plain, &gz] {
+            let r = read_image_native(p, None, Some("SCI")).unwrap();
+            assert_eq!(r.hdu_index, 1);
+            assert_eq!(r.image_type, "Float");
+            assert_eq!((r.image.width, r.image.height), (3, 2));
+            assert_eq!(r.image.data, want);
+            assert!(r.cards.iter().any(|c| c.starts_with("FILTER") && c.contains("LSST_r")));
+            // Auto-selecting skips empty primary HDU and picks HDU 1.
+            let auto = read_image_native(p, None, None).unwrap();
+            assert_eq!(auto.hdu_index, 1);
+            assert_eq!(auto.image.data, want);
+            // Explicitly requesting empty HDU 0 errors with UnsupportedFormat.
+            let err = read_image_native(p, Some(0), None).err().unwrap();
+            assert_eq!(err.code, ErrorCode::UnsupportedFormat);
+        }
+
+        // Cross-check against CFITSIO on Unix.
+        #[cfg(unix)]
+        {
+            let cf = read_image_cfitsio(&plain, None, Some("SCI")).unwrap();
+            let nat = read_image_native(&plain, None, Some("SCI")).unwrap();
+            assert_eq!(nat.hdu_index, cf.hdu_index);
+            assert_eq!(nat.image_type, cf.image_type);
+            assert_eq!(nat.image, cf.image);
+            assert_eq!(nat.cards, cf.cards);
+        }
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -488,6 +950,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn native_encoding_is_byte_identical_to_cfitsio() {
         let dir = std::env::temp_dir().join(format!("artpop-fits-cmp-{}", std::process::id()));

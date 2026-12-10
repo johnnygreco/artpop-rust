@@ -22,8 +22,8 @@ use std::path::PathBuf;
     long_about = None,
     after_help = "\
 Quick start:
+  artpop-rust skill simulate-astro-object               Print the end-to-end simulation skill directly in this session
   artpop-rust init ./artpop-rust-simulation             Create a project workspace with bundled Agent Skills (zero restart needed)
-  artpop-rust skills show                               Read the end-to-end simulation playbook skill directly in this session
   artpop-rust setup                                     Auto-detect AI harnesses, install skills, and register MCP
   artpop-rust rgb out.png F062=a.fits F106=b.fits F184=c.fits --preset cluster
   artpop-rust operations [DOMAIN]                       List all 69 operations (or filter by domain)
@@ -105,6 +105,11 @@ enum Command {
     Init(InitArgs),
     /// Auto-detect AI harnesses, install bundled skills, and configure MCP in one command.
     Setup(SetupArgs),
+    /// Print one bundled Agent Skill's `SKILL.md` directly (`artpop-rust skill simulate-astro-object`).
+    Skill {
+        /// Skill name (`simulate-astro-object`, `artpop-operator`, `observatory-roman-wfi`, `astro-scene-modeling`, `astro-rgb-rendering`).
+        name: String,
+    },
     /// List, inspect, or install bundled Agent Skills embedded in this binary.
     Skills {
         #[command(subcommand)]
@@ -997,6 +1002,7 @@ fn main() {
         }
         Command::Init(a) => run_init_cli(&g, a),
         Command::Setup(a) => run_setup_cli(&g, a),
+        Command::Skill { name } => print_bundled_skill(&name),
         Command::Skills { action } => run_skills_cli(&g, action),
         Command::Rgb(a) => run_rgb_cli(&g, a),
         Command::Clean { dry_run } => run_clean_cli(&g, dry_run),
@@ -1310,6 +1316,22 @@ fn run_setup_cli(g: &Global, a: SetupArgs) -> i32 {
     }
 }
 
+fn print_bundled_skill(target_name: &str) -> i32 {
+    match setup::find_bundled_skill(target_name) {
+        Some(s) => {
+            if let Some(md) = s.files.iter().find(|f| f.rel_path == "SKILL.md") {
+                print!("{}", md.contents);
+            }
+            0
+        }
+        None => {
+            let avail: Vec<&str> = setup::BUNDLED_SKILLS.iter().map(|s| s.name).collect();
+            eprintln!("Unknown skill '{target_name}'. Available skills: {}", avail.join(", "));
+            2
+        }
+    }
+}
+
 fn run_skills_cli(g: &Global, action: SkillsAction) -> i32 {
     match action {
         SkillsAction::List => {
@@ -1346,19 +1368,7 @@ fn run_skills_cli(g: &Global, action: SkillsAction) -> i32 {
                 return 0;
             }
             let target_name = name.as_deref().unwrap_or(setup::ENTRY_SKILL_NAME);
-            match setup::find_bundled_skill(target_name) {
-                Some(s) => {
-                    if let Some(md) = s.files.iter().find(|f| f.rel_path == "SKILL.md") {
-                        print!("{}", md.contents);
-                    }
-                    0
-                }
-                None => {
-                    let avail: Vec<&str> = setup::BUNDLED_SKILLS.iter().map(|s| s.name).collect();
-                    eprintln!("Unknown skill '{target_name}'. Available skills: {}", avail.join(", "));
-                    2
-                }
-            }
+            print_bundled_skill(target_name)
         }
         SkillsAction::Install { agent, scope, project, global, path, dir, copy, dry_run } => {
             if project && global {
