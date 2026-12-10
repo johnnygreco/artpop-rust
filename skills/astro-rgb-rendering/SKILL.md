@@ -17,7 +17,7 @@ Presentation-grade astronomical composites follow **Rector et al. (2007, 2017)**
    - On raw FITS/mosaics or crowded cluster crops, set `auto_sky: true` to estimate sky from the **2nd percentile of 16×16 block means on the full uncropped image** (avoids over-subtracting unresolved cluster light, which turns faint stars blue).
    - **Choose the right black point for the scene:**
      - **Crowded star clusters (`preset: "cluster"`):** `black_sigma: 0.5` anchors the black point slightly above sky noise for high star-to-sky contrast.
-     - **Deep galaxy fields & galaxy groups (preserving authentic telescope sky grain):** Because `image.rgb` clamps luminance at `0.0` *before* subtracting `black_offset = black_sigma * σ_L`, any positive `black_sigma` clips 30–65% of empty sky to flat `(0, 0, 0)`, making deep fields look airbrushed or CGI. To retain genuine `ArtImager` Poisson + sky + read noise, probe with `preset: "galaxy"` to read `diagnostics.sky_sigmas` (confirming `sky_levels ≈ 0`), compute inverse-variance \(\sigma_L = (\sum \sigma_k^{-2})^{-1/2}\), then re-render with **`auto_stretch: false`**, **`minimum: -0.45 * σ_L` to `-0.60 * σ_L`**, **`black_sigma: 0.0`**, **`stretch: 24–30 * σ_L`**, **`q: 8.5–10.0`**, **`chroma_sigma: 0.35–0.45`**, and **`neutral_shadows: 0.11–0.14`**. That shifts the 2-sided Gaussian sky noise above zero before clamping, yielding crisp neutral dark-charcoal sky grain (**`~3.5–4.5 DN` RMS**, `black_fraction ≈ 6–12%`) while faint galaxy halos dissolve organically into the noise floor.
+     - **Deep galaxy fields & galaxy groups (matched to real HUDF & Legacy DR10 benchmarks):** Because `image.rgb` clamps luminance at `0.0` *before* subtracting `black_offset = black_sigma * σ_L`, any positive `black_sigma` clips 30–65% of empty sky to flat `(0, 0, 0)`, while high `q` (`>= 8.5`) caps bright galaxy cores around dull `190 DN` instead of glowing `240–250 DN`. To match real Hubble HUDF (`sky RMS ≈ 2.7 DN, p50 ≈ 9, p99.9 ≈ 240, blk < 2%`) and Legacy DR10 (`sky RMS ≈ 2.8 DN, p99 ≈ 200–215, p99.9 ≈ 245, blk < 0.5%`), probe with `preset: "galaxy"` to read `diagnostics.sky_sigmas` (confirming `sky_levels ≈ 0`), compute inverse-variance \(\sigma_L = (\sum \sigma_k^{-2})^{-1/2}\), then re-render with **`auto_stretch: false`**, **`q: 5.0–5.5`**, **`stretch: 50–60 * σ_L`**, **`minimum: -1.65 * σ_L`**, **`black_sigma: 0.0`**, **`hdr_highlight_rolloff: 0.80`**, **`chroma_sigma: 0.35–0.40`**, **`neutral_shadows: 0.08–0.10`**, and **`desaturate_cores: 0.90`**. Shifting the full 2-sided Gaussian sky noise above zero eliminates dead-black clipping, yields crisp **`2.7–3.0 DN` RMS** sky grain, and lets bright elliptical/bulge cores glow luminously to `~243 DN` without blowing out spiral arms.
    - `chroma_sigma: 0.35`–`0.8` smooths only the color ratios with a `3σ_L` noise pedestal (`0.35–0.45` keeps deep-field detector grain crisp; `0.6–0.8` smooths crowded cluster sky) while luminance stays 100% sharp and inverse-variance weighted across all bands.
 3. **PSF-match chroma ONLY (`psf_match_chroma: true`):**
    - Measures isolated unsaturated star widths per band and Gaussian-blurs narrower bands to match the broadest band *for chroma only*, while keeping full unblurred bands for luminance. Eliminates red/blue chromatic rings around stars without softening the image.
@@ -110,7 +110,7 @@ You can also pass `"destination": "./out/image.png", "overwrite": true` directly
     "stretch": 15.0
   }
   ```
-- **Realistic-Noise Deep Galaxy Field / Galaxy Group (calibrated from probe `σ_L`):**
+- **Realistic-Noise Deep Galaxy Field / Galaxy Group (matched to real HUDF & Legacy DR10):**
   ```json
   {
     "red": "<obs_i_or_f814w>",
@@ -118,13 +118,14 @@ You can also pass `"destination": "./out/image.png", "overwrite": true` directly
     "blue": "<obs_g_or_f475w>",
     "preset": "galaxy",
     "auto_stretch": false,
-    "q": 8.5,
-    "stretch": "<26.0 * sigma_L>",
-    "minimum": "<-0.55 * sigma_L>",
+    "q": 5.2,
+    "stretch": "<55.0 * sigma_L>",
+    "minimum": "<-1.65 * sigma_L>",
     "black_sigma": 0.0,
+    "hdr_highlight_rolloff": 0.80,
     "chroma_sigma": 0.35,
-    "neutral_shadows": 0.12,
-    "saturation": 1.20,
+    "neutral_shadows": 0.09,
+    "saturation": 1.25,
     "desaturate_cores": 0.90,
     "destination": "./output/deep_field.png",
     "overwrite": true
@@ -141,6 +142,6 @@ You can also pass `"destination": "./out/image.png", "overwrite": true` directly
    - **Garish single-color halos around bright foreground stars:** Enable `tame_halos: {"threshold": 15.0, "radius": 60.0, "strength": 0.85}`.
    - **Burned-out flat cluster core:** Raise `hdr_diffuse_strength` (`0.5 → 0.75`), tune `hdr_diffuse_scale` (`25–45`), or lower `hdr_highlight_rolloff`.
    - **Blue-tinted faint stars or rainbow sky:** Enable `auto_sky: true`, raise `black_sigma` (`0.5` for clusters) or `neutral_shadows` (`0.12 → 0.18`), and switch `white_balance` to `stars` or median-filtered `region`.
-   - **Airbrushed / noiseless CGI deep field (`sky_rms < 1.5 DN`) or dead-black void (`black_fraction > 30%`):** Verify halos aren't flooding the frame (`sky_levels ≈ 0`), shorten over-exposed galaxy-group `exposure_s`, and set negative `minimum` (`-0.45..-0.60 σ_L`) + `black_sigma: 0.0` + `auto_stretch: false` + `stretch ≈ 24–30 σ_L` + `chroma_sigma: 0.35–0.45`.
-   - **Washed-out muddy gray sky (`p50 > 20 DN` or `bg_rms > 6 DN`):** Make `minimum` less negative (`-0.95 → -0.50 σ_L`), raise `stretch` (`13 → 26 σ_L`), and keep `q` around `8.5–9.5` so galaxy cores pop with crisp contrast.
+   - **Airbrushed / dead-black deep field (`black_fraction > 10%`) or dull matte galaxy cores (`p99.9 < 210 DN`):** Verify halos aren't flooding the frame (`sky_levels ≈ 0`), and render with `auto_stretch: false`, lower `q` (`5.0–5.5`), `stretch ≈ 50–60 σ_L`, `minimum ≈ -1.65 σ_L`, `black_sigma: 0.0`, and `hdr_highlight_rolloff: 0.80` (targets `sky RMS ≈ 2.7–3.0 DN`, `blk < 2%`, `p99.9 ≈ 240–248 DN`).
+   - **Washed-out muddy gray sky (`p50 > 20 DN` or `bg_rms > 5 DN`):** Raise `stretch` (`30 → 55 σ_L`), adjust `minimum` to `-1.65 σ_L`, and keep `q` around `5.0–5.5` so galaxy cores pop cleanly above crisp dark space.
    - **Dim/sandy stars on wide mosaics:** Render `image.rgb` directly from full-resolution science planes at final `max_size` so linear flux binning runs prior to stretching, and pick a photogenic pixel scale (`~0.11″/px` for core heroes).

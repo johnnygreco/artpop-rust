@@ -4,9 +4,9 @@
 
 A Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) exposing 69 typed scientific operations through a single native binary (`artpop-rust`), an MCP server (`artpop-rust mcp serve`), and 5 version-locked Agent Skills. Simulate globular clusters, open clusters, spiral galaxies, giant ellipticals, ultra-diffuse galaxies, and multi-component sky scenes across **Roman WFI**, **Hubble ACS/WFC**, **JWST NIRCam**, **Rubin/LSST**, and **Subaru HSC** in seconds.
 
-![artpop-rust synthetic astronomical gallery: Markarian's Chain Virgo Galaxy Group (Rubin/LSST), Hubble Deep Field (Hubble ACS/WFC), M13 Globular Cluster (Roman WFI), Interacting Spiral Pair (Hubble ACS/WFC), Young Open Cluster (Rubin/LSST), Giant Elliptical & GC Halo (Hubble ACS/WFC), Ultra-Diffuse Galaxy DF2 (Hubble ACS/WFC), and Double Cluster h & χ Persei (Roman WFI)](docs/images/simulation_gallery.png)
+![artpop-rust synthetic astronomical gallery: Hubble Ultra Deep Field (Hubble ACS/WFC), Markarian's Chain Virgo Galaxy Group (Rubin/LSST), M13 Globular Cluster (Roman WFI), Interacting Spiral Pair (Hubble ACS/WFC), Young Open Cluster (Rubin/LSST), Giant Elliptical & GC Halo (Hubble ACS/WFC), Ultra-Diffuse Galaxy DF2 (Hubble ACS/WFC), and Double Cluster h & χ Persei (Roman WFI)](docs/images/simulation_gallery.png)
 
-*All eight scenes above — from ~195-galaxy deep fields and Virgo galaxy groups to million-star clusters and semi-resolved ultra-diffuse galaxies — are 100% synthetic observations rendered end-to-end by AI agents using `artpop-rust` and its bundled skills.*
+*All eight scenes above — from a ~1,700-galaxy Hubble Ultra Deep Field and Virgo galaxy group to million-star clusters and semi-resolved ultra-diffuse galaxies — are 100% synthetic observations rendered end-to-end by AI agents using `artpop-rust` and its bundled skills.*
 
 ---
 
@@ -17,8 +17,8 @@ Paste this prompt into **Claude Code, Cursor, Codex, OpenCode, Windsurf, or Gemi
 > Install `artpop-rust` (`uv tool install artpop-rust` or `curl -fsSL https://raw.githubusercontent.com/johnnygreco/artpop-rust/main/install.sh | sh`), initialize a project workspace (`artpop-rust init ./artpop-rust-simulation`, or `--global` if I ask for global skills), read the `simulate-astro-object` skill, and simulate **`<object to simulate>`**. Visually inspect the result and save a clean, shareable PNG (only keep calibrated FITS files if I ask).
 
 ### Ideas to try
-- `Markarian's Chain — a Virgo-like galaxy group with ellipticals, spirals, and realistic background galaxies in Rubin/LSST`
-- `A Hubble Deep Field with ~150 diverse galaxies across scales, orientations, and realistic redshifts`
+- `A Hubble Ultra Deep Field with ~1,500 diverse galaxies across redshifts and 4-spoke Hubble diffraction spikes on foreground stars`
+- `Markarian's Chain — a Virgo-like galaxy group with luminous ellipticals, spirals, GC halos, and a deep Rubin/LSST background`
 - `M13 globular cluster observed with the Roman Space Telescope`
 - `A giant elliptical galaxy with a globular cluster halo and SBF texture in Hubble ACS/WFC`
 - `A Whirlpool-style interacting spiral galaxy pair with OB star-forming clusters`
