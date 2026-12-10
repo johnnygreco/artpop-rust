@@ -1,4 +1,4 @@
-![artpop-rust — Building synthetic galaxies one star at a time. Mosaic of eight synthetic observations: Hubble Ultra Deep Field, M13 Globular Cluster, Whirlpool Galaxy, Young Open Cluster, Markarian's Chain Virgo Galaxy Group, Giant Elliptical & GC Halo, Ultra-Diffuse Galaxy (DF2), and Double Cluster (h & χ Persei).](assets/artpop-rust-hero.png)
+![artpop-rust — Building synthetic galaxies one star at a time. Mosaic of eight synthetic observations: Hubble Ultra Deep Field, M13 Globular Cluster, Whirlpool Galaxy, Young Open Cluster, Markarian's Chain, Giant Elliptical & GC Halo, Ultra-Diffuse Galaxy (DF2), and Double Cluster (h & χ Persei).](assets/artpop-rust-hero.png)
 
 `artpop-rust` is a fast Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) for simulating stellar populations and realistic mock telescope images. Build star clusters, galaxies, and deep-sky fields as seen by **Roman**, **Hubble**, **JWST**, **Rubin/LSST**, or **Subaru HSC** in seconds — from the command line or through a coding agent using its built-in skills and MCP server.
 
