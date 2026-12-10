@@ -377,10 +377,14 @@ pub struct RgbDiagnostics {
     pub auto_stretch_applied: bool,
     /// `[p50, p90, p99, p99.9]` of rendered display luminance in `[0, 1]`.
     pub luma_percentiles: [f64; 4],
-    /// Fraction of pixels near black (`luma < 0.01`).
+    /// Fraction of pixels near black (`luma <= 2/255`, ~`< 0.01`).
     pub black_fraction: f64,
-    /// Fraction of pixels saturated (`luma >= 0.99`).
+    /// Fraction of pixels clipped strictly to pure zero RGB (`[0, 0, 0]`).
+    pub zero_fraction: f64,
+    /// Fraction of pixels saturated (`luma >= 253/255`).
     pub saturated_fraction: f64,
+    /// High-pass 2D Laplacian background sky RMS in display DN (`0..255`) over the darkest 40% of pixels.
+    pub display_sky_rms_dn: f64,
 }
 
 /// Optional HDR/tone-mapping enhancements for `render_rgb_advanced` and `render_multiband_rgb`.
@@ -1238,7 +1242,7 @@ pub fn render_multiband_rgb(
                 out_row[o + 2] = ((p2 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         });
-        let (luma_percentiles, black_fraction, saturated_fraction) = rgb_luma_stats(&rgb);
+        let (luma_percentiles, black_fraction, zero_fraction, saturated_fraction, display_sky_rms_dn) = rgb_luma_stats(&rgb, dw, dh);
         let diag = RgbDiagnostics {
             width: dw,
             height: dh,
@@ -1256,7 +1260,9 @@ pub fn render_multiband_rgb(
             auto_stretch_applied: false,
             luma_percentiles,
             black_fraction,
+            zero_fraction,
             saturated_fraction,
+            display_sky_rms_dn,
         };
         return Ok((encode_png(dw, dh, &rgb)?, diag));
     }
@@ -1799,7 +1805,7 @@ pub fn render_multiband_rgb(
         }
     });
 
-    let (luma_percentiles, black_fraction, saturated_fraction) = rgb_luma_stats(&rgb);
+    let (luma_percentiles, black_fraction, zero_fraction, saturated_fraction, display_sky_rms_dn) = rgb_luma_stats(&rgb, dw, dh);
     let diag = RgbDiagnostics {
         width: dw,
         height: dh,
@@ -1817,7 +1823,9 @@ pub fn render_multiband_rgb(
         auto_stretch_applied,
         luma_percentiles,
         black_fraction,
+        zero_fraction,
         saturated_fraction,
+        display_sky_rms_dn,
     };
     Ok((encode_png(dw, dh, &rgb)?, diag))
 }
@@ -1865,31 +1873,67 @@ fn compute_auto_stretch(lw: &[f64], valid: &[bool], black_offset: f64, sig_l: f6
 }
 
 /// Fast 256-bin histogram summary of rendered sRGB perceptual luminance (`[p50, p90, p99, p99.9]`,
-/// near-black fraction, and saturated fraction) for automated visual QA.
-fn rgb_luma_stats(rgb: &[u8]) -> ([f64; 4], f64, f64) {
+/// near-black fraction, exact pure-zero fraction, saturated fraction, and high-pass background sky RMS in DN)
+/// for automated visual QA.
+fn rgb_luma_stats(rgb: &[u8], width: usize, height: usize) -> ([f64; 4], f64, f64, f64, f64) {
     let mut hist = [0u64; 256];
     let n = (rgb.len() / 3) as u64;
     if n == 0 {
-        return ([0.0; 4], 0.0, 0.0);
+        return ([0.0; 4], 0.0, 0.0, 0.0, 0.0);
     }
+    let mut zero_count = 0u64;
     for px in rgb.as_chunks::<3>().0 {
+        if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+            zero_count += 1;
+        }
         let y = (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64).round().clamp(0.0, 255.0) as usize;
         hist[y] += 1;
     }
-    let pct = |q: f64| -> f64 {
+    let pct_dn = |q: f64| -> usize {
         let target = ((q / 100.0) * (n - 1) as f64).round() as u64;
         let mut acc = 0u64;
         for (i, &c) in hist.iter().enumerate() {
             acc += c;
             if acc > target {
-                return i as f64 / 255.0;
+                return i;
             }
         }
-        1.0
+        255
     };
+    let pct = |q: f64| pct_dn(q) as f64 / 255.0;
     let black = (hist[0] + hist[1] + hist[2]) as f64 / n as f64;
+    let zero = zero_count as f64 / n as f64;
     let sat = (hist[253] + hist[254] + hist[255]) as f64 / n as f64;
-    ([pct(50.0), pct(90.0), pct(99.0), pct(99.9)], black, sat)
+
+    // 2D 5-point Laplacian sky noise RMS (immune to smooth galaxy gradients) on darkest 40% interior pixels.
+    let p40_dn = pct_dn(40.0) as f64 + 0.5;
+    let mut display_sky_rms_dn = 0.0f64;
+    if width >= 3 && height >= 3 && rgb.len() == width * height * 3 {
+        let mean_luma = |idx: usize| -> f64 {
+            let o = idx * 3;
+            (rgb[o] as f64 + rgb[o + 1] as f64 + rgb[o + 2] as f64) * (1.0 / 3.0)
+        };
+        let inv_sqrt20 = 1.0 / 20.0f64.sqrt();
+        let (mut sum, mut sum2, mut cnt) = (0.0f64, 0.0f64, 0u64);
+        for y in 1..height - 1 {
+            let row = y * width;
+            for x in 1..width - 1 {
+                let c = row + x;
+                let lc = mean_luma(c);
+                if lc <= p40_dn {
+                    let lap = (mean_luma(c - width) + mean_luma(c + width) + mean_luma(c - 1) + mean_luma(c + 1) - 4.0 * lc) * inv_sqrt20;
+                    sum += lap;
+                    sum2 += lap * lap;
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt > 1 {
+            let mean = sum / cnt as f64;
+            display_sky_rms_dn = (sum2 / cnt as f64 - mean * mean).max(0.0).sqrt();
+        }
+    }
+    ([pct(50.0), pct(90.0), pct(99.0), pct(99.9)], black, zero, sat, display_sky_rms_dn)
 }
 
 pub struct Series<'a> {
@@ -2234,6 +2278,19 @@ mod tests {
         for sc in &d_sp.effective_scales {
             assert!((sc - 1.0).abs() < 0.15, "sky noise corrupted star WB: {:?}", d_sp.effective_scales);
         }
+        assert!(d_sp.zero_fraction <= d_sp.black_fraction + 1e-12);
+        assert!(d_sp.display_sky_rms_dn >= 0.0 && d_sp.display_sky_rms_dn.is_finite());
+
+        // Negative minimum preserves two-sided sky noise above zero (zero_fraction < black_fraction, display_sky_rms_dn > 0).
+        let adv_noise = RgbAdvancedOptions {
+            auto_sky: true,
+            auto_stretch: false,
+            black_sigma: Some(0.0),
+            ..Default::default()
+        };
+        let (_, d_noise) = render_multiband_rgb(&sparse_bands, false, 5.0, 0.8, -0.15, Origin::Lower, 256, &adv_noise).unwrap();
+        assert!(d_noise.display_sky_rms_dn > 0.5, "expected measurable sky noise RMS, got {}", d_noise.display_sky_rms_dn);
+        assert!(d_noise.zero_fraction < 0.05, "expected low zero clipping with negative minimum, got {}", d_noise.zero_fraction);
 
         // Validation guardrails.
         assert!(render_multiband_rgb(&bands[..1], false, 8.0, 5.0, 0.0, Origin::Lower, 256, &RgbAdvancedOptions::default()).is_err());

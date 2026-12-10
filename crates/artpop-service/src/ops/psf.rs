@@ -58,6 +58,101 @@ pub struct BuildRequest {
     /// Relative tolerance of `integrate` quadrature (Moffat).
     #[serde(default = "rel_tol")]
     pub integration_rel_tol: f64,
+    /// Optional number of telescope spider-vane diffraction spokes (`2..=16`, e.g. `4` for Hubble, `6` for JWST/Roman).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spider_vanes: Option<usize>,
+    /// Fraction of total PSF flux placed in the diffraction spikes in `(0, 0.5)` (default `0.03` when `spider_vanes` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spider_fraction: Option<f64>,
+    /// Orientation angle of the first diffraction spoke in degrees counterclockwise from +x (default `0.0`; e.g. `45.0` for diagonal Hubble spikes).
+    #[serde(default)]
+    pub spider_angle_deg: f64,
+}
+
+fn apply_spider_spikes(k: &mut Image, vanes: Option<usize>, frac: Option<f64>, angle_deg: f64, pointer: &str) -> Result<Option<Value>> {
+    let Some(n_vanes) = vanes else {
+        if frac.is_some() {
+            return Err(Error::invalid(&format!("{pointer}/spider_fraction"), "spider_fraction requires spider_vanes to be set."));
+        }
+        return Ok(None);
+    };
+    if !(2..=16).contains(&n_vanes) {
+        return Err(Error::invalid(&format!("{pointer}/spider_vanes"), "spider_vanes must be between 2 and 16 (e.g. 4 for Hubble, 6 for Roman/JWST)."));
+    }
+    let f = frac.unwrap_or(0.03);
+    if !(f.is_finite() && f > 0.0 && f < 0.5) {
+        return Err(Error::invalid(&format!("{pointer}/spider_fraction"), "spider_fraction must lie strictly in (0, 0.5)."));
+    }
+    if !angle_deg.is_finite() {
+        return Err(Error::nonfinite(&format!("{pointer}/spider_angle_deg"), "spider_angle_deg must be finite."));
+    }
+    let (w, h) = (k.width, k.height);
+    let (cx, cy) = ((w / 2) as f64, (h / 2) as f64);
+    let r_max = cx.min(cy).max(4.0);
+    let base_rad = angle_deg.to_radians();
+    let angles: Vec<(f64, f64, bool)> = if n_vanes.is_multiple_of(2) {
+        let half = n_vanes / 2;
+        (0..half)
+            .map(|m| {
+                let th = base_rad + (m as f64) * std::f64::consts::PI / (half as f64);
+                (th.cos(), th.sin(), true)
+            })
+            .collect()
+    } else {
+        (0..n_vanes)
+            .map(|m| {
+                let th = base_rad + (m as f64) * std::f64::consts::TAU / (n_vanes as f64);
+                (th.cos(), th.sin(), false)
+            })
+            .collect()
+    };
+    let sig_t = 0.60f64;
+    let inv_2sig2 = 0.5 / (sig_t * sig_t);
+    let mut spikes = vec![0.0f64; w * h];
+    let mut sp_sum = 0.0f64;
+    for y in 0..h {
+        let dy = y as f64 - cy;
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let r2 = dx * dx + dy * dy;
+            if r2 < 0.25 {
+                continue;
+            }
+            let r = r2.sqrt();
+            let taper = (-(r / (r_max * 0.88)).powi(4)).exp();
+            let radial = 1.0 / (1.0 + (r / 4.5).powf(1.55));
+            let inner = 1.0 - (-r2 / (2.0 * 1.8 * 1.8)).exp();
+            let mut acc = 0.0f64;
+            for &(ca, sa, bidir) in &angles {
+                let along = dx * ca + dy * sa;
+                if bidir || along > 0.0 {
+                    let perp = -dx * sa + dy * ca;
+                    acc += (-perp * perp * inv_2sig2).exp();
+                }
+            }
+            let v = acc * radial * taper * inner;
+            spikes[y * w + x] = v;
+            sp_sum += v;
+        }
+    }
+    if sp_sum > 0.0 {
+        let inv_sp = 1.0 / sp_sum;
+        let core_sum = k.sum();
+        let inv_core = if core_sum > 0.0 { 1.0 / core_sum } else { 1.0 };
+        let mut tot = 0.0f64;
+        for (dst, &sv) in k.data.iter_mut().zip(&spikes) {
+            let v = (1.0 - f) * (*dst * inv_core) + f * (sv * inv_sp);
+            *dst = v;
+            tot += v;
+        }
+        if tot > 0.0 {
+            let inv_t = 1.0 / tot;
+            for dst in &mut k.data {
+                *dst *= inv_t;
+            }
+        }
+    }
+    Ok(Some(json!({ "vanes": n_vanes, "fraction": f, "angle_deg": angle_deg })))
 }
 
 /// An inline analytic PSF build request OR an existing imported PSF artifact (`"sha256:..."` or `{"artifact_id": "..."}`).
@@ -122,7 +217,8 @@ pub fn resolve_psf_spec(
                 return Err(Error::new(ErrorCode::ResourceLimit, "PSF kernel is too large.").at(&format!("{pointer}/width")));
             }
             let opts = KernelOptions { mode: p.mode, factor: p.factor, rel_tol: p.integration_rel_tol, ..Default::default() };
-            let (k, info) = kernel(&profile, p.width, p.height, &opts).map_err(|e| e.under(pointer))?;
+            let (mut k, info) = kernel(&profile, p.width, p.height, &opts).map_err(|e| e.under(pointer))?;
+            let spider = apply_spider_spikes(&mut k, p.spider_vanes, p.spider_fraction, p.spider_angle_deg, pointer)?;
             let (cx, cy) = (p.width / 2, p.height / 2);
             let meta = json!({
                 "profile": profile,
@@ -137,6 +233,7 @@ pub fn resolve_psf_spec(
                 "normalized": true,
                 "prenormalization_sum": info.prenormalization_sum,
                 "evaluations": info.evaluations,
+                "spider": spider,
             });
             let peak = k.get(cx, cy);
             let sum = k.sum();
@@ -148,7 +245,7 @@ pub fn resolve_psf_spec(
             } else {
                 "ephemeral-psf".into()
             };
-            let stage = json!({ "psf_artifact_id": pid, "fwhm_pixels": fwhm_pix, "profile": profile, "prenormalization_sum": info.prenormalization_sum, "peak": peak, "sum": sum });
+            let stage = json!({ "psf_artifact_id": pid, "fwhm_pixels": fwhm_pix, "profile": profile, "prenormalization_sum": info.prenormalization_sum, "peak": peak, "sum": sum, "spider": spider });
             Ok(((pid, k, meta), stage))
         }
     }
@@ -164,7 +261,8 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
         return Err(Error::new(ErrorCode::ResourceLimit, "PSF kernel is too large.").at("/width"));
     }
     let opts = KernelOptions { mode: req.mode, factor: req.factor, rel_tol: req.integration_rel_tol, ..Default::default() };
-    let (k, info) = kernel(&profile, req.width, req.height, &opts)?;
+    let (mut k, info) = kernel(&profile, req.width, req.height, &opts)?;
+    let spider = apply_spider_spikes(&mut k, req.spider_vanes, req.spider_fraction, req.spider_angle_deg, "")?;
     let (cx, cy) = (req.width / 2, req.height / 2);
     let meta = json!({
         "profile": profile,
@@ -179,9 +277,10 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
         "normalized": true,
         "prenormalization_sum": info.prenormalization_sum,
         "evaluations": info.evaluations,
+        "spider": spider,
     });
     let r = ctx.put("psf", meta, vec![image_member("kernel", &k, "fraction")], vec![])?;
-    Ok(OpOutput::new(json!({ "psf_artifact_id": r.artifact_id, "fwhm_pixels": fwhm_pix, "profile": profile, "prenormalization_sum": info.prenormalization_sum, "peak": k.get(cx, cy), "sum": k.sum() })).with(r))
+    Ok(OpOutput::new(json!({ "psf_artifact_id": r.artifact_id, "fwhm_pixels": fwhm_pix, "profile": profile, "prenormalization_sum": info.prenormalization_sum, "peak": k.get(cx, cy), "sum": k.sum(), "spider": spider })).with(r))
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

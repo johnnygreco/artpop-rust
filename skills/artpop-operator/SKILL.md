@@ -45,7 +45,7 @@ description: Operate artpop-rust to simulate astronomical images and stellar pop
 
 ## 4. Common Pitfalls
 
-- **Exact inline `population` JSON shapes:** Always use tagged objects for `imf` (`{"kind": "kroupa"}`, not `"kroupa"`), `normalization` (`{"kind": "current_mass", "value": 1e10}` or `{"kind": "count", "value": 50000}`), `mag_limit` (`{"magnitude": 30.5, "band": "LSST_r"}`), and an untagged per-band map or scalar for `extinction_mag` (`{"LSST_g": 0.42, "LSST_r": 0.30, "LSST_i": 0.23}` or `0.15`). Verify any unfamiliar request shape with `artpop-rust example <operation>`.
+- **Exact inline `population` JSON shapes:** Always use tagged objects for `imf` (`{"kind": "kroupa"}`, not `"kroupa"`), `normalization` (`{"kind": "current_mass", "value": 1e10}` or `{"kind": "count", "value": 50000}`), `mag_limit` (`{"magnitude": 30.5, "band": "LSST_r"}`), and an untagged per-band map or scalar for `extinction_mag` (`{"LSST_g": 0.42, "LSST_r": 0.30, "LSST_i": 0.23}` or `0.15`). When embedding an inline `population` inside `source.build`, **omit `execution` inside `population`** — put `execution.seed` on the outer `source.build` request (unlike standalone `population.build`). Verify any unfamiliar request shape with `artpop-rust example <operation>`.
 - **`FilePolicy::Roots` in MCP:** If an import/export path is rejected, check the error's `details.allowed_roots` and restart `mcp serve` with `--allow-path <DIR>`.
 - **MIST datasets are never downloaded implicitly:** Check `data.list` first, then register a local copy (`data.import`) or download explicitly (`data.fetch`).
 - **Don't skip visual QA:** Always call `image.preview` or `image.rgb` after observing and inspect the returned image before exporting final deliverables.

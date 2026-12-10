@@ -44,7 +44,7 @@ fn six() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpatialModelSpec {
-    /// Square-truncated Sérsic grid of side `2 ceil(r_eff_pix * num_effective_radii) + 1`.
+    /// Square-truncated Sérsic grid of side `2 ceil(r_eff_pix * num_effective_radii) + 1` (physical length or angular radius).
     Sersic {
         effective_radius: Quantity,
         n: f64,
@@ -58,7 +58,7 @@ pub enum SpatialModelSpec {
         #[serde(default = "cdf")]
         sampler: CategoricalMethod,
     },
-    /// 3D Plummer radii projected onto the sky.
+    /// 3D Plummer radii projected onto the sky (physical length or angular radius).
     Plummer { scale_radius: Quantity },
     /// Empirical King (1962) profile: give `core_radius` (length or angle) plus
     /// either `tidal_radius` or `concentration = log10(r_t / r_c)`.
@@ -520,18 +520,14 @@ pub fn build_spatial_recipe(
     let (dx, dy) = offset;
     let center = coords.model_center(g.width, g.height);
     let shape_center = (center.0 + dx, center.1 + dy);
-    let distance = || -> Result<f64> {
-        distance_pc.ok_or_else(|| Error::invalid("/distance", "Physical spatial models need a single distance (give distance, or build sources per component and compose them)."))
-    };
     let seed_hex = seed.to_hex();
     let keys_owned: Vec<String> = keys.iter().map(|s| (*s).to_string()).collect();
     Ok(match model {
         SpatialModelSpec::Sersic { effective_radius, n: sn, ellipticity, theta, num_effective_radii, sampler } => {
             let ps = g.pixel_scale("/geometry")?;
-            let r_pc = crate::units::length_pc(effective_radius, "/spatial_model/effective_radius")?;
-            artpop_core::error::require_positive(r_pc, "/spatial_model/effective_radius/value", "Effective radius")?;
+            let r_arcsec = radius_arcsec(effective_radius, distance_pc, "/spatial_model/effective_radius")?;
+            let r_pc = distance_pc.map(|d| r_arcsec * d / 206_264.806_247_096_36);
             let theta_rad = crate::units::angle_rad(theta, "/spatial_model/theta")?;
-            let r_arcsec = spatial::angular_size_arcsec(r_pc, distance()?);
             let r_pix = r_arcsec / ps;
             check_center(shape_center, g)?;
             let side = spatial::sersic_grid_side(r_pix, *num_effective_radii)?;
@@ -565,8 +561,8 @@ pub fn build_spatial_recipe(
         }
         SpatialModelSpec::Plummer { scale_radius } => {
             let ps = g.pixel_scale("/geometry")?;
-            let a_pc = crate::units::length_pc(scale_radius, "/spatial_model/scale_radius")?;
-            let a_arcsec = spatial::angular_size_arcsec(a_pc, distance()?);
+            let a_arcsec = radius_arcsec(scale_radius, distance_pc, "/spatial_model/scale_radius")?;
+            let a_pc = distance_pc.map(|d| a_arcsec * d / 206_264.806_247_096_36);
             let a_pix = a_arcsec / ps;
             artpop_core::error::require_positive(a_pix, "/scale_radius", "Plummer scale radius")?;
             check_center(shape_center, g)?;
@@ -1082,17 +1078,13 @@ pub fn sample_spatial(
     let (dx, dy) = offset;
     let center = coords.model_center(g.width, g.height);
     let shape_center = (center.0 + dx, center.1 + dy);
-    let distance = || -> Result<f64> {
-        distance_pc.ok_or_else(|| Error::invalid("/distance", "Physical spatial models need a single distance (give distance, or build sources per component and compose them)."))
-    };
     let req_outside = outside;
     let out: (Positions, Option<SmoothProfile>, Option<Model>, Value) = match model {
         SpatialModelSpec::Sersic { effective_radius, n: sn, ellipticity, theta, num_effective_radii, sampler } => {
             let ps = g.pixel_scale("/geometry")?;
-            let r_pc = crate::units::length_pc(effective_radius, "/spatial_model/effective_radius")?;
-            artpop_core::error::require_positive(r_pc, "/spatial_model/effective_radius/value", "Effective radius")?;
+            let r_arcsec = radius_arcsec(effective_radius, distance_pc, "/spatial_model/effective_radius")?;
+            let r_pc = distance_pc.map(|d| r_arcsec * d / 206_264.806_247_096_36);
             let theta_rad = crate::units::angle_rad(theta, "/spatial_model/theta")?;
-            let r_arcsec = spatial::angular_size_arcsec(r_pc, distance()?);
             let r_pix = r_arcsec / ps;
             check_center(shape_center, g)?;
             let side = spatial::sersic_grid_side(r_pix, *num_effective_radii)?;
@@ -1110,8 +1102,8 @@ pub fn sample_spatial(
         }
         SpatialModelSpec::Plummer { scale_radius } => {
             let ps = g.pixel_scale("/geometry")?;
-            let a_pc = crate::units::length_pc(scale_radius, "/spatial_model/scale_radius")?;
-            let a_arcsec = spatial::angular_size_arcsec(a_pc, distance()?);
+            let a_arcsec = radius_arcsec(scale_radius, distance_pc, "/spatial_model/scale_radius")?;
+            let a_pc = distance_pc.map(|d| a_arcsec * d / 206_264.806_247_096_36);
             let a_pix = a_arcsec / ps;
             check_center(shape_center, g)?;
             let pos = if n > 0 { spatial::sample_plummer(n, a_pix, (g.width, g.height), (dx, dy), coords, req_outside, draws.unwrap())? } else { Positions::default() };

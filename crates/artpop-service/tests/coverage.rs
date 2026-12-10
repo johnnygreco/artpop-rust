@@ -475,4 +475,51 @@ fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb(
     );
     assert_eq!(dup["code"], "IO_ERROR");
     assert_eq!(dup["path"], "/outputs/overwrite");
+
+    // Sersic and Plummer accept angular radii (arcsec/arcmin) in addition to physical pc/kpc.
+    let sersic_ang = e.ok(
+        "source.build",
+        json!({
+            "population": { "isochrone": iso, "normalization": { "kind": "count", "value": 80 }, "distance": { "value": 5.0, "unit": "Mpc" } },
+            "spatial_model": { "kind": "sersic", "effective_radius": { "value": 0.8, "unit": "arcsec" }, "n": 1.5, "ellipticity": 0.2 },
+            "geometry": { "width": 41, "height": 41, "pixel_scale_arcsec": 0.1 },
+            "smooth_light": true,
+            "execution": { "seed": 19 }
+        }),
+    );
+    let sersic_insp = e.ok("source.inspect", json!({ "artifact_id": sersic_ang["result"]["source_artifact_id"] }));
+    assert_eq!(sersic_insp["result"]["provenance"]["spatial_model"]["r_eff_pixels"], 8.0);
+    let plummer_ang = e.ok(
+        "source.build",
+        json!({
+            "population": { "isochrone": iso, "normalization": { "kind": "count", "value": 80 }, "distance": { "value": 5.0, "unit": "Mpc" } },
+            "spatial_model": { "kind": "plummer", "scale_radius": { "value": 1.2, "unit": "arcsec" } },
+            "geometry": { "width": 41, "height": 41, "pixel_scale_arcsec": 0.1 },
+            "execution": { "seed": 20 }
+        }),
+    );
+    let plummer_insp = e.ok("source.inspect", json!({ "artifact_id": plummer_ang["result"]["source_artifact_id"] }));
+    assert!((plummer_insp["result"]["provenance"]["spatial_model"]["scale_radius_pixels"].as_f64().unwrap() - 12.0).abs() < 1e-9);
+
+    // Native spider-vane diffraction spikes on psf.build (and validation).
+    let spider_psf = e.ok(
+        "psf.build",
+        json!({
+            "kind": "moffat",
+            "fwhm": { "value": 2.0, "unit": "pixel" },
+            "width": 41,
+            "height": 41,
+            "spider_vanes": 4,
+            "spider_fraction": 0.04,
+            "spider_angle_deg": 45.0
+        }),
+    );
+    assert!((spider_psf["result"]["sum"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert_eq!(spider_psf["result"]["spider"]["vanes"], 4);
+    let bad_spider = e.err(
+        "psf.build",
+        json!({ "kind": "moffat", "fwhm": { "value": 2.0, "unit": "pixel" }, "spider_vanes": 1 }),
+    );
+    assert_eq!(bad_spider["code"], "INVALID_PARAMETER");
+    assert_eq!(bad_spider["path"], "/spider_vanes");
 }
