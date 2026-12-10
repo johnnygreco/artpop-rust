@@ -9,13 +9,11 @@ Use this skill whenever simulating Nancy Grace Roman Space Telescope Wide Field 
 
 ## 1. Quick Fetch & Import (Zero Dependencies)
 
-Run the bundled stdlib script (`scripts/fetch_roman_kit.py`, located alongside this `SKILL.md`) to download verified NASA GSFC PSFs, NASA Technical Information v1.6 effective areas & zero points, and optionally MIST v1.2 WFIRST/Roman isochrones. Pass the **same** `--artifact-dir` and `--data-dir` that your `artpop-rust mcp serve` / CLI session uses so returned artifact IDs resolve immediately:
+Run the bundled stdlib script (`scripts/fetch_roman_kit.py`, located alongside this `SKILL.md`) to download verified NASA GSFC PSFs, NASA Technical Information v1.6 effective areas & zero points, and optionally MIST v1.2 WFIRST/Roman isochrones. By default it writes into `~/.artpop-rust/{artifacts,data}`, matching `artpop-rust mcp serve` and CLI defaults (override with `--artifact-dir` / `--data-dir` if customized):
 
 ```bash
 python3 <skill-dir>/scripts/fetch_roman_kit.py \
   --out ./roman-kit \
-  --artifact-dir ./artifacts \
-  --data-dir ./models \
   --artpop-bin artpop-rust \
   --sca 2 \
   --fetch-mist

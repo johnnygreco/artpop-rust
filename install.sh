@@ -7,7 +7,7 @@
 # Options (pass via `sh -s -- ...`):
 #   --version <tag>          Install a specific release tag (default: latest release)
 #   --dir <path>             Installation directory (default: $ARTPOP_INSTALL_DIR or ~/.local/bin)
-#   --with-skills [dir]      Also install bundled Agent Skills (default: ~/.cursor/skills)
+#   --with-skills [dir]      Also install bundled Agent Skills (default: ~/.agents/skills)
 #   --repo <owner/repo>      Override GitHub repository (default: johnnygreco/artpop-rust)
 #   -h, --help               Show this help message
 set -eu
@@ -16,7 +16,7 @@ REPO="${ARTPOP_REPO:-johnnygreco/artpop-rust}"
 VERSION="${ARTPOP_VERSION:-}"
 INSTALL_DIR="${ARTPOP_INSTALL_DIR:-$HOME/.local/bin}"
 INSTALL_SKILLS=0
-SKILLS_DIR="${ARTPOP_SKILLS_DIR:-$HOME/.cursor/skills}"
+SKILLS_DIR="${ARTPOP_SKILLS_DIR:-$HOME/.agents/skills}"
 
 usage() {
     cat <<'EOF'
@@ -29,7 +29,7 @@ Usage:
 Options:
   --version <tag>       Release tag to install (e.g. v0.2.0; default: latest)
   --dir <path>          Destination directory for artpop-rust (default: ~/.local/bin)
-  --with-skills [dir]   Install bundled Agent Skills into [dir] (default: ~/.cursor/skills)
+  --with-skills [dir]   Install bundled Agent Skills into [dir] (default: ~/.agents/skills)
   --repo <owner/repo>   GitHub repository (default: johnnygreco/artpop-rust)
   -h, --help            Show help
 EOF
@@ -206,6 +206,7 @@ case ":${PATH}:" in
 esac
 
 echo ""
-echo "Verify & generate MCP client config:"
+echo "Verify, configure MCP (JSON / TOML / command), or install skills:"
 echo "  ${INSTALL_DIR}/artpop-rust --version"
-echo "  ${INSTALL_DIR}/artpop-rust mcp config --profile core --artifact-dir ./artifacts --data-dir ./models"
+echo "  ${INSTALL_DIR}/artpop-rust mcp config                 # or --style toml | command"
+echo "  npx skills add ${REPO}"

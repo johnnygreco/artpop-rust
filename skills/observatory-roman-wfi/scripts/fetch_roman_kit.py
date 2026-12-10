@@ -66,11 +66,15 @@ def extract_effarea_csvs(ecsv_path: str, out_dir: str) -> dict[str, str]:
     return out
 
 
+def default_artpop_home() -> str:
+    return os.environ.get("ARTPOP_HOME") or os.path.join(os.path.expanduser("~"), ".artpop-rust")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fetch & import official NASA Roman WFI filters and PSFs for artpop-rust.")
     ap.add_argument("--out", default="./roman-kit", help="Output directory for downloaded NASA assets and manifest.")
-    ap.add_argument("--artifact-dir", default=None, help="artpop-rust artifact store directory (default: <out>/artifacts; match your MCP --artifact-dir).")
-    ap.add_argument("--data-dir", default=None, help="artpop-rust MIST data directory (default: <out>/models; match your MCP --data-dir).")
+    ap.add_argument("--artifact-dir", default=None, help="artpop-rust artifact store directory (default: $ARTPOP_ARTIFACT_DIR or ~/.artpop-rust/artifacts).")
+    ap.add_argument("--data-dir", default=None, help="artpop-rust MIST data directory (default: $ARTPOP_DATA_DIR or ~/.artpop-rust/data).")
     ap.add_argument("--artpop-bin", default="artpop-rust", help="Path to artpop-rust binary.")
     ap.add_argument("--sca", type=int, default=2, choices=[2, 9, 18], help="SCA in basic GSFC PSF pack (2=center, 9/18=corners).")
     ap.add_argument("--fetch-mist", action="store_true", help="Also run `artpop-rust data fetch` for MIST v1.2 WFIRST.")
@@ -80,8 +84,9 @@ def main() -> None:
     out = os.path.abspath(args.out)
     filt_dir = os.path.join(out, "filters")
     psf_dir = os.path.join(out, "psf")
-    art_dir = os.path.abspath(args.artifact_dir) if args.artifact_dir else os.path.join(out, "artifacts")
-    data_dir = os.path.abspath(args.data_dir) if args.data_dir else os.path.join(out, "models")
+    home = default_artpop_home()
+    art_dir = os.path.abspath(args.artifact_dir or os.environ.get("ARTPOP_ARTIFACT_DIR") or os.path.join(home, "artifacts"))
+    data_dir = os.path.abspath(args.data_dir or os.environ.get("ARTPOP_DATA_DIR") or os.path.join(home, "data"))
     os.makedirs(filt_dir, exist_ok=True)
     os.makedirs(psf_dir, exist_ok=True)
 

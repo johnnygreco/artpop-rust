@@ -10,7 +10,7 @@ A Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) 
 # Prebuilt binary (Linux x86_64/arm64, macOS Apple Silicon/Intel) with SHA-256 verification
 curl -fsSL https://raw.githubusercontent.com/johnnygreco/artpop-rust/main/install.sh | sh
 
-# Optionally install bundled Agent Skills (~/.cursor/skills by default)
+# Optionally install bundled Agent Skills (~/.agents/skills by default)
 curl -fsSL https://raw.githubusercontent.com/johnnygreco/artpop-rust/main/install.sh | sh -s -- --with-skills
 ```
 
@@ -43,13 +43,13 @@ examples/run.sh                              # the same chain as a script
 # Streaming batch session over one warm cached process (zero startup overhead; --ephemeral skips disk)
 $B --ephemeral batch --input -
 
-# MCP over stdio (auto-defaults schema_version, accepts integer/"random" seeds, inline PNG previews, guided prompts, warm LRU cache)
-$B mcp serve --profile core --artifact-dir ./artifacts --data-dir ./models --allow-path .
-$B mcp config --profile core --artifact-dir ./artifacts --data-dir ./models   # ready-to-paste client JSON config (defaults --allow-path to cwd)
+# MCP over stdio (defaults: --profile core, ~/.artpop-rust/{artifacts,data}, safe cwd allowed, inline PNG previews, warm LRU cache)
+$B mcp serve
+$B mcp config                                # harness-agnostic config snippet (--style json | toml | command)
 
-# MIST grids are explicit data: fetch (verified, atomically published) or register a local copy.
-$B data fetch --set photometric_system=LSST --data-dir ./models
-$B data fetch --set photometric_system=WFIRST --data-dir ./models             # Roman / WFIRST v1.2 (R062..F184, aliases F062..F184)
+# MIST grids are explicit data (stored in ~/.artpop-rust/data by default; override with --data-dir or $ARTPOP_DATA_DIR).
+$B data fetch --set photometric_system=LSST
+$B data fetch --set photometric_system=WFIRST                                 # Roman / WFIRST v1.2 (R062..F184, aliases F062..F184)
 ```
 
 ### Bundled Agent Skills

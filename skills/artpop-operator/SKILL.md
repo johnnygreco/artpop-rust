@@ -9,11 +9,11 @@ description: Operate artpop-rust cleanly over MCP or CLI to synthesize stellar p
 
 ## 1. Setup & Discovery
 
-- **MCP server (lean agent profile):**
+- **MCP server (zero-config default):**
   ```bash
-  artpop-rust mcp config --profile core --artifact-dir ./artifacts --data-dir ./models
+  artpop-rust mcp config                  # JSON (default), or --style toml | command
   ```
-  `--profile core` advertises the 21 high-level workflow tools (any of the 69 operations remains directly callable). `--allow-path` defaults to the current directory in `mcp config`.
+  Defaults: `stdio` transport, `--profile core` (21 high-level tools; all 69 remain callable by name, pass `--profile full` to list all 69), `~/.artpop-rust/artifacts`, `~/.artpop-rust/data`, and auto-allowed safe cwd (when not `/` or `$HOME`).
 - **Inspect schemas & examples before guessing field names:**
   - MCP: `artpop_system_schema` (`{"operation": "simulate.run"}`) or read resource `artpop://schemas/{operation}/1`.
   - CLI: `artpop-rust <domain> <action> --help` or `artpop-rust example <operation>`.

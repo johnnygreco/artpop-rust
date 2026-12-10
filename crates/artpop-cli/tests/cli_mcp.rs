@@ -28,7 +28,7 @@ impl Drop for Dir {
 /// Run `artpop-rust invoke OP` with a JSON request on stdin.
 fn invoke(dir: &Path, op: &str, req: Value) -> (i32, Value, String) {
     let mut child = Command::new(BIN)
-        .args(["--artifact-dir", dir.join("art").to_str().unwrap(), "invoke", op, "--input", "-"])
+        .args(["--artifact-dir", dir.join("art").to_str().unwrap(), "--data-dir", dir.join("models").to_str().unwrap(), "invoke", op, "--input", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -144,7 +144,7 @@ async fn mcp_session_matches_cli_artifacts() {
     let d = Dir::new("mcp");
     let art = d.0.join("mcp-art");
     let transport = TokioChildProcess::new(tokio::process::Command::new(BIN).configure(|c| {
-        c.args(["--artifact-dir", art.to_str().unwrap(), "mcp", "serve"]);
+        c.args(["--artifact-dir", art.to_str().unwrap(), "mcp", "serve", "--profile", "full"]);
     }))
     .unwrap();
     let client = ().serve(transport).await.unwrap();
@@ -188,7 +188,7 @@ fn mcp_protocol_revisions_negotiate() {
     let d = Dir::new("mcp-raw");
     let run = |lines: &[String]| -> Vec<Value> {
         let mut child = Command::new(BIN)
-            .args(["--artifact-dir", d.0.join("art").to_str().unwrap(), "mcp", "serve"])
+            .args(["--artifact-dir", d.0.join("art").to_str().unwrap(), "mcp", "serve", "--profile", "full"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -407,19 +407,29 @@ async fn mcp_core_profile_and_config_defaults() {
     use rmcp::model::CallToolRequestParams;
     use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
     let d = Dir::new("mcp-core");
-    let art = d.0.join("art");
+    let fake_home = d.0.join("home-state");
 
-    // `mcp config --profile core` prints `--profile core` and defaults `--allow-path` to cwd.
-    let cfg = Command::new(BIN).args(["--artifact-dir", art.to_str().unwrap(), "mcp", "config", "--profile", "core"]).output().unwrap();
+    // Zero-config `mcp config` emits minimal `args: ["mcp", "serve"]` across json, toml, and command styles.
+    let cfg = Command::new(BIN).args(["mcp", "config"]).output().unwrap();
     assert!(cfg.status.success());
     let cfg_val: Value = serde_json::from_slice(&cfg.stdout).unwrap();
-    let args = cfg_val["mcpServers"]["artpop"]["args"].as_array().unwrap();
-    assert!(args.contains(&json!("--profile")) && args.contains(&json!("core")));
-    assert!(args.contains(&json!("--allow-path")));
+    assert_eq!(cfg_val["mcpServers"]["artpop"]["args"], json!(["mcp", "serve"]));
 
-    // `mcp serve --profile core` advertises the curated subset while still executing any named op.
+    let toml_out = Command::new(BIN).args(["mcp", "config", "--style", "toml", "--profile", "full"]).output().unwrap();
+    assert!(toml_out.status.success());
+    let toml_txt = String::from_utf8(toml_out.stdout).unwrap();
+    assert!(toml_txt.contains("[mcp_servers.artpop]") && toml_txt.contains("\"--profile\", \"full\""), "{toml_txt}");
+
+    let cmd_out = Command::new(BIN).args(["mcp", "config", "--style", "command"]).output().unwrap();
+    assert!(cmd_out.status.success());
+    let cmd_txt = String::from_utf8(cmd_out.stdout).unwrap();
+    assert!(cmd_txt.trim().ends_with("mcp serve"), "{cmd_txt}");
+
+    // Default `mcp serve` uses `--profile core` (21 tools), defaults data/artifacts to $ARTPOP_HOME,
+    // and still executes non-core operations if called directly by name.
     let transport = TokioChildProcess::new(tokio::process::Command::new(BIN).configure(|c| {
-        c.args(["--artifact-dir", art.to_str().unwrap(), "--ephemeral", "mcp", "serve", "--profile", "core"]);
+        c.env("ARTPOP_HOME", &fake_home);
+        c.args(["--ephemeral", "mcp", "serve"]);
     }))
     .unwrap();
     let client = ().serve(transport).await.unwrap();
@@ -427,6 +437,16 @@ async fn mcp_core_profile_and_config_defaults() {
     assert_eq!(tools.len(), artpop_mcp::CORE_OPERATIONS.len());
     assert!(tools.iter().any(|t| t.name == "artpop_simulate_run"));
     assert!(tools.iter().any(|t| t.name == "artpop_psf_transform"));
+
+    let caps = client
+        .call_tool(CallToolRequestParams::new("artpop_system_capabilities").with_arguments(json!({}).as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(caps.is_error, Some(false));
+    let caps_res = &caps.structured_content.unwrap()["result"];
+    assert_eq!(caps_res["data_dir"], json!(fake_home.join("data")));
+    assert_eq!(caps_res["artifact_root"], json!(fake_home.join("artifacts")));
+
     let non_core = client
         .call_tool(CallToolRequestParams::new("artpop_imf_integrate").with_arguments(json!({"m_min": 0.1, "m_max": 1.0}).as_object().unwrap().clone()))
         .await

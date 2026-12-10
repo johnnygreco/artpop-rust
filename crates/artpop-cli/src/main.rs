@@ -38,10 +38,10 @@ struct Cli {
 
 #[derive(Args, Clone)]
 struct Global {
-    /// Artifact store root (alias: --output-dir). Default: $ARTPOP_ARTIFACT_DIR or ./artpop-artifacts.
+    /// Artifact store root (alias: --output-dir). Default: $ARTPOP_ARTIFACT_DIR or ~/.artpop-rust/artifacts.
     #[arg(long, global = true, alias = "output-dir", value_name = "DIR")]
     artifact_dir: Option<PathBuf>,
-    /// Model data directory (MIST manifests). Default: $ARTPOP_DATA_DIR.
+    /// Model data directory (MIST manifests). Default: $ARTPOP_DATA_DIR or ~/.artpop-rust/data.
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
     /// Output format for results.
@@ -138,8 +138,18 @@ struct RequestArgs {
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum McpProfileArg {
-    Full,
     Core,
+    Full,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum McpConfigStyle {
+    /// Standard JSON snippet (`{"mcpServers": ...}`).
+    Json,
+    /// TOML block (`[mcp_servers.artpop]`).
+    Toml,
+    /// Plain shell command line.
+    Command,
 }
 
 #[derive(Subcommand)]
@@ -148,22 +158,25 @@ enum McpAction {
     Serve {
         #[arg(long, default_value = "stdio")]
         transport: String,
-        /// Tool surface advertised by `tools/list`: `full` (all operations) or `core` (curated high-level subset).
-        #[arg(long, value_enum, default_value_t = McpProfileArg::Full)]
+        /// Tool surface advertised by `tools/list`: `core` (curated 21-tool subset, default) or `full` (all 69).
+        #[arg(long, value_enum, default_value_t = McpProfileArg::Core)]
         profile: McpProfileArg,
-        /// Extra directories requests may read or write (artifact and data dirs are always allowed).
+        /// Extra directories requests may read or write (defaults to cwd if safe; artifact & data dirs are always allowed).
         #[arg(long = "allow-path", value_name = "DIR")]
         allow_path: Vec<PathBuf>,
         /// Allow any local path (trusted local use only).
         #[arg(long)]
         unrestricted_paths: bool,
     },
-    /// Print a ready-to-paste MCP client config snippet (Cursor, Claude Desktop, Codex).
+    /// Print a harness-agnostic MCP client config snippet (JSON, TOML, or command line).
     Config {
-        /// Tool surface advertised by `tools/list`: `full` or `core`.
-        #[arg(long, value_enum, default_value_t = McpProfileArg::Full)]
+        /// Tool surface advertised by `tools/list`: `core` (default) or `full`.
+        #[arg(long, value_enum, default_value_t = McpProfileArg::Core)]
         profile: McpProfileArg,
-        /// Extra directories requests may read or write (defaults to current directory when omitted).
+        /// Output representation: `json` (default), `toml`, or `command`.
+        #[arg(long, value_enum, default_value_t = McpConfigStyle::Json)]
+        style: McpConfigStyle,
+        /// Extra directories requests may read or write (if omitted, `mcp serve` auto-allows safe cwd at startup).
         #[arg(long = "allow-path", value_name = "DIR")]
         allow_path: Vec<PathBuf>,
     },
@@ -177,17 +190,48 @@ enum WorkerAction {
     },
 }
 
+/// Default user home root for `artpop-rust` state (`$ARTPOP_HOME` or `~/.artpop-rust`).
+fn default_home_dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("ARTPOP_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".artpop-rust"))
+}
+
+/// Safe cwd helper: returns cwd when it is neither `/` nor `$HOME`.
+fn safe_default_cwd() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| artpop_service::config::normalize(&PathBuf::from(h)));
+    let cwd = std::env::current_dir().ok().map(|p| artpop_service::config::normalize(&p))?;
+    if cwd == std::path::Path::new("/") || home.as_ref().is_some_and(|h| *h == cwd) {
+        None
+    } else {
+        Some(cwd)
+    }
+}
+
 fn config(g: &Global) -> ServiceConfig {
+    let default_home = default_home_dir();
     let root = g
         .artifact_dir
         .clone()
         .or_else(|| std::env::var_os("ARTPOP_ARTIFACT_DIR").map(PathBuf::from))
+        .or_else(|| default_home.as_ref().map(|h| h.join("artifacts")))
         .unwrap_or_else(|| PathBuf::from("artpop-artifacts"));
     let root = if root.is_absolute() { root } else { std::env::current_dir().map(|c| c.join(&root)).unwrap_or(root) };
     let root = artpop_service::config::normalize(&root);
     let mut c = ServiceConfig::new(root);
-    if let Some(d) = &g.data_dir {
-        let abs = if d.is_absolute() { d.clone() } else { std::env::current_dir().map(|c| c.join(d)).unwrap_or(d.clone()) };
+    let data = g
+        .data_dir
+        .clone()
+        .or_else(|| std::env::var_os("ARTPOP_DATA_DIR").map(PathBuf::from))
+        .or_else(|| default_home.as_ref().map(|h| h.join("data")));
+    if let Some(d) = data {
+        let abs = if d.is_absolute() { d } else { std::env::current_dir().map(|c| c.join(&d)).unwrap_or(d) };
         c.data_dir = Some(artpop_service::config::normalize(&abs));
     }
     c.allow_network = !g.offline;
@@ -683,7 +727,16 @@ fn main() {
                 if !unrestricted_paths {
                     let mut roots = vec![c.artifact_root.clone()];
                     roots.extend(c.data_dir.clone());
-                    roots.extend(allow_path.into_iter().map(|p| if p.is_absolute() { p } else { std::env::current_dir().unwrap().join(p) }));
+                    if allow_path.is_empty() {
+                        if let Some(cwd) = safe_default_cwd() {
+                            roots.push(cwd);
+                        }
+                    } else {
+                        roots.extend(allow_path.into_iter().map(|p| {
+                            let abs = if p.is_absolute() { p } else { std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p) };
+                            artpop_service::config::normalize(&abs)
+                        }));
+                    }
                     c.file_policy = FilePolicy::Roots(roots);
                 }
                 let mcp_profile = match profile {
@@ -699,35 +752,24 @@ fn main() {
                     }
                 }
             }
-            McpAction::Config { profile, allow_path } => {
+            McpAction::Config { profile, style, allow_path } => {
                 let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "artpop-rust".into());
-                let c = config(&g);
-                let mut args = vec!["mcp".to_string(), "serve".to_string(), "--artifact-dir".to_string(), c.artifact_root.display().to_string()];
-                if profile == McpProfileArg::Core {
+                let mut args = vec!["mcp".to_string(), "serve".to_string()];
+                if profile == McpProfileArg::Full {
                     args.push("--profile".into());
-                    args.push("core".into());
+                    args.push("full".into());
                 }
-                if let Some(d) = &c.data_dir {
+                if let Some(ref d) = g.artifact_dir {
+                    let abs = if d.is_absolute() { d.clone() } else { std::env::current_dir().map(|cwd| cwd.join(d)).unwrap_or_else(|_| d.clone()) };
+                    args.push("--artifact-dir".into());
+                    args.push(artpop_service::config::normalize(&abs).display().to_string());
+                }
+                if let Some(ref d) = g.data_dir {
+                    let abs = if d.is_absolute() { d.clone() } else { std::env::current_dir().map(|cwd| cwd.join(d)).unwrap_or_else(|_| d.clone()) };
                     args.push("--data-dir".into());
-                    args.push(d.display().to_string());
+                    args.push(artpop_service::config::normalize(&abs).display().to_string());
                 }
-                let paths = if allow_path.is_empty() {
-                    let home = std::env::var_os("HOME").map(|h| artpop_service::config::normalize(&PathBuf::from(h)));
-                    match std::env::current_dir().map(|cwd| artpop_service::config::normalize(&cwd)) {
-                        Ok(cwd) if cwd != std::path::Path::new("/") && home.as_ref().is_none_or(|h| *h != cwd) => {
-                            eprintln!("note: defaulting --allow-path to current directory {}; pass --allow-path explicitly to narrow or widen file access.", cwd.display());
-                            vec![cwd]
-                        }
-                        Ok(cwd) => {
-                            eprintln!("note: skipping broad default --allow-path for {}; pass --allow-path <DIR> explicitly.", cwd.display());
-                            Vec::new()
-                        }
-                        Err(_) => Vec::new(),
-                    }
-                } else {
-                    allow_path
-                };
-                for p in paths {
+                for p in allow_path {
                     let abs = if p.is_absolute() { p } else { std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p) };
                     args.push("--allow-path".into());
                     args.push(artpop_service::config::normalize(&abs).display().to_string());
@@ -735,19 +777,44 @@ fn main() {
                 if g.ephemeral {
                     args.push("--ephemeral".into());
                 }
+                if g.offline {
+                    args.push("--offline".into());
+                }
                 if g.cache_mb != 256 {
                     args.push("--cache-mb".into());
                     args.push(g.cache_mb.to_string());
                 }
-                let snippet = json!({
-                    "mcpServers": {
-                        "artpop": {
-                            "command": exe,
-                            "args": args
-                        }
+                match style {
+                    McpConfigStyle::Json => {
+                        let snippet = json!({
+                            "mcpServers": {
+                                "artpop": {
+                                    "command": exe,
+                                    "args": args
+                                }
+                            }
+                        });
+                        println!("{}", serde_json::to_string_pretty(&snippet).unwrap());
                     }
-                });
-                println!("{}", serde_json::to_string_pretty(&snippet).unwrap());
+                    McpConfigStyle::Toml => {
+                        let quoted_args: Vec<String> = args.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
+                        println!("[mcp_servers.artpop]");
+                        println!("command = {}", serde_json::to_string(&exe).unwrap());
+                        println!("args = [{}]", quoted_args.join(", "));
+                    }
+                    McpConfigStyle::Command => {
+                        let quote = |s: &str| {
+                            if s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':')) {
+                                s.to_string()
+                            } else {
+                                format!("'{}'", s.replace('\'', "'\\''"))
+                            }
+                        };
+                        let mut parts = vec![quote(&exe)];
+                        parts.extend(args.iter().map(|a| quote(a)));
+                        println!("{}", parts.join(" "));
+                    }
+                }
                 0
             }
         },

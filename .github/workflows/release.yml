@@ -177,10 +177,11 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh -s -- --version ${TAG} --with-skills
           \`\`\`
 
-          ### MCP Setup (Cursor, Claude Desktop, Codex, T3 Code)
+          ### MCP Setup (Any MCP Client)
 
           \`\`\`sh
-          artpop-rust mcp config --profile core --artifact-dir ./artifacts --data-dir ./models
+          artpop-rust mcp config                  # JSON (default), or --style toml | command
+          npx skills add ${REPO}
           \`\`\`
 
           ### Checksums
