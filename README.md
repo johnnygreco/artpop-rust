@@ -4,7 +4,7 @@
 
 A zero-Python-runtime Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) exposing 69 typed scientific operations through a single native binary (`artpop-rust`), an MCP server (`artpop-rust mcp serve`), and 5 version-locked Agent Skills. Simulate globular clusters, open clusters, spiral galaxies, giant ellipticals, ultra-diffuse galaxies, and multi-component sky scenes across **Roman WFI**, **Hubble ACS/WFC**, **JWST NIRCam**, **Rubin/LSST**, and **Subaru HSC** in seconds.
 
-![artpop-rust synthetic astronomical gallery: M13 Globular Cluster (Roman WFI), Interacting Spiral Pair (Hubble ACS/WFC), Young Open Cluster (Rubin/LSST), M87 Elliptical & GC Halo (Hubble ACS/WFC), Ultra-Diffuse Galaxy DF2 (Rubin/LSST), and Double Cluster h & χ Persei (Roman WFI)](docs/images/simulation_gallery.png)
+![artpop-rust synthetic astronomical gallery: M13 Globular Cluster (Roman WFI), Interacting Spiral Pair (Hubble ACS/WFC), Young Open Cluster (Rubin/LSST), M87 Elliptical & GC Halo (Hubble ACS/WFC), Ultra-Diffuse Galaxy DF2 (Hubble ACS/WFC), and Double Cluster h & χ Persei (Roman WFI)](docs/images/simulation_gallery.png)
 
 *All six images above are 100% synthetic observations rendered end-to-end by AI agents using `artpop-rust` and its bundled skills — zero real sky data, zero Python runtime.*
 
