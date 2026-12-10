@@ -107,9 +107,9 @@ pub fn example(id: &str) -> Value {
         "system.estimate" => json!({ "schema_version": "1", "operation": "population.build", "request": { "schema_version": "1", "isochrone": { "artifact_id": "sha256:..." }, "normalization": { "kind": "count", "value": 1000000 } } }),
         "system.citations" => json!({ "schema_version": "1", "artifact_ids": [] }),
         "data.list" => json!({ "schema_version": "1" }),
-        "data.import" => json!({ "schema_version": "1", "path": "/path/to/MIST_v1.2_vvcrit0.4_LSST" }),
-        "data.fetch" => json!({ "schema_version": "1", "photometric_system": "LSST", "rotation": 0.4 }),
-        "data.verify" => json!({ "schema_version": "1", "dataset_id": "mist-v1.2-vvcrit0.4-LSST" }),
+        "data.import" => json!({ "schema_version": "1", "path": "/path/to/MIST_v2.5_Roman" }),
+        "data.fetch" => json!({ "schema_version": "1", "version": "2.5", "photometric_system": "Roman" }),
+        "data.verify" => json!({ "schema_version": "1", "dataset_id": "mist-v2.5-Roman" }),
         "filters.list" => json!({ "schema_version": "1", "systems": ["LSST"] }),
         "filters.inspect" => json!({ "schema_version": "1", "filters": ["LSST_g", "LSST_r", "LSST_i"] }),
         "filters.convert" => json!({ "schema_version": "1", "filter": "LSST_i", "from": "AB", "to": "Vega", "values": [20.0, 22.0] }),
@@ -125,7 +125,7 @@ pub fn example(id: &str) -> Value {
             "magnitude_system": "AB",
             "eep_column": "EEP"
         }),
-        "isochrone.mist" => json!({ "schema_version": "1", "log_age_yr": 10.0, "feh": -1.5, "photometric_systems": ["LSST"], "magnitude_system": "AB" }),
+        "isochrone.mist" => json!({ "schema_version": "1", "version": "2.5", "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.4, "photometric_systems": ["Roman"], "magnitude_system": "AB" }),
         "isochrone.inspect" => json!({ "schema_version": "1", "artifact_id": "sha256:..." }),
         "isochrone.integrated" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "imf": { "kind": "kroupa" }, "bands": ["LSST_g", "LSST_i"] }),
         "population.build" => json!({

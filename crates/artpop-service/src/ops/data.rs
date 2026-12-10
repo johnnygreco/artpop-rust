@@ -1,6 +1,7 @@
 //! Model datasets: explicit registration, verification, and download.
 //!
-//! A dataset is usable only after a manifest exists in
+//! Supports MIST v2.5 (default, alpha-enhanced; Dotter et al. 2026) and MIST v1.2
+//! (ArtPop 0.1.2 parity). A dataset is usable only after a manifest exists in
 //! `<data_dir>/manifests/<dataset_id>.json` (written by `data.import` or
 //! `data.fetch`). A directory without a manifest is never a cache hit.
 //! Files are re-hashed against the manifest whenever they are read.
@@ -8,20 +9,31 @@
 use crate::store::sha256_hex;
 use crate::{Ctx, OpOutput};
 use artpop_core::error::{Error, ErrorCode, Result};
-use artpop_core::mist;
+use artpop_core::mist::{self, MistVersion};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Canonical MIST v1.2 archive location (the historical waps.cfa.harvard.edu
-/// URL now redirects here; redirects are followed).
-pub const DEFAULT_MIST_BASE_URL: &str = "https://mist.science/data/tarballs_v1.2";
+/// Canonical MIST v2.5 archive directory (`<base>/<SYSTEM>.txz`).
+pub const DEFAULT_MIST_V2_5_BASE_URL: &str = "https://mist.science/data/tarballs_v2.5/isos";
+
+/// Canonical MIST v1.2 archive directory (`<base>/MIST_v1.2_vvcrit<rot>_<SYSTEM>.txz`).
+pub const DEFAULT_MIST_V1_2_BASE_URL: &str = "https://mist.science/data/tarballs_v1.2";
+
+/// Default archive base URL (MIST v2.5).
+pub const DEFAULT_MIST_BASE_URL: &str = DEFAULT_MIST_V2_5_BASE_URL;
 
 /// Archive digests observed with `data.fetch` (dataset, SHA-256, bytes, date).
 /// Used automatically when a request does not pin `expected_sha256`.
-pub const PINNED_ARCHIVES: &[(&str, &str, u64, &str)] = &[("mist-v1.2-vvcrit0.4-LSST", "3d80c4ded7b7f9677984d48ac3fa379b2e959f05029967cc24c332bcb410f4a1", 85_410_956, "2026-10-12")];
+pub const PINNED_ARCHIVES: &[(&str, &str, u64, &str)] = &[
+    ("mist-v1.2-vvcrit0.4-LSST", "3d80c4ded7b7f9677984d48ac3fa379b2e959f05029967cc24c332bcb410f4a1", 85_410_956, "2026-10-12"),
+];
+
+fn default_entry_rot() -> f64 {
+    0.4
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -29,6 +41,10 @@ pub struct FileEntry {
     pub bytes: u64,
     pub sha256: String,
     pub feh: f64,
+    #[serde(default)]
+    pub afe: f64,
+    #[serde(default = "default_entry_rot")]
+    pub rotation: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +55,10 @@ pub struct DatasetManifest {
     pub version: String,
     pub rotation: f64,
     pub alpha_enhancement: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotations: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alpha_enhancements: Vec<f64>,
     pub photometric_system: String,
     pub root: PathBuf,
     pub files: Vec<FileEntry>,
@@ -55,7 +75,14 @@ pub struct DatasetManifest {
 }
 
 pub fn dataset_id(rotation: f64, system: &str) -> String {
-    format!("mist-v1.2-vvcrit{rotation:.1}-{system}")
+    dataset_id_for(MistVersion::V1_2, rotation, system)
+}
+
+pub fn dataset_id_for(ver: MistVersion, rotation: f64, system: &str) -> String {
+    match ver {
+        MistVersion::V2_5 => format!("mist-v2.5-{system}"),
+        MistVersion::V1_2 => format!("mist-v1.2-vvcrit{rotation:.1}-{system}"),
+    }
 }
 
 fn data_dir(ctx: &Ctx, override_dir: &Option<String>, pointer: &str) -> Result<PathBuf> {
@@ -78,7 +105,18 @@ pub fn registered(ctx: &Ctx) -> Result<Vec<Value>> {
     if let Ok(rd) = std::fs::read_dir(dir.join("manifests")) {
         for e in rd.flatten() {
             if let Ok(m) = std::fs::read(e.path()).map_err(|_| ()).and_then(|b| serde_json::from_slice::<DatasetManifest>(&b).map_err(|_| ())) {
-                out.push(json!({ "dataset_id": m.dataset_id, "photometric_system": m.photometric_system, "rotation": m.rotation, "complete": m.complete, "files": m.files.len(), "root": m.root, "manifest_id": m.manifest_id }));
+                out.push(json!({
+                    "dataset_id": m.dataset_id,
+                    "version": m.version,
+                    "photometric_system": m.photometric_system,
+                    "rotation": m.rotation,
+                    "rotations": if m.rotations.is_empty() { vec![m.rotation] } else { m.rotations },
+                    "alpha_enhancements": if m.alpha_enhancements.is_empty() { vec![m.alpha_enhancement] } else { m.alpha_enhancements },
+                    "complete": m.complete,
+                    "files": m.files.len(),
+                    "root": m.root,
+                    "manifest_id": m.manifest_id,
+                }));
             }
         }
     }
@@ -87,17 +125,38 @@ pub fn registered(ctx: &Ctx) -> Result<Vec<Value>> {
 }
 
 pub fn load_manifest(ctx: &Ctx, data_dir_override: &Option<String>, rotation: f64, system: &str, pointer: &str) -> Result<DatasetManifest> {
-    let id = dataset_id(rotation, system);
+    load_manifest_for(ctx, data_dir_override, MistVersion::V1_2, rotation, system, pointer)
+}
+
+pub fn load_manifest_for(ctx: &Ctx, data_dir_override: &Option<String>, ver: MistVersion, rotation: f64, system: &str, pointer: &str) -> Result<DatasetManifest> {
+    let id = dataset_id_for(ver, rotation, system);
     let dir = data_dir(ctx, data_dir_override, pointer)?;
     let p = manifest_path(&dir, &id);
     let bytes = std::fs::read(&p).map_err(|_| {
+        let fetch_req = match ver {
+            MistVersion::V2_5 => json!({ "schema_version": "1", "version": "2.5", "photometric_system": system }),
+            MistVersion::V1_2 => json!({ "schema_version": "1", "version": "1.2", "photometric_system": system, "rotation": rotation }),
+        };
+        let mut details = json!({
+            "dataset_id": id,
+            "version": ver.as_str(),
+            "fetch_request": { "operation": "data.fetch", "request": fetch_req },
+            "import_request": { "operation": "data.import", "request": { "schema_version": "1", "path": format!("/path/to/{}", mist::grid_directory_for(ver, rotation, system)) } },
+        });
+        // If a MIST v2.5 dataset is missing but an existing MIST v1.2 grid for the same system
+        // is already registered, point the caller at `version: "1.2"` before suggesting a ~1 GB download.
+        if ver == MistVersion::V2_5
+            && let Some(v12_sys) = artpop_core::filters::catalog().canonical_system(system)
+        {
+            let v12_id = dataset_id_for(MistVersion::V1_2, rotation, v12_sys);
+            if manifest_path(&dir, &v12_id).is_file() {
+                details["existing_v1_2_dataset"] = json!(v12_id);
+                details["use_v1_2_hint"] = json!(format!("MIST v1.2 dataset '{v12_id}' is already registered; pass version=\"1.2\" to use it without downloading MIST v2.5."));
+            }
+        }
         Error::new(ErrorCode::DataMissing, format!("MIST dataset {id} is not registered in {}.", dir.display()))
             .at(pointer)
-            .with_details(json!({
-                "dataset_id": id,
-                "fetch_request": { "operation": "data.fetch", "request": { "schema_version": "1", "photometric_system": system, "rotation": rotation } },
-                "import_request": { "operation": "data.import", "request": { "schema_version": "1", "path": format!("/path/to/{}", mist::grid_directory(rotation, system)) } },
-            }))
+            .with_details(details)
     })?;
     serde_json::from_slice(&bytes).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Dataset manifest {} is malformed: {e}", p.display())))
 }
@@ -112,7 +171,8 @@ pub fn read_verified(m: &DatasetManifest, name: &str) -> Result<String> {
 /// that fails verification is ever returned.
 pub fn read_verified_parse<T: Send>(m: &DatasetManifest, name: &str, parse: impl FnOnce(&str) -> Result<T> + Send) -> Result<T> {
     let entry = m.files.iter().find(|f| f.name == name).ok_or_else(|| {
-        Error::new(ErrorCode::DataMissing, format!("{name} is not part of dataset {}.", m.dataset_id)).with_details(json!({ "available": m.files.iter().map(|f| &f.name).collect::<Vec<_>>() }))
+        Error::new(ErrorCode::DataMissing, format!("{name} is not part of dataset {}.", m.dataset_id))
+            .with_details(json!({ "available": m.files.iter().map(|f| &f.name).collect::<Vec<_>>() }))
     })?;
     let p = m.root.join(name);
     let bytes = std::fs::read(&p).map_err(|e| Error::new(ErrorCode::DataMissing, format!("Cannot read {}: {e}", p.display())))?;
@@ -130,55 +190,87 @@ pub fn read_verified_parse<T: Send>(m: &DatasetManifest, name: &str, parse: impl
     parsed
 }
 
-fn parse_dir_name(name: &str) -> Option<(f64, String)> {
+fn parse_v1_2_dir_name(name: &str) -> Option<(f64, String)> {
     let rest = name.strip_prefix("MIST_v1.2_vvcrit")?;
     let (rot, system) = rest.split_once('_')?;
     Some((rot.parse().ok()?, system.to_string()))
 }
 
-/// Scan a MIST grid directory and build (but do not write) its manifest.
-fn scan(root: &Path, registered_by: &str) -> Result<DatasetManifest> {
-    let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let (rotation, system) = parse_dir_name(name).ok_or_else(|| {
-        Error::invalid("/path", format!("'{name}' is not a MIST v1.2 grid directory (expected MIST_v1.2_vvcrit<rot>_<SYSTEM>)."))
-    })?;
-    let catalog = artpop_core::filters::catalog();
-    let system = catalog.canonical_system(&system).map(String::from).ok_or_else(|| Error::invalid("/path", format!("Unknown photometric system '{system}'.")).with_details(json!({ "available": catalog.systems })))?;
-    if !mist::ROTATIONS.contains(&rotation) {
-        return Err(Error::invalid("/path", "MIST rotation must be 0.0 or 0.4."));
+fn parse_v2_5_dir_name(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("MIST_v2.5_")?;
+    if rest.is_empty() { None } else { Some(rest.to_string()) }
+}
+
+fn header_matches_system(header_psys: &str, system: &str) -> bool {
+    let hp = header_psys.to_ascii_lowercase();
+    let sys = system.to_ascii_lowercase();
+    if hp.starts_with(&sys) || hp.contains(&sys) {
+        return true;
     }
-    let mut files = Vec::new();
-    let mut rd: Vec<_> = std::fs::read_dir(root).map_err(|e| Error::io(format!("Cannot list {}: {e}", root.display())))?.flatten().collect();
-    rd.sort_by_key(|e| e.file_name());
-    for e in rd {
-        let fname = e.file_name().to_string_lossy().to_string();
-        if !fname.ends_with(".iso.cmd") {
-            continue;
-        }
-        let bytes = std::fs::read(e.path()).map_err(|err| Error::io(format!("Cannot read {}: {err}", e.path().display())))?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| Error::new(ErrorCode::DataCorrupt, format!("{fname} is not UTF-8.")))?;
-        let h = mist::parse_header(text).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{fname}: {}", err.message)))?;
-        if (h.v_vcrit - rotation).abs() > 1e-6 || !h.photometric_system.starts_with(&system) && !h.photometric_system.to_lowercase().contains(&system.to_lowercase()) {
-            return Err(Error::new(ErrorCode::ModelAlignment, format!("{fname} header ({} v/vcrit={}) does not match the directory.", h.photometric_system, h.v_vcrit)));
-        }
-        files.push(FileEntry { name: fname, bytes: bytes.len() as u64, sha256: sha256_hex(&bytes), feh: h.feh });
+    // Common MIST header display labels that differ slightly from archive identifiers.
+    match system {
+        "HST_ACS_WFC" | "HST_ACSWF" => hp.contains("acs/wfc"),
+        "HST_ACS_HRC" | "HST_ACSHR" => hp.contains("acs/hrc"),
+        "HST_WFC3" => hp.contains("wfc3"),
+        "HST_WFPC2" => hp.contains("wfpc2"),
+        "UBVRIplus" => hp.contains("ubv") || hp.contains("2mass"),
+        "CFHTugriz" => hp.contains("cfht"),
+        "SDSSugriz" => hp.contains("sdss"),
+        "WashDDOuvby" => hp.contains("washington") || hp.contains("ddo51"),
+        "SPITZER" => hp.contains("spitzer") || hp.contains("irac"),
+        "SPLUS" => hp.contains("splus") || hp.contains("s-plus"),
+        "PanSTARRS" => hp.contains("panstarrs") || hp.contains("pan-starrs"),
+        "IPHAS" => hp.contains("iphas"),
+        "NIRISS" => hp.contains("niriss"),
+        _ => false,
     }
+}
+
+fn build_v2_5_manifest(root: &Path, system: String, mut files: Vec<FileEntry>, registered_by: &str) -> Result<DatasetManifest> {
     if files.is_empty() {
-        return Err(Error::new(ErrorCode::DataMissing, format!("{} contains no .iso.cmd files.", root.display())));
+        return Err(Error::new(ErrorCode::DataMissing, format!("{} contains no MIST v2.5 isochrone files.", root.display())));
     }
-    let missing: Vec<f64> = mist::feh_grid().into_iter().filter(|f| !files.iter().any(|e| e.name == mist::file_name(*f, rotation, &system))).collect();
-    let id = dataset_id(rotation, &system);
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut rotations: Vec<f64> = Vec::new();
+    let mut afes: Vec<f64> = Vec::new();
+    for f in &files {
+        if !rotations.iter().any(|&r| (r - f.rotation).abs() < 1e-6) {
+            rotations.push(f.rotation);
+        }
+        if !afes.iter().any(|&a| (a - f.afe).abs() < 1e-6) {
+            afes.push(f.afe);
+        }
+    }
+    rotations.sort_by(f64::total_cmp);
+    afes.sort_by(f64::total_cmp);
+
+    let feh_grid = mist::feh_grid_for(MistVersion::V2_5);
+    let mut missing_feh = Vec::new();
+    for &feh in &feh_grid {
+        let ok = rotations.iter().all(|&rot| {
+            afes.iter().all(|&afe| {
+                !mist::has_grid_point(MistVersion::V2_5, feh, afe)
+                    || files.iter().any(|e| (e.feh - feh).abs() < 1e-6 && (e.afe - afe).abs() < 1e-6 && (e.rotation - rot).abs() < 1e-6)
+            })
+        });
+        if !ok {
+            missing_feh.push(feh);
+        }
+    }
+    let id = dataset_id_for(MistVersion::V2_5, rotations[0], &system);
     let mut m = DatasetManifest {
         schema_version: "1".into(),
         dataset_id: id,
         provider: "MIST".into(),
-        version: "1.2".into(),
-        rotation,
-        alpha_enhancement: 0.0,
+        version: "2.5".into(),
+        rotation: rotations[0],
+        alpha_enhancement: if afes.iter().any(|&a| a.abs() < 1e-6) { 0.0 } else { afes[0] },
+        rotations,
+        alpha_enhancements: afes,
         photometric_system: system,
         root: root.to_path_buf(),
-        complete: missing.is_empty(),
-        missing_artpop_grid_feh: missing,
+        complete: missing_feh.is_empty(),
+        missing_artpop_grid_feh: missing_feh,
         files,
         registered_by: registered_by.into(),
         source_url: None,
@@ -188,6 +280,122 @@ fn scan(root: &Path, registered_by: &str) -> Result<DatasetManifest> {
     };
     m.manifest_id = content_id(&m);
     Ok(m)
+}
+
+/// Scan a MIST v2.5 (`MIST_v2.5_<SYSTEM>`) or v1.2 (`MIST_v1.2_vvcrit<rot>_<SYSTEM>`)
+/// directory in parallel and build (but do not write) its manifest.
+fn scan(root: &Path, registered_by: &str) -> Result<DatasetManifest> {
+    use rayon::prelude::*;
+    let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut entries: Vec<_> = std::fs::read_dir(root)
+        .map_err(|e| Error::io(format!("Cannot list {}: {e}", root.display())))?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    // 1. MIST v1.2 directory (`MIST_v1.2_vvcrit<rot>_<SYSTEM>`).
+    if let Some((rotation, raw_sys)) = parse_v1_2_dir_name(name) {
+        let catalog = artpop_core::filters::catalog();
+        let system = catalog
+            .canonical_system(&raw_sys)
+            .map(String::from)
+            .ok_or_else(|| Error::invalid("/path", format!("Unknown photometric system '{raw_sys}'.")).with_details(json!({ "available": catalog.systems })))?;
+        if !mist::ROTATIONS.contains(&rotation) {
+            return Err(Error::invalid("/path", "MIST rotation must be 0.0 or 0.4."));
+        }
+        let iso_paths: Vec<(String, PathBuf)> = entries
+            .into_iter()
+            .filter_map(|e| {
+                let fname = e.file_name().to_string_lossy().to_string();
+                fname.ends_with(".iso.cmd").then_some((fname, e.path()))
+            })
+            .collect();
+        if iso_paths.is_empty() {
+            return Err(Error::new(ErrorCode::DataMissing, format!("{} contains no .iso.cmd files.", root.display())));
+        }
+        let mut files: Vec<FileEntry> = iso_paths
+            .par_iter()
+            .map(|(fname, p)| -> Result<FileEntry> {
+                let bytes = std::fs::read(p).map_err(|err| Error::io(format!("Cannot read {}: {err}", p.display())))?;
+                let head = std::str::from_utf8(&bytes[..bytes.len().min(4096)]).map_err(|_| Error::new(ErrorCode::DataCorrupt, format!("{fname} is not UTF-8.")))?;
+                let h = mist::parse_header(head).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{fname}: {}", err.message)))?;
+                if (h.v_vcrit - rotation).abs() > 1e-6 || !header_matches_system(&h.photometric_system, &system) {
+                    return Err(Error::new(ErrorCode::ModelAlignment, format!("{fname} header ({} v/vcrit={}) does not match the directory.", h.photometric_system, h.v_vcrit)));
+                }
+                Ok(FileEntry { name: fname.clone(), bytes: bytes.len() as u64, sha256: sha256_hex(&bytes), feh: h.feh, afe: h.afe, rotation: h.v_vcrit })
+            })
+            .collect::<Result<_>>()?;
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        let missing: Vec<f64> = mist::feh_grid()
+            .into_iter()
+            .filter(|f| !files.iter().any(|e| e.name == mist::file_name(*f, rotation, &system)))
+            .collect();
+        let id = dataset_id_for(MistVersion::V1_2, rotation, &system);
+        let mut m = DatasetManifest {
+            schema_version: "1".into(),
+            dataset_id: id,
+            provider: "MIST".into(),
+            version: "1.2".into(),
+            rotation,
+            alpha_enhancement: 0.0,
+            rotations: vec![rotation],
+            alpha_enhancements: vec![0.0],
+            photometric_system: system,
+            root: root.to_path_buf(),
+            complete: missing.is_empty(),
+            missing_artpop_grid_feh: missing,
+            files,
+            registered_by: registered_by.into(),
+            source_url: None,
+            archive_sha256: None,
+            archive_bytes: None,
+            manifest_id: String::new(),
+        };
+        m.manifest_id = content_id(&m);
+        return Ok(m);
+    }
+
+    // 2. MIST v2.5 directory (`MIST_v2.5_<SYSTEM>` or any dir containing `feh_*_full.iso.<SYSTEM>` files).
+    let v25_paths: Vec<(String, PathBuf, String)> = entries
+        .into_iter()
+        .filter_map(|e| {
+            let fname = e.file_name().to_string_lossy().to_string();
+            let (_, _, _, sys) = mist::parse_v2_5_filename(&fname)?;
+            Some((fname, e.path(), sys))
+        })
+        .collect();
+    if v25_paths.is_empty() {
+        return Err(Error::invalid(
+            "/path",
+            format!("'{name}' is neither a MIST v2.5 directory (`MIST_v2.5_<SYSTEM>` with `feh_*_full.iso.<SYSTEM>` files) nor a MIST v1.2 directory (`MIST_v1.2_vvcrit<rot>_<SYSTEM>`)."),
+        ));
+    }
+    let inferred_sys = parse_v2_5_dir_name(name).unwrap_or_else(|| v25_paths[0].2.clone());
+    let system = mist::canonical_v2_5_system(&inferred_sys)
+        .map(String::from)
+        .ok_or_else(|| Error::invalid("/path", format!("Unknown MIST v2.5 photometric system '{inferred_sys}'.")).with_details(json!({ "available": mist::V2_5_SYSTEMS })))?;
+
+    let files: Vec<FileEntry> = v25_paths
+        .par_iter()
+        .map(|(fname, p, file_sys)| -> Result<FileEntry> {
+            let can_file_sys = mist::canonical_v2_5_system(file_sys).unwrap_or(file_sys.as_str());
+            if can_file_sys != system {
+                return Err(Error::new(ErrorCode::ModelAlignment, format!("{fname} belongs to '{can_file_sys}', expected '{system}'.")));
+            }
+            let bytes = std::fs::read(p).map_err(|err| Error::io(format!("Cannot read {}: {err}", p.display())))?;
+            let head = std::str::from_utf8(&bytes[..bytes.len().min(4096)]).map_err(|_| Error::new(ErrorCode::DataCorrupt, format!("{fname} is not UTF-8.")))?;
+            let h = mist::parse_header(head).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{fname}: {}", err.message)))?;
+            if !h.mist_version.starts_with("2.5") {
+                return Err(Error::new(ErrorCode::ModelAlignment, format!("{fname} header reports MIST version '{}', expected 2.5.", h.mist_version)));
+            }
+            if !header_matches_system(&h.photometric_system, &system) {
+                return Err(Error::new(ErrorCode::ModelAlignment, format!("{fname} header ({}) does not match system '{system}'.", h.photometric_system)));
+            }
+            Ok(FileEntry { name: fname.clone(), bytes: bytes.len() as u64, sha256: sha256_hex(&bytes), feh: h.feh, afe: h.afe, rotation: h.v_vcrit })
+        })
+        .collect::<Result<_>>()?;
+
+    build_v2_5_manifest(root, system, files, registered_by)
 }
 
 fn content_id(m: &DatasetManifest) -> String {
@@ -208,8 +416,11 @@ fn summary(m: &DatasetManifest) -> Value {
     json!({
         "dataset_id": m.dataset_id,
         "manifest_id": m.manifest_id,
+        "version": m.version,
         "photometric_system": m.photometric_system,
         "rotation": m.rotation,
+        "rotations": if m.rotations.is_empty() { vec![m.rotation] } else { m.rotations.clone() },
+        "alpha_enhancements": if m.alpha_enhancements.is_empty() { vec![m.alpha_enhancement] } else { m.alpha_enhancements.clone() },
         "root": m.root,
         "files": m.files.len(),
         "bytes": m.files.iter().map(|f| f.bytes).sum::<u64>(),
@@ -227,21 +438,64 @@ pub struct ListRequest {
 
 pub fn list(ctx: &Ctx, req: ListRequest) -> Result<OpOutput> {
     let mut sets = registered(ctx)?;
-    if let Some(s) = &req.photometric_system {
-        sets.retain(|d| d["photometric_system"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(s)));
-    }
     let catalog = artpop_core::filters::catalog();
+    let matches_filter = |sys: &str, q: &str| -> bool {
+        if sys.eq_ignore_ascii_case(q) {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (mist::canonical_v2_5_system(sys), mist::canonical_v2_5_system(q))
+            && a == b
+        {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (catalog.canonical_system(sys), catalog.canonical_system(q))
+            && a == b
+        {
+            return true;
+        }
+        false
+    };
+    if let Some(s) = &req.photometric_system {
+        sets.retain(|d| d["photometric_system"].as_str().is_some_and(|x| matches_filter(x, s)));
+    }
+    let mut remote: Vec<Value> = mist::V2_5_SYSTEMS
+        .iter()
+        .filter(|s| req.photometric_system.as_deref().is_none_or(|q| matches_filter(s, q)))
+        .map(|s| {
+            json!({
+                "dataset_id": dataset_id_for(MistVersion::V2_5, 0.4, s),
+                "version": "2.5",
+                "photometric_system": s,
+                "rotations": mist::ROTATIONS,
+                "alpha_enhancements": mist::afe_grid_for(MistVersion::V2_5),
+            })
+        })
+        .collect();
+    for s in &catalog.systems {
+        if req.photometric_system.as_deref().is_some_and(|q| !matches_filter(s, q)) {
+            continue;
+        }
+        for &r in &mist::ROTATIONS {
+            remote.push(json!({
+                "dataset_id": dataset_id_for(MistVersion::V1_2, r, s),
+                "version": "1.2",
+                "photometric_system": s,
+                "rotation": r,
+            }));
+        }
+    }
     Ok(OpOutput::new(json!({
         "data_dir": ctx.config().data_dir,
+        "default_mist_version": mist::DEFAULT_MIST_VERSION,
         "registered": sets,
-        "available_remote": catalog.systems.iter().flat_map(|s| mist::ROTATIONS.iter().map(move |r| json!({ "dataset_id": dataset_id(*r, s), "photometric_system": s, "rotation": r }))).collect::<Vec<_>>(),
+        "available_remote": remote,
     })))
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportRequest {
-    /// Existing `MIST_v1.2_vvcrit<rot>_<SYSTEM>` directory of `.iso.cmd` files.
+    /// Existing MIST v2.5 (`MIST_v2.5_<SYSTEM>`) or v1.2 (`MIST_v1.2_vvcrit<rot>_<SYSTEM>`) directory.
     pub path: String,
     /// Data directory receiving the manifest (default: service data dir).
     #[serde(default)]
@@ -256,7 +510,7 @@ pub fn import(ctx: &Ctx, req: ImportRequest) -> Result<OpOutput> {
     let dir = data_dir(ctx, &req.data_dir, "/data_dir")?;
     let m = scan(&root, "data.import")?;
     if !m.complete {
-        ctx.warn("INCOMPLETE_GRID", format!("Missing ArtPop grid metallicities: {:?}; isochrone.mist will fail for [Fe/H] needing them.", m.missing_artpop_grid_feh));
+        ctx.warn("INCOMPLETE_GRID", format!("Missing grid metallicities: {:?}; isochrone.mist will fail for [Fe/H] needing them.", m.missing_artpop_grid_feh));
     }
     let p = write_manifest(&dir, &m)?;
     ctx.note_data(m.manifest_id.clone());
@@ -294,12 +548,24 @@ pub fn verify(ctx: &Ctx, req: VerifyRequest) -> Result<OpOutput> {
     Ok(OpOutput::new(json!({ "dataset_id": m.dataset_id, "verified": missing.is_empty() && corrupt.is_empty(), "files_checked": m.files.len(), "missing": missing, "corrupt": corrupt })))
 }
 
+fn default_v25() -> String {
+    mist::DEFAULT_MIST_VERSION.into()
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FetchRequest {
     pub photometric_system: String,
-    #[serde(default = "rot")]
-    pub rotation: f64,
+    /// MIST grid version: `"2.5"` (default, alpha-enhanced; Dotter et al. 2026) or `"1.2"` (ArtPop 0.1.2 parity).
+    #[serde(default = "default_v25")]
+    pub version: String,
+    /// Rotation `v/v_crit` (`0.0` or `0.4`). For v2.5, omit to extract both rotations from the unified archive;
+    /// pass `0.4` or `0.0` to extract only that rotation (~50% smaller on disk). For v1.2, defaults to `0.4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<f64>,
+    /// Optional `[a/Fe]` subset to extract from a MIST v2.5 archive (e.g. `[0.0, 0.4]`; omit to extract all 5 values `-0.2..=+0.6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_enhancements: Option<Vec<f64>>,
     /// Pinned archive SHA-256; when absent the computed digest is recorded and a warning issued.
     #[serde(default)]
     pub expected_sha256: Option<String>,
@@ -308,40 +574,81 @@ pub struct FetchRequest {
     pub base_url: Option<String>,
     #[serde(default)]
     pub data_dir: Option<String>,
-    /// Maximum total extracted bytes (default 4 GiB).
+    /// Maximum total extracted bytes (default 32 GiB for v2.5, 4 GiB for v1.2).
     #[serde(default)]
     pub max_extracted_bytes: Option<u64>,
-}
-
-fn rot() -> f64 {
-    0.4
 }
 
 pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     if !ctx.config().allow_network {
         return Err(Error::new(ErrorCode::NetworkError, "Network access is disabled for this service (start without --offline to enable data.fetch)."));
     }
-    let catalog = artpop_core::filters::catalog();
-    let system = catalog.canonical_system(&req.photometric_system).ok_or_else(|| Error::invalid("/photometric_system", "Unknown photometric system.").with_details(json!({ "available": catalog.systems })))?.to_string();
-    if !mist::ROTATIONS.contains(&req.rotation) {
+    let ver = MistVersion::parse(&req.version, "/version")?;
+    let system = match ver {
+        MistVersion::V2_5 => mist::canonical_v2_5_system(&req.photometric_system)
+            .ok_or_else(|| Error::invalid("/photometric_system", format!("Unknown MIST v2.5 photometric system '{}'.", req.photometric_system)).with_details(json!({ "available": mist::V2_5_SYSTEMS })))?
+            .to_string(),
+        MistVersion::V1_2 => {
+            let catalog = artpop_core::filters::catalog();
+            catalog
+                .canonical_system(&req.photometric_system)
+                .ok_or_else(|| Error::invalid("/photometric_system", "Unknown photometric system.").with_details(json!({ "available": catalog.systems })))?
+                .to_string()
+        }
+    };
+    if let Some(r) = req.rotation
+        && !mist::ROTATIONS.contains(&r)
+    {
         return Err(Error::invalid("/rotation", "MIST rotation must be 0.0 or 0.4."));
     }
+    if let Some(ref afes) = req.alpha_enhancements {
+        if ver == MistVersion::V1_2 {
+            return Err(Error::invalid("/alpha_enhancements", "MIST v1.2 only provides [a/Fe] = 0.0; omit alpha_enhancements or use version \"2.5\"."));
+        }
+        let valid_afes = mist::afe_grid_for(MistVersion::V2_5);
+        if afes.is_empty() {
+            return Err(Error::invalid("/alpha_enhancements", "alpha_enhancements must not be empty when specified."));
+        }
+        for &a in afes {
+            if !valid_afes.iter().any(|&v| (v - a).abs() < 1e-6) {
+                return Err(Error::invalid("/alpha_enhancements", format!("Unsupported [a/Fe] = {a}; valid MIST v2.5 grid values are {valid_afes:?}.")));
+            }
+        }
+    }
+
+    let eff_rot = req.rotation.unwrap_or(0.4);
     let dir = data_dir(ctx, &req.data_dir, "/data_dir")?;
-    let id = dataset_id(req.rotation, &system);
+    let id = dataset_id_for(ver, eff_rot, &system);
     std::fs::create_dir_all(dir.join("locks")).map_err(|e| Error::io(e.to_string()))?;
     let lock = dir.join("locks").join(format!("{id}.lock"));
     let _guard = LockFile::acquire(&lock)?;
-    let base = req.base_url.clone().unwrap_or_else(|| DEFAULT_MIST_BASE_URL.to_string());
-    let url = format!("{}/MIST_v1.2_vvcrit{:.1}_{system}.txz", base.trim_end_matches('/'), req.rotation);
+
+    let (base, url) = match ver {
+        MistVersion::V2_5 => {
+            let base = req.base_url.clone().unwrap_or_else(|| DEFAULT_MIST_V2_5_BASE_URL.to_string());
+            let url = format!("{}/{system}.txz", base.trim_end_matches('/'));
+            (base, url)
+        }
+        MistVersion::V1_2 => {
+            let base = req.base_url.clone().unwrap_or_else(|| DEFAULT_MIST_V1_2_BASE_URL.to_string());
+            let url = format!("{}/MIST_v1.2_vvcrit{:.1}_{system}.txz", base.trim_end_matches('/'), eff_rot);
+            (base, url)
+        }
+    };
+    let _ = base;
+
     let staging = dir.join("staging").join(format!("{id}-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&staging).map_err(|e| Error::io(e.to_string()))?;
     let cleanup = Cleanup(staging.clone());
     let archive = staging.join("archive.txz");
-    let resp = ureq::get(&url).call().map_err(|e| Error::new(ErrorCode::NetworkError, format!("Download of {url} failed: {e}")).with_details(json!({ "url": url })))?;
+    let resp = ureq::get(&url)
+        .call()
+        .map_err(|e| Error::new(ErrorCode::NetworkError, format!("Download of {url} failed: {e}")).with_details(json!({ "url": url })))?;
     if resp.status() != 200 {
         return Err(Error::new(ErrorCode::NetworkError, format!("Download of {url} returned HTTP {}.", resp.status())));
     }
-    let mut reader = resp.into_body().into_with_config().limit(2 * 1024 * 1024 * 1024).reader();
+    // MIST v2.5 archives can reach ~2.6 GiB compressed (HST_WFC3.txz).
+    let mut reader = resp.into_body().into_with_config().limit(6 * 1024 * 1024 * 1024).reader();
     let mut file = std::fs::File::create(&archive).map_err(|e| Error::io(e.to_string()))?;
     let mut hasher_bytes = 0u64;
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
@@ -360,26 +667,66 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     let pinned = PINNED_ARCHIVES.iter().find(|p| p.0 == id).map(|p| p.1.to_string());
     match req.expected_sha256.clone().or(pinned) {
         Some(expected) if !expected.eq_ignore_ascii_case(&digest) => {
-            return Err(Error::new(ErrorCode::DataCorrupt, "Downloaded archive does not match its pinned SHA-256.").with_details(json!({ "expected": expected, "received": digest, "url": url })));
+            return Err(Error::new(ErrorCode::DataCorrupt, "Downloaded archive does not match its pinned SHA-256.")
+                .with_details(json!({ "expected": expected, "received": digest, "url": url })));
         }
         Some(_) => {}
         None => ctx.warn("UNPINNED_CHECKSUM", format!("No pinned digest exists for {id}; recorded archive digest {digest}. Pass expected_sha256 to verify.")),
     }
-    let limit = req.max_extracted_bytes.unwrap_or(4 * 1024 * 1024 * 1024);
-    let extract_root = staging.join("extract");
-    extract_txz(&archive, &extract_root, limit)?;
-    let grid_name = mist::grid_directory(req.rotation, &system);
-    let extracted = extract_root.join(&grid_name);
-    if !extracted.is_dir() {
-        return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive did not contain {grid_name}/.")));
-    }
+
+    let default_limit = match ver {
+        MistVersion::V2_5 => 32 * 1024 * 1024 * 1024,
+        MistVersion::V1_2 => 4 * 1024 * 1024 * 1024,
+    };
+    let limit = req.max_extracted_bytes.unwrap_or(default_limit);
+    let grid_name = mist::grid_directory_for(ver, eff_rot, &system);
     let final_dir = dir.join(&grid_name);
-    if final_dir.exists() {
-        let old = dir.join("staging").join(format!("{grid_name}-replaced-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::rename(&final_dir, &old).map_err(|e| Error::io(e.to_string()))?;
-    }
-    std::fs::rename(&extracted, &final_dir).map_err(|e| Error::io(e.to_string()))?;
-    let mut m = scan(&final_dir, "data.fetch")?;
+
+    let mut m = match ver {
+        MistVersion::V1_2 => {
+            let extract_root = staging.join("extract");
+            extract_txz_v1_2(&archive, &extract_root, limit)?;
+            let extracted = extract_root.join(&grid_name);
+            if !extracted.is_dir() {
+                return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive did not contain {grid_name}/.")));
+            }
+            swap_in_dir(&dir, &extracted, &final_dir, &grid_name)?;
+            scan(&final_dir, "data.fetch")?
+        }
+        MistVersion::V2_5 => {
+            // MIST v2.5 tarballs store files directly at root (`feh_*_full.iso.<SYSTEM>`).
+            // Stream-extract + SHA-256 hash + parse headers in one pass, and MERGE into any
+            // existing partial v2.5 subset so fetching additional rotations / [a/Fe] slices
+            // never wipes previously downloaded files or leaks replaced directories.
+            let extract_dir = staging.join(&grid_name);
+            std::fs::create_dir_all(&extract_dir).map_err(|e| Error::io(e.to_string()))?;
+            let new_entries = extract_txz_v2_5(&archive, &extract_dir, &system, req.rotation, req.alpha_enhancements.as_deref(), limit)?;
+            let merged_entries = if final_dir.is_dir() {
+                let mut by_name: std::collections::BTreeMap<String, FileEntry> = std::collections::BTreeMap::new();
+                if let Ok(existing_bytes) = std::fs::read(manifest_path(&dir, &id))
+                    && let Ok(existing_manifest) = serde_json::from_slice::<DatasetManifest>(&existing_bytes)
+                {
+                    for f in existing_manifest.files {
+                        if final_dir.join(&f.name).is_file() {
+                            by_name.insert(f.name.clone(), f);
+                        }
+                    }
+                }
+                for f in new_entries {
+                    let src = extract_dir.join(&f.name);
+                    let dst = final_dir.join(&f.name);
+                    std::fs::rename(&src, &dst).map_err(|e| Error::io(e.to_string()))?;
+                    by_name.insert(f.name.clone(), f);
+                }
+                by_name.into_values().collect()
+            } else {
+                swap_in_dir(&dir, &extract_dir, &final_dir, &grid_name)?;
+                new_entries
+            };
+            build_v2_5_manifest(&final_dir, system, merged_entries, "data.fetch")?
+        }
+    };
+
     m.source_url = Some(url.clone());
     m.archive_sha256 = Some(digest.clone());
     m.archive_bytes = Some(hasher_bytes);
@@ -394,8 +741,26 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     Ok(OpOutput::new(out))
 }
 
-/// Extract a `.tar.xz` with path, link, and size limits.
-fn extract_txz(archive: &Path, dest: &Path, max_bytes: u64) -> Result<()> {
+fn swap_in_dir(dir: &Path, extracted: &Path, final_dir: &Path, grid_name: &str) -> Result<()> {
+    let mut replaced: Option<PathBuf> = None;
+    if final_dir.exists() {
+        let old = dir.join("staging").join(format!("{grid_name}-replaced-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::rename(final_dir, &old).map_err(|e| Error::io(e.to_string()))?;
+        replaced = Some(old);
+    }
+    let res = std::fs::rename(extracted, final_dir).map_err(|e| Error::io(e.to_string()));
+    if let Some(old) = replaced {
+        if res.is_ok() {
+            let _ = std::fs::remove_dir_all(&old);
+        } else {
+            let _ = std::fs::rename(&old, final_dir);
+        }
+    }
+    res
+}
+
+/// Extract a MIST v1.2 `.tar.xz` with path, link, and size limits.
+fn extract_txz_v1_2(archive: &Path, dest: &Path, max_bytes: u64) -> Result<()> {
     let f = std::fs::File::open(archive).map_err(|e| Error::io(e.to_string()))?;
     let xz = lzma_rust2::XzReader::new(std::io::BufReader::new(f), true);
     let mut tar = tar::Archive::new(xz);
@@ -426,9 +791,94 @@ fn extract_txz(archive: &Path, dest: &Path, max_bytes: u64) -> Result<()> {
             let mut w = std::fs::File::create(&out).map_err(|e| Error::io(e.to_string()))?;
             std::io::copy(&mut entry, &mut w).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Extraction failed: {e}")))?;
         }
-        // Links and special files are skipped deliberately.
     }
     Ok(())
+}
+
+/// Stream-extract a MIST v2.5 `.txz` directly into `dest`, computing SHA-256 and
+/// validating headers in-flight (zero second disk read pass!) and honoring optional
+/// `rotation` / `alpha_enhancements` filters.
+fn extract_txz_v2_5(
+    archive: &Path,
+    dest: &Path,
+    expected_system: &str,
+    rot_filter: Option<f64>,
+    afe_filter: Option<&[f64]>,
+    max_bytes: u64,
+) -> Result<Vec<FileEntry>> {
+    let f = std::fs::File::open(archive).map_err(|e| Error::io(e.to_string()))?;
+    let xz = lzma_rust2::XzReader::new(std::io::BufReader::new(f), true);
+    let mut tar = tar::Archive::new(xz);
+    let mut total = 0u64;
+    let mut count = 0u64;
+    let mut out_entries = Vec::new();
+    let mut buf = vec![0u8; 1 << 20];
+    for entry in tar.entries().map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Archive is not a valid tar.xz: {e}")))? {
+        let mut entry = entry.map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Corrupt archive entry: {e}")))?;
+        let path = entry.path().map_err(|e| Error::new(ErrorCode::DataCorrupt, e.to_string()))?.to_path_buf();
+        if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive entry escapes the destination: {}", path.display())));
+        }
+        count += 1;
+        if count > 100_000 {
+            return Err(Error::new(ErrorCode::ResourceLimit, "Archive has too many entries."));
+        }
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()).map(String::from) else {
+            continue;
+        };
+        let Some((_feh, afe, rot, file_sys)) = mist::parse_v2_5_filename(&fname) else {
+            continue;
+        };
+        if let Some(rf) = rot_filter
+            && (rot - rf).abs() > 1e-6
+        {
+            continue;
+        }
+        if let Some(afes) = afe_filter
+            && !afes.iter().any(|&a| (a - afe).abs() < 1e-6)
+        {
+            continue;
+        }
+        let can_sys = mist::canonical_v2_5_system(&file_sys).unwrap_or(file_sys.as_str());
+        if can_sys != expected_system {
+            return Err(Error::new(ErrorCode::ModelAlignment, format!("Archive file {fname} belongs to '{can_sys}', expected '{expected_system}'.")));
+        }
+        let sz = entry.header().size().unwrap_or(0);
+        total += sz;
+        if total > max_bytes {
+            return Err(Error::new(ErrorCode::ResourceLimit, "Archive expands beyond max_extracted_bytes; pass rotation/alpha_enhancements to extract a subset or raise max_extracted_bytes.")
+                .with_details(json!({ "max_extracted_bytes": max_bytes })));
+        }
+        let out_path = dest.join(&fname);
+        let mut w = std::fs::File::create(&out_path).map_err(|e| Error::io(e.to_string()))?;
+        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+        let mut written = 0u64;
+        let mut head_buf = Vec::with_capacity(4096);
+        loop {
+            let n = entry.read(&mut buf).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Extraction failed for {fname}: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            if head_buf.len() < 4096 {
+                let take = (4096 - head_buf.len()).min(n);
+                head_buf.extend_from_slice(&buf[..take]);
+            }
+            sha2::Digest::update(&mut hasher, &buf[..n]);
+            std::io::Write::write_all(&mut w, &buf[..n]).map_err(|e| Error::io(e.to_string()))?;
+            written += n as u64;
+        }
+        let head = std::str::from_utf8(&head_buf).map_err(|_| Error::new(ErrorCode::DataCorrupt, format!("{fname} is not UTF-8.")))?;
+        let h = mist::parse_header(head).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{fname}: {}", err.message)))?;
+        let file_sha: String = sha2::Digest::finalize(hasher).iter().map(|b| format!("{b:02x}")).collect();
+        out_entries.push(FileEntry { name: fname, bytes: written, sha256: file_sha, feh: h.feh, afe: h.afe, rotation: h.v_vcrit });
+    }
+    if out_entries.is_empty() {
+        return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive contained no matching MIST v2.5 files for '{expected_system}'.")));
+    }
+    Ok(out_entries)
 }
 
 struct Cleanup(PathBuf);

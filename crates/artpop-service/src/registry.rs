@@ -134,7 +134,7 @@ fn build() -> Vec<OperationDef> {
         op!("data.list", data::ListRequest, data::list, QUERY, false, "light", "List registered model datasets (MIST) in the data directory and their verification state."),
         op!("data.import", data::ImportRequest, data::import, DATA, false, "moderate", "Register an existing local MIST grid directory: validate members, hash files, write a manifest."),
         op!("data.verify", data::VerifyRequest, data::verify, QUERY, false, "moderate", "Re-hash a registered dataset and report missing or corrupt members."),
-        op!("data.fetch", data::FetchRequest, data::fetch, NETWORK, false, "heavy", "Explicitly download a MIST v1.2 grid archive, verify it, extract it safely, and register it."),
+        op!("data.fetch", data::FetchRequest, data::fetch, NETWORK, false, "heavy", "Explicitly download a MIST v2.5 (default, 0.8-2.6 GB compressed / 4-24 GB extracted; use CLI or job.submit) or v1.2 (~75 MB) grid archive, verify it, extract it safely, and register it."),
         // Filters and IMF.
         op!("filters.list", filters::ListRequest, filters::list, QUERY, false, "light", "List photometric systems and filters with native magnitude systems and available conversions."),
         op!("filters.inspect", filters::InspectRequest, filters::inspect, QUERY, false, "light", "Filter properties (width, effective/pivot wavelength, throughput) from bundled metadata or curves."),
@@ -146,7 +146,7 @@ fn build() -> Vec<OperationDef> {
         op!("imf.build", imf::BuildRequest, imf::build, PRODUCE, true, "moderate", "Draw initial masses until a target total initial mass is reached (whole-batch or nearest-target)."),
         // Isochrones.
         op!("isochrone.import", isochrone::ImportRequest, isochrone::import, PRODUCE, false, "moderate", "Import an isochrone from CSV, PARSEC CMD output, a MIST .iso.cmd file, or inline columns."),
-        op!("isochrone.mist", isochrone::MistRequest, isochrone::mist, PRODUCE, false, "moderate", "Select a MIST v1.2 isochrone (nearest grid age, interpolated [Fe/H]) from local data in AB/Vega/ST."),
+        op!("isochrone.mist", isochrone::MistRequest, isochrone::mist, PRODUCE, false, "moderate", "Select a MIST v2.5 (default, alpha-enhanced) or v1.2 isochrone (nearest age, 1D/2D [Fe/H] & [a/Fe] interpolation) in AB/Vega/ST."),
         op!("isochrone.inspect", isochrone::InspectRequest, isochrone::inspect, QUERY, false, "light", "Summarize an isochrone or page through its columns."),
         op!("isochrone.interpolate", isochrone::InterpolateRequest, isochrone::interpolate, QUERY, false, "light", "Interpolate one isochrone column against another (SciPy interp1d kinds and bounds)."),
         op!("isochrone.invert", isochrone::InvertRequest, isochrone::invert, QUERY, false, "light", "All initial masses at which a band reaches a magnitude (no monotonicity assumption)."),

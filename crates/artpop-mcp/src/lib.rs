@@ -181,8 +181,8 @@ fn cached_prompts() -> Vec<Prompt> {
         .with_title("Analyze a stellar population"),
         Prompt::new(
             "setup_mist_data",
-            Some("Check registered MIST v1.2 isochrone grids and register a local grid or fetch a verified archive."),
-            Some(vec![PromptArgument::new("photometric_system").with_description("Photometric system, e.g. LSST, HSC, WFIRST, HST_WFC3, JWST (default: LSST).")]),
+            Some("Check registered MIST v2.5 (or v1.2) isochrone grids and register a local grid or fetch a verified archive."),
+            Some(vec![PromptArgument::new("photometric_system").with_description("Photometric system, e.g. Roman, LSST, HSC, HST_WFC3, JWST (default: LSST).")]),
         )
         .with_title("Set up MIST isochrone data"),
         Prompt::new(
@@ -241,15 +241,16 @@ fn render_prompt(name: &str, args: &serde_json::Map<String, Value>) -> Result<Ge
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("Guided stellar population photometry workflow"))
         }
         "setup_mist_data" => {
-            let sys = arg("photometric_system", "LSST");
+            let raw_sys = arg("photometric_system", "LSST");
+            let sys = artpop_core::mist::canonical_v2_5_system(&raw_sys).unwrap_or(&raw_sys);
             let text = format!(
-                "Set up verified MIST v1.2 isochrone data for photometric system `{sys}`:\n\
-                 1. Call `artpop_data_list` to see if `mist-v1.2-vvcrit0.4-{sys}` is already registered.\n\
-                 2. If you have a local MIST directory, register it offline with `artpop_data_import`.\n\
-                 3. Otherwise fetch and checksum-verify the archive explicitly with `artpop_data_fetch` (`photometric_system: \"{sys}\"`).\n\
+                "Set up verified MIST v2.5 (alpha-enhanced; Dotter et al. 2026) isochrone data for photometric system `{sys}`:\n\
+                 1. Call `artpop_data_list` to see if `mist-v2.5-{sys}` (or an existing v1.2 grid) is already registered.\n\
+                 2. If you have a local MIST v2.5 or v1.2 directory, register it offline with `artpop_data_import`.\n\
+                 3. Otherwise download explicitly via `artpop_data_fetch` (note: MIST v2.5 tarballs are 0.8–2.6 GB compressed and ~4–24 GB extracted; prefer running `artpop-rust data fetch --set photometric_system={sys}` from the CLI or via `artpop_job_submit` to avoid MCP timeouts. Optional `rotation: 0.4` / `alpha_enhancements: [0.0, 0.4]` reduce extracted disk size; re-fetching merges new slices cleanly. Or pass `version: \"1.2\"` for ~75 MB legacy ArtPop parity).\n\
                  4. Verify integrity anytime with `artpop_data_verify`."
             );
-            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("MIST v1.2 dataset setup workflow"))
+            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description("MIST v2.5 dataset setup workflow"))
         }
         "simulate_roman_cluster" => {
             let dist = arg("distance_kpc", "7.2");
@@ -257,7 +258,7 @@ fn render_prompt(name: &str, args: &serde_json::Map<String, Value>) -> Result<Ge
             let bands = arg("bands", "F062,F106,F184");
             let text = format!(
                 "Simulate a Roman Space Telescope WFI globular cluster ({mass} Msun at {dist} kpc in [{bands}]) with artpop-rust:\n\
-                 1. Fetch/load MIST v1.2 WFIRST/Roman isochrones (`artpop_data_fetch` with `photometric_system: \"WFIRST\"` or import an EHB-adjusted Roman AB CSV via `artpop_isochrone_import`).\n\
+                 1. Fetch/load MIST v2.5 native AB Roman isochrones (`artpop_data_fetch` with `photometric_system: \"Roman\"`, supporting `[a/Fe]` up to `+0.6` and all 8 WFI imaging filters `Roman_F062..Roman_F213`; or import an EHB-adjusted Roman AB CSV via `artpop_isochrone_import`).\n\
                  2. Import per-band NASA GSFC WFI PSFs (`artpop_psf_import` with `extname: \"DET_SAMP\"` or `\"OVERSAMP\"`) and optionally apply detector/drizzle blur via `artpop_psf_transform` (`target_fwhm_pixels` + `bin_factor`).\n\
                  3. Run `artpop_simulate_run` with `spatial_model: {{\"kind\": \"king\", \"core_radius\": {{\"value\": 0.56, \"unit\": \"arcmin\"}}, \"concentration\": 1.53}}` (optionally adding bright foreground stars via `source.inline_stars`), `pixel_scale_arcsec: 0.11`, `boundary: \"fill\"`, per-band empirical `observations[i].psf`, and Roman effective-area filters (`artpop_filters_import` with `transmission_kind: \"effective_area_m2\"`) with `execution: {{\"seed\": 42}}`.\n\
                  4. Render an HDR color image with `artpop_image_rgb` using `bands: [...]` and `preset: \"cluster\"` (warm amber hues `[240, 15]`, full-frame sky, PSF-matched chroma, Malin diffuse HDR, and OKLab saturation)."

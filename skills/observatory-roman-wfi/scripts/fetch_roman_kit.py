@@ -77,7 +77,7 @@ def main() -> None:
     ap.add_argument("--data-dir", default=None, help="artpop-rust MIST data directory (default: $ARTPOP_DATA_DIR or ~/.artpop-rust/data).")
     ap.add_argument("--artpop-bin", default="artpop-rust", help="Path to artpop-rust binary.")
     ap.add_argument("--sca", type=int, default=2, choices=[2, 9, 18], help="SCA in basic GSFC PSF pack (2=center, 9/18=corners).")
-    ap.add_argument("--fetch-mist", action="store_true", help="Also run `artpop-rust data fetch` for MIST v1.2 WFIRST.")
+    ap.add_argument("--fetch-mist", action="store_true", help="Also run `artpop-rust data fetch` for MIST v2.5 native AB Roman.")
     ap.add_argument("--skip-import", action="store_true", help="Download assets only; skip importing into artpop-rust.")
     args = ap.parse_args()
 
@@ -152,7 +152,7 @@ def main() -> None:
 
         if args.fetch_mist:
             os.makedirs(data_dir, exist_ok=True)
-            mist_res = run_artpop(args.artpop_bin, art_dir, ["--data-dir", data_dir, "data", "fetch", "--set", "photometric_system=WFIRST"])["result"]
+            mist_res = run_artpop(args.artpop_bin, art_dir, ["--data-dir", data_dir, "data", "fetch", "--set", "photometric_system=Roman", "--set", "rotation=0.4"])["result"]
             summary["mist_dataset_id"] = mist_res["dataset_id"]
             summary["data_dir"] = data_dir
 

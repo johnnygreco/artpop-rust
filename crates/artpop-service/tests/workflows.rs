@@ -39,7 +39,13 @@ fn offline_end_to_end_from_bundled_data_to_fits_and_png() {
 #[test]
 fn missing_mist_data_is_typed_and_recoverable() {
     let e = Env::new("missing");
-    let req = json!({ "log_age_yr": 9.0, "feh": 0.0, "photometric_systems": ["LSST"] });
+    // Default version is now 2.5; verify typed DATA_MISSING + v2.5 fetch_request.
+    let err25 = e.err("isochrone.mist", json!({ "log_age_yr": 9.0, "feh": 0.0, "photometric_systems": ["LSST"] }));
+    assert_eq!(err25["code"], "DATA_MISSING");
+    assert_eq!(err25["details"]["version"], "2.5");
+    assert_eq!(err25["details"]["fetch_request"]["operation"], "data.fetch");
+    // MIST v1.2 import, selection, and tamper detection still work when version="1.2".
+    let req = json!({ "version": "1.2", "log_age_yr": 9.0, "feh": 0.0, "photometric_systems": ["LSST"] });
     let err = e.err("isochrone.mist", req.clone());
     assert_eq!(err["code"], "DATA_MISSING");
     assert_eq!(err["details"]["fetch_request"]["operation"], "data.fetch");
@@ -51,12 +57,159 @@ fn missing_mist_data_is_typed_and_recoverable() {
     let ok = e.ok("isochrone.mist", req);
     assert_eq!(ok["result"]["rows"], 4);
     assert_eq!(ok["provenance"]["data_manifest_ids"].as_array().unwrap().len(), 1);
+    // After importing v1.2 LSST, a default (v2.5) `isochrone.mist` error surfaces the existing v1.2 dataset hint.
+    let v25_hint = e.err("isochrone.mist", json!({ "log_age_yr": 9.0, "feh": 0.0, "photometric_systems": ["LSST"] }));
+    assert_eq!(v25_hint["code"], "DATA_MISSING");
+    assert_eq!(v25_hint["details"]["existing_v1_2_dataset"], "mist-v1.2-vvcrit0.4-LSST");
     // Tampering is detected on read.
     let f = e.path(&format!("grid/{dir}/{}", artpop_core::mist::file_name(0.0, 0.4, "LSST")));
     std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("0.2511", "0.2512")).unwrap();
-    assert_eq!(e.err("isochrone.mist", json!({ "log_age_yr": 9.0, "feh": 0.0, "photometric_systems": ["LSST"] }))["code"], "DATA_CORRUPT");
+    assert_eq!(e.err("isochrone.mist", json!({ "version": "1.2", "log_age_yr": 9.0, "feh": 0.0, "photometric_systems": ["LSST"] }))["code"], "DATA_CORRUPT");
     let v = e.ok("data.verify", json!({ "dataset_id": "mist-v1.2-vvcrit0.4-LSST" }));
     assert_eq!(v["result"]["corrupt"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn mist_v2_5_roman_alpha_enhanced_and_2d_interpolation() {
+    let e = Env::new("mist-v25");
+    let synth_roman_v25 = |feh: f64, afe: f64, rot: f64| -> String {
+        let mut s = format!(
+            "# MIST version number  = 2.5\n\
+             # MESA revision number =    11701\n\
+             # photometric system   = Roman (AB)\n\
+             # ----\n\
+             #  Yinit        Zinit   [Fe/H]   [a/Fe]  v/vcrit\n\
+             # 0.2582  7.07035E-03  {feh:7.2}  {afe:7.2}  {rot:6.2}\n\
+             # ----\n\
+             # number of isochrones = 1\n\
+             # extinction:   Av, Rv =  0.000 0.000\n\
+             # ----\n\
+             # number of EEPs, cols = 3 16\n\
+             # 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n\
+             # EEP log10_isochrone_age_yr initial_mass star_mass log_Teff log_R log_g log_L [Fe/H]_init [Fe/H] Roman_F062 Roman_F106 Roman_F158 Roman_F184 Roman_F213 phase\n"
+        );
+        for (i, m) in [0.5, 0.8, 1.0].iter().enumerate() {
+            let base = 10.0 + feh * 2.0 + afe * 5.0 - *m;
+            s.push_str(&format!(
+                "{} 10.0 {m} {m} 3.7 0.0 4.5 0.0 {feh} {feh} {} {} {} {} {} 0\n",
+                200 + i,
+                base + 0.5,
+                base + 0.2,
+                base,
+                base - 0.1,
+                base - 0.2
+            ));
+        }
+        s
+    };
+    let dir = "MIST_v2.5_Roman";
+    for &feh in &[-1.75, -1.50] {
+        for &afe in &[0.2, 0.4] {
+            let fname = artpop_core::mist::file_name_for(artpop_core::mist::MistVersion::V2_5, feh, afe, 0.4, "Roman");
+            e.write(&format!("grid/{dir}/{fname}"), &synth_roman_v25(feh, afe, 0.4));
+        }
+    }
+    let imp = e.ok("data.import", json!({ "path": e.path(&format!("grid/{dir}")) }));
+    assert_eq!(imp["result"]["dataset_id"], "mist-v2.5-Roman");
+    assert_eq!(imp["result"]["version"], "2.5");
+    assert_eq!(imp["result"]["alpha_enhancements"], json!([0.2, 0.4]));
+
+    // 1. Exact on-grid alpha-enhanced Roman AB (defaults to version="2.5", includes F213, zero ROMAN_WFIRST_ALIAS warning).
+    let on = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.4, "photometric_systems": ["Roman"], "magnitude_system": "AB" }));
+    assert_eq!(on["result"]["magnitude_system"], "AB");
+    assert!(on["result"]["filters"].as_array().unwrap().contains(&json!("Roman_F213")));
+    assert!(!on["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "ROMAN_WFIRST_ALIAS"));
+
+    // 2. 2D bilinear interpolation at off-grid ([Fe/H] = -1.625, [a/Fe] = +0.3).
+    let interp = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.625, "alpha_enhancement": 0.3, "photometric_systems": ["Roman"], "magnitude_system": "AB" }));
+    let iso_id = id(&interp, "isochrone_artifact_id");
+    let q = e.ok("isochrone.inspect", json!({ "artifact_id": iso_id, "columns": ["Roman_F158"] }));
+    let got = q["result"]["page"]["rows"][0][0].as_f64().unwrap();
+    let want = 10.0 + (-1.625) * 2.0 + 0.3 * 5.0 - 0.5;
+    assert!((got - want).abs() < 1e-12, "2D bilinear interp got={got} want={want}");
+
+    // 3. Omitted Dotter et al. (2026) corner [Fe/H]=+0.50, [a/Fe]=+0.60 is cleanly rejected.
+    let bad = e.err("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": 0.5, "alpha_enhancement": 0.6, "photometric_systems": ["Roman"] }));
+    assert_eq!(bad["code"], "OUT_OF_DOMAIN");
+
+    // 4. Direct `isochrone.import` format=mist works on a single MIST v2.5 file.
+    let one_file = e.path(&format!(
+        "grid/{dir}/{}",
+        artpop_core::mist::file_name_for(artpop_core::mist::MistVersion::V2_5, -1.5, 0.4, 0.4, "Roman")
+    ));
+    let direct = e.ok("isochrone.import", json!({ "format": "mist", "path": one_file, "log_age_yr": 10.0 }));
+    assert_eq!(direct["result"]["magnitude_system"], "AB");
+    assert!(direct["result"]["filters"].as_array().unwrap().contains(&json!("Roman_F062")));
+
+    // 5. Partial v2.5 slice returns actionable DATA_MISSING with missing [a/Fe] + fetch_request.
+    let miss_slice = e.err("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.0, "photometric_systems": ["Roman"] }));
+    assert_eq!(miss_slice["code"], "DATA_MISSING");
+    assert_eq!(miss_slice["details"]["missing_alpha_enhancements"], json!([0.0]));
+
+    // 6. Roman_F* does NOT silently borrow 2018 WFIRST R062 Vega zero points on AB->Vega conversion.
+    let bad_vega = e.err("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.4, "photometric_systems": ["Roman"], "magnitude_system": "Vega" }));
+    assert_eq!(bad_vega["code"], "MISSING_ZEROPOINT");
+
+    // 7. Nested-parenthesis UBVRIplus `(Vega)` header, Sirius NIRISS `keep_native` label preservation,
+    //    and mixed native-system join (`Roman (AB)` + `UBVRIplus (Vega)` -> `"mixed"`).
+    let ubv_file = artpop_core::mist::file_name_for(artpop_core::mist::MistVersion::V2_5, -1.5, 0.4, 0.4, "UBVRIplus");
+    e.write(
+        &format!("grid/MIST_v2.5_UBVRIplus/{ubv_file}"),
+        "# MIST version number  = 2.5\n\
+         # MESA revision number =    11701\n\
+         # photometric system   = UBV(RI)c, 2MASS, Kepler, Hipparcos, Gaia (Vega)\n\
+         # ----\n\
+         #  Yinit        Zinit   [Fe/H]   [a/Fe]  v/vcrit\n\
+         # 0.2582  7.07035E-03    -1.50     0.40     0.40\n\
+         # ----\n\
+         # number of isochrones = 1\n\
+         # extinction:   Av, Rv =  0.000 0.000\n\
+         # ----\n\
+         # number of EEPs, cols = 3 13\n\
+         # 1 2 3 4 5 6 7 8 9 10 11 12 13\n\
+         # EEP log10_isochrone_age_yr initial_mass star_mass log_Teff log_R log_g log_L [Fe/H]_init [Fe/H] Bessell_V Gaia_G_EDR3 phase\n\
+         200 10.0 0.5 0.5 3.7 0.0 4.5 0.0 -1.5 -1.5 5.0 5.1 0\n\
+         201 10.0 0.8 0.8 3.7 0.0 4.5 0.0 -1.5 -1.5 4.0 4.1 0\n\
+         202 10.0 1.0 1.0 3.7 0.0 4.5 0.0 -1.5 -1.5 3.0 3.1 0\n",
+    );
+    e.ok("data.import", json!({ "path": e.path("grid/MIST_v2.5_UBVRIplus") }));
+    let ubv_ab = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.4, "photometric_systems": ["UBVRIplus"], "magnitude_system": "AB" }));
+    assert_eq!(ubv_ab["result"]["magnitude_system"], "AB");
+    let mixed = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.4, "photometric_systems": ["Roman", "UBVRIplus"], "magnitude_system": "native" }));
+    assert_eq!(mixed["result"]["magnitude_system"], "mixed");
+    assert!(mixed["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "MIXED_MAGNITUDE_SYSTEMS"));
+
+    let niriss_file = artpop_core::mist::file_name_for(artpop_core::mist::MistVersion::V2_5, -1.5, 0.4, 0.4, "NIRISS");
+    e.write(
+        &format!("grid/MIST_v2.5_NIRISS/{niriss_file}"),
+        "# MIST version number  = 2.5\n\
+         # MESA revision number =    11701\n\
+         # photometric system   = JWST NIRISS (Sirius)\n\
+         # ----\n\
+         #  Yinit        Zinit   [Fe/H]   [a/Fe]  v/vcrit\n\
+         # 0.2582  7.07035E-03    -1.50     0.40     0.40\n\
+         # ----\n\
+         # number of isochrones = 1\n\
+         # extinction:   Av, Rv =  0.000 0.000\n\
+         # ----\n\
+         # number of EEPs, cols = 3 12\n\
+         # 1 2 3 4 5 6 7 8 9 10 11 12\n\
+         # EEP log10_isochrone_age_yr initial_mass star_mass log_Teff log_R log_g log_L [Fe/H]_init [Fe/H] NIRISS_F090W phase\n\
+         200 10.0 0.5 0.5 3.7 0.0 4.5 0.0 -1.5 -1.5 5.0 0\n\
+         201 10.0 0.8 0.8 3.7 0.0 4.5 0.0 -1.5 -1.5 4.0 0\n\
+         202 10.0 1.0 1.0 3.7 0.0 4.5 0.0 -1.5 -1.5 3.0 0\n",
+    );
+    e.ok("data.import", json!({ "path": e.path("grid/MIST_v2.5_NIRISS") }));
+    let niriss_err = e.err("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.4, "photometric_systems": ["NIRISS"], "magnitude_system": "AB" }));
+    assert_eq!(niriss_err["code"], "MISSING_ZEROPOINT");
+    assert!(niriss_err["message"].as_str().unwrap().contains("Sirius"));
+    let niriss_keep = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.4, "photometric_systems": ["NIRISS"], "magnitude_system": "AB", "missing_zeropoint": "keep_native" }));
+    assert_eq!(niriss_keep["result"]["magnitude_system"], "Sirius");
+
+    // 8. `data.list` canonicalizes aliases (`WFIRST` -> matches `mist-v2.5-Roman` & filters `available_remote`).
+    let listed = e.ok("data.list", json!({ "photometric_system": "WFIRST" }));
+    assert!(listed["result"]["registered"].as_array().unwrap().iter().any(|d| d["dataset_id"] == "mist-v2.5-Roman"));
+    assert!(listed["result"]["available_remote"].as_array().unwrap().iter().all(|d| d["photometric_system"] == "Roman" || d["photometric_system"] == "WFIRST"));
 }
 
 #[test]

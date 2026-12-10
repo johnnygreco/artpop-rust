@@ -189,13 +189,13 @@ pub fn import(ctx: &Ctx, req: ImportRequest) -> Result<OpOutput> {
             store_isochrone(ctx, &iso, json!({ "rows_in_file": data[0].len() }))
         }
         IsoFormat::Mist => {
-            let path = req.path.as_ref().ok_or_else(|| Error::invalid("/path", "format mist requires path to an .iso.cmd file."))?;
+            let path = req.path.as_ref().ok_or_else(|| Error::invalid("/path", "format mist requires path to a MIST isochrone file (.iso.<SYSTEM> or .iso.cmd)."))?;
             let age = req.log_age_yr.ok_or_else(|| Error::invalid("/log_age_yr", "format mist requires log_age_yr."))?;
             let text = ctx.read_text(path, "/path")?;
             let (header, _ages, block) = mist::read_nearest_block(&text, age)?;
             let system_label = native_label(&header.photometric_system);
-            let filters: Vec<String> = block.columns.iter().filter(|c| catalog().get(c).is_some()).cloned().collect();
-            let iso = mist_block_to_isochrone(&block, &filters, system_label, json!({ "source": "mist_iso_cmd", "path": path, "header": header, "selected_log_age": block.log_age }))?;
+            let filters = mist::filter_columns(&block);
+            let iso = mist_block_to_isochrone(&block, &filters, system_label, json!({ "source": "mist_file", "path": path, "header": header, "selected_log_age": block.log_age }))?;
             store_isochrone(ctx, &iso, json!({ "selected_log_age": block.log_age, "header": header }))
         }
     }
@@ -206,8 +206,14 @@ fn clone_req(r: &ImportRequest) -> ImportRequest {
 }
 
 fn native_label(photometric_system: &str) -> String {
-    // e.g. "LSST (AB)" / "HST_WFC3 (Vega)"
-    photometric_system.split('(').nth(1).map(|s| s.trim_end_matches(')').trim().to_string()).unwrap_or_else(|| "native".into())
+    // Use the LAST parenthesized token so headers like
+    // `"UBV(RI)c, 2MASS, Kepler, Hipparcos, Gaia (Vega)"` extract `"Vega"` (not `"RI)c, ..."`).
+    photometric_system
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.split(')').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "native".into())
 }
 
 fn mist_block_to_isochrone(block: &mist::Block, filters: &[String], system: String, meta: Value) -> Result<Isochrone> {
@@ -246,8 +252,8 @@ pub enum MissingZeropoint {
     KeepNative,
 }
 
-fn v12() -> String {
-    "1.2".into()
+fn default_mist_ver() -> String {
+    mist::DEFAULT_MIST_VERSION.into()
 }
 fn rot04() -> f64 {
     0.4
@@ -259,11 +265,13 @@ fn ab() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MistRequest {
-    #[serde(default = "v12")]
+    /// MIST version: `"2.5"` (default, alpha-enhanced; Dotter et al. 2026) or `"1.2"` (ArtPop 0.1.2 parity).
+    #[serde(default = "default_mist_ver")]
     pub version: String,
     /// v/v_crit: 0.4 (default) or 0.0.
     #[serde(default = "rot04")]
     pub rotation: f64,
+    /// `[a/Fe]` enhancement: `-0.2..=+0.6` for MIST v2.5 (default `0.0`), `0.0` only for v1.2.
     #[serde(default)]
     pub alpha_enhancement: f64,
     pub log_age_yr: f64,
@@ -284,16 +292,24 @@ pub fn mist(ctx: &Ctx, req: MistRequest) -> Result<OpOutput> {
     store_isochrone(ctx, &iso, json!({ "grid_log_age_yr": age, "grid_age_index": index, "model": iso.metadata.clone() }))
 }
 
-/// Select (and if needed interpolate/join) a MIST isochrone from registered data.
+fn find_grid_exact(grid: &[f64], val: f64) -> Option<f64> {
+    grid.iter().copied().find(|&g| (g - val).abs() < 1e-9)
+}
+
+/// Select (and if needed 1D/2D interpolate/join) a MIST v2.5 or v1.2 isochrone from registered data.
 pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
-    if req.version != "1.2" {
-        return Err(Error::invalid("/version", "Only MIST v1.2 is supported (ArtPop parity).").with_details(json!({ "supported": ["1.2"] })));
-    }
-    if req.alpha_enhancement != 0.0 {
-        return Err(Error::invalid("/alpha_enhancement", "Only [a/Fe] = 0.0 grids are supported."));
-    }
+    let ver = mist::MistVersion::parse(&req.version, "/version")?;
     if !mist::ROTATIONS.contains(&req.rotation) {
         return Err(Error::invalid("/rotation", "Rotation must be 0.0 or 0.4."));
+    }
+    let afe_grid = mist::afe_grid_for(ver);
+    let (afe_lo_lim, afe_hi_lim) = (afe_grid[0], afe_grid[afe_grid.len() - 1]);
+    if !req.alpha_enhancement.is_finite() || req.alpha_enhancement < afe_lo_lim - 1e-9 || req.alpha_enhancement > afe_hi_lim + 1e-9 {
+        let msg = match ver {
+            mist::MistVersion::V1_2 => "MIST v1.2 only supports [a/Fe] = 0.0; use version \"2.5\" for alpha-enhanced grids [-0.2, +0.6].".to_string(),
+            mist::MistVersion::V2_5 => format!("[a/Fe] = {} is outside the MIST v2.5 grid [{afe_lo_lim}, {afe_hi_lim}].", req.alpha_enhancement),
+        };
+        return Err(Error::domain("/alpha_enhancement", msg).with_details(json!({ "grid": afe_grid })));
     }
     if req.photometric_systems.is_empty() {
         return Err(Error::invalid("/photometric_systems", "Give at least one photometric system."));
@@ -301,69 +317,219 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
     let target = if req.magnitude_system.eq_ignore_ascii_case("native") { None } else { Some(MagSystem::parse(&req.magnitude_system, "/magnitude_system")?) };
     let age_index = mist::age_index(req.log_age_yr)?;
     let nominal_age = mist::nominal_age(age_index);
-    let grid = mist::feh_grid();
-    let (lo, hi) = (grid[0], grid[grid.len() - 1]);
-    if !(req.feh >= lo && req.feh <= hi) {
-        return Err(Error::domain("/feh", format!("[Fe/H] = {} is outside the supported grid [{lo}, {hi}].", req.feh)).with_details(json!({ "grid": grid })));
+    let feh_grid = mist::feh_grid_for(ver);
+    let (lo, hi) = (feh_grid[0], feh_grid[feh_grid.len() - 1]);
+    if !req.feh.is_finite() || req.feh < lo - 1e-9 || req.feh > hi + 1e-9 {
+        return Err(Error::domain("/feh", format!("[Fe/H] = {} is outside the MIST v{} grid [{lo}, {hi}].", req.feh, ver.as_str())).with_details(json!({ "grid": feh_grid })));
     }
+
+    // Determine exact or bracketed [Fe/H] and [a/Fe] grid coordinates and verify every needed corner exists.
+    let feh_exact = find_grid_exact(&feh_grid, req.feh);
+    let afe_exact = find_grid_exact(&afe_grid, req.alpha_enhancement);
+    let feh_bracket = match feh_exact {
+        Some(f) => (f, f),
+        None => {
+            let i = feh_grid.partition_point(|g| *g < req.feh);
+            (feh_grid[i - 1], feh_grid[i])
+        }
+    };
+    let afe_bracket = match afe_exact {
+        Some(a) => (a, a),
+        None => {
+            let i = afe_grid.partition_point(|g| *g < req.alpha_enhancement);
+            (afe_grid[i - 1], afe_grid[i])
+        }
+    };
+    for f in [feh_bracket.0, feh_bracket.1] {
+        for a in [afe_bracket.0, afe_bracket.1] {
+            if !mist::has_grid_point(ver, f, a) {
+                return Err(Error::domain(
+                    "/alpha_enhancement",
+                    "MIST v2.5 omits [Fe/H] = +0.50, [a/Fe] = +0.60 (Z > 0.1; Dotter et al. 2026).",
+                )
+                .with_details(json!({ "feh": req.feh, "alpha_enhancement": req.alpha_enhancement, "omitted_corner": [0.5, 0.6] })));
+            }
+        }
+    }
+
     let cat = catalog();
     let mut combined: Option<Isochrone> = None;
     let mut provenance = Vec::new();
     let mut zp_notes = Vec::new();
     for (si, sys) in req.photometric_systems.iter().enumerate() {
         let p = format!("/photometric_systems/{si}");
-        let system = cat.canonical_system(sys).ok_or_else(|| Error::invalid(&p, format!("Unknown photometric system '{sys}'.")).with_details(json!({ "available": cat.systems })))?.to_string();
-        if sys.to_ascii_lowercase().starts_with("roman") {
-            ctx.warn("ROMAN_WFIRST_ALIAS", "Mapped 'Roman' to MIST v1.2 'WFIRST' (May 2018 preliminary 7-band set: R062, Z087, Y106, J129, W146, H158, F184; excludes F213).");
-        }
-        let manifest = data::load_manifest(ctx, &req.data_dir, req.rotation, &system, &p)?;
+        let system = match ver {
+            mist::MistVersion::V2_5 => mist::canonical_v2_5_system(sys)
+                .ok_or_else(|| Error::invalid(&p, format!("Unknown MIST v2.5 photometric system '{sys}'.")).with_details(json!({ "available": mist::V2_5_SYSTEMS })))?
+                .to_string(),
+            mist::MistVersion::V1_2 => {
+                let s = cat
+                    .canonical_system(sys)
+                    .ok_or_else(|| Error::invalid(&p, format!("Unknown photometric system '{sys}'.")).with_details(json!({ "available": cat.systems })))?
+                    .to_string();
+                if sys.to_ascii_lowercase().starts_with("roman") {
+                    ctx.warn("ROMAN_WFIRST_ALIAS", "Mapped 'Roman' to MIST v1.2 'WFIRST' (May 2018 preliminary 7-band set; pass version \"2.5\" for native AB Roman F062..F213).");
+                }
+                s
+            }
+        };
+        let manifest = data::load_manifest_for(ctx, &req.data_dir, ver, req.rotation, &system, &p)?;
         ctx.note_data(manifest.manifest_id.clone());
-        let read_block = |feh: f64| -> Result<(mist::Header, mist::Block)> {
-            let (h, _ages, b) = data::read_verified_parse(&manifest, &mist::file_name(feh, req.rotation, &system), |text| mist::read_nearest_block(text, nominal_age))?;
-            if (h.v_vcrit - req.rotation).abs() > 1e-9 {
+
+        // For partially fetched v2.5 subsets, fail upfront with an actionable merging `data.fetch` hint
+        // instead of dumping dozens of filenames.
+        if ver == mist::MistVersion::V2_5 {
+            let have_rot = if manifest.rotations.is_empty() {
+                (manifest.rotation - req.rotation).abs() < 1e-6
+            } else {
+                manifest.rotations.iter().any(|&r| (r - req.rotation).abs() < 1e-6)
+            };
+            let needed_afes: Vec<f64> = if (afe_bracket.0 - afe_bracket.1).abs() < 1e-9 {
+                vec![afe_bracket.0]
+            } else {
+                vec![afe_bracket.0, afe_bracket.1]
+            };
+            let missing_afes: Vec<f64> = needed_afes
+                .iter()
+                .copied()
+                .filter(|&a| !manifest.alpha_enhancements.iter().any(|&have| (have - a).abs() < 1e-6))
+                .collect();
+            if !have_rot || !missing_afes.is_empty() {
+                let mut fetch_req = json!({
+                    "schema_version": "1",
+                    "version": "2.5",
+                    "photometric_system": system,
+                    "rotation": req.rotation,
+                });
+                if !missing_afes.is_empty() {
+                    fetch_req["alpha_enhancements"] = json!(missing_afes);
+                }
+                return Err(Error::new(
+                    ErrorCode::DataMissing,
+                    format!(
+                        "Dataset {} is missing required MIST v2.5 slice (rotation={}, missing [a/Fe]={:?}). Re-run data.fetch to merge the missing files into the existing dataset.",
+                        manifest.dataset_id, req.rotation, missing_afes
+                    ),
+                )
+                .at(&p)
+                .with_details(json!({
+                    "dataset_id": manifest.dataset_id,
+                    "available_rotations": manifest.rotations,
+                    "available_alpha_enhancements": manifest.alpha_enhancements,
+                    "missing_alpha_enhancements": missing_afes,
+                    "fetch_request": { "operation": "data.fetch", "request": fetch_req },
+                })));
+            }
+        }
+        let read_block = |feh: f64, afe: f64| -> Result<(mist::Header, mist::Block)> {
+            let fname = mist::file_name_for(ver, feh, afe, req.rotation, &system);
+            let (h, _ages, b) = data::read_verified_parse(&manifest, &fname, |text| mist::read_nearest_block(text, nominal_age))?;
+            if (h.v_vcrit - req.rotation).abs() > 1e-6 {
                 return Err(Error::new(ErrorCode::ModelAlignment, "MIST file rotation differs from the request."));
             }
             Ok((h, b))
         };
-        let (block, interp) = if grid.contains(&req.feh) {
-            let (_, b) = read_block(req.feh)?;
-            (b, Value::Null)
-        } else {
-            let i = grid.partition_point(|g| *g < req.feh);
-            let (flo, fhi) = (grid[i - 1], grid[i]);
-            let (_, b0) = read_block(flo)?;
-            let (_, b1) = read_block(fhi)?;
-            let (b, info) = mist::interpolate_feh(&b0, &b1, flo, fhi, req.feh)?;
-            if info.eep_mismatched_rows > 0 {
-                ctx.warn("EEP_MISALIGNED", format!("{} rows have different EEPs at [Fe/H] {flo} and {fhi}; rows were interpolated by position as in ArtPop 0.1.2.", info.eep_mismatched_rows));
+        let read_at_afe = |afe: f64| -> Result<(mist::Header, mist::Block, Value)> {
+            if let Some(f) = feh_exact {
+                let (h, b) = read_block(f, afe)?;
+                Ok((h, b, Value::Null))
+            } else {
+                let (flo, fhi) = feh_bracket;
+                let (h0, b0) = read_block(flo, afe)?;
+                let (_, b1) = read_block(fhi, afe)?;
+                let (b, info) = mist::interpolate_feh(&b0, &b1, flo, fhi, req.feh)?;
+                if info.eep_mismatched_rows > 0 {
+                    ctx.warn("EEP_MISALIGNED", format!("{} rows have different EEPs at [Fe/H] {flo} and {fhi}; rows were interpolated by position.", info.eep_mismatched_rows));
+                }
+                if info.extrapolated_tail_rows > 0 {
+                    ctx.warn("EXTRAPOLATED_TAIL", format!("{} rows of the shorter table were extended with the longer table's tail increments.", info.extrapolated_tail_rows));
+                }
+                Ok((h0, b, serde_json::to_value(info).unwrap()))
             }
-            if info.extrapolated_tail_rows > 0 {
-                ctx.warn("EXTRAPOLATED_TAIL", format!("{} rows of the shorter table were extended with the longer table's tail increments.", info.extrapolated_tail_rows));
-            }
-            (b, serde_json::to_value(info).unwrap())
         };
-        let filters: Vec<String> = cat.system_filters(&system).unwrap().iter().map(|f| f.name.clone()).collect();
+
+        let (header, block, feh_interp, afe_interp) = if let Some(a) = afe_exact {
+            let (h, b, fi) = read_at_afe(a)?;
+            (h, b, fi, Value::Null)
+        } else {
+            let (alo, ahi) = afe_bracket;
+            let (h0, b0, fi0) = read_at_afe(alo)?;
+            let (_, b1, fi1) = read_at_afe(ahi)?;
+            let (b, ainfo) = mist::interpolate_feh(&b0, &b1, alo, ahi, req.alpha_enhancement)?;
+            if ainfo.eep_mismatched_rows > 0 {
+                ctx.warn("EEP_MISALIGNED", format!("{} rows have different EEPs at [a/Fe] {alo} and {ahi}; rows were interpolated by position.", ainfo.eep_mismatched_rows));
+            }
+            if ainfo.extrapolated_tail_rows > 0 {
+                ctx.warn("EXTRAPOLATED_TAIL", format!("{} rows of the shorter table were extended across [a/Fe] interpolation.", ainfo.extrapolated_tail_rows));
+            }
+            (h0, b, json!({ "afe_low": fi0, "afe_high": fi1 }), serde_json::to_value(ainfo).unwrap())
+        };
+
+        let filters: Vec<String> = match ver {
+            mist::MistVersion::V1_2 => cat.system_filters(&system).unwrap().iter().map(|f| f.name.clone()).collect(),
+            mist::MistVersion::V2_5 => mist::filter_columns(&block),
+        };
+        let header_native_str = native_label(&header.photometric_system);
+        let header_native = MagSystem::parse(&header_native_str, &p).ok();
         let mut iso = mist_block_to_isochrone(&block, &filters, String::new(), Value::Null)?;
         // Magnitude system conversion per filter.
-        let mut system_label = String::from("native");
+        let mut system_label = header_native_str.clone();
+        let mut converted_count = 0usize;
+        let mut kept_native_count = 0usize;
         if let Some(t) = target {
-            system_label = t.name().to_string();
             for (fi, f) in iso.filters.clone().iter().enumerate() {
-                match cat.native_system(f).and_then(|native| cat.offset(f, native, t)) {
+                // Trust the MIST file's own header magnitude system first (e.g. v2.5 `Roman (AB)` is natively AB,
+                // `NIRISS` is natively `Sirius`, whereas v1.2 `WFIRST` was natively `Vega`).
+                if header_native == Some(t) {
+                    converted_count += 1;
+                    continue;
+                }
+                let res = if let Some(nat) = header_native {
+                    cat.offset(f, nat, t)
+                } else if header_native_str != "native" {
+                    Err(Error::new(
+                        ErrorCode::MissingZeropoint,
+                        format!(
+                            "Filter '{f}' is natively in the '{header_native_str}' magnitude system; no automatic conversion to {} is bundled (request magnitude_system: \"native\" to use native magnitudes).",
+                            t.name()
+                        ),
+                    ))
+                } else {
+                    cat.native_system(f).and_then(|nat| cat.offset(f, nat, t))
+                };
+                match res {
                     Ok(off) => {
                         for v in &mut iso.mags[fi] {
                             *v += off;
                         }
+                        converted_count += 1;
                     }
                     Err(e) => match req.missing_zeropoint {
                         MissingZeropoint::Error => return Err(e.at(&p)),
-                        MissingZeropoint::KeepNative => zp_notes.push(f.clone()),
+                        MissingZeropoint::KeepNative => {
+                            kept_native_count += 1;
+                            zp_notes.push(f.clone());
+                        }
                     },
                 }
             }
+            system_label = if kept_native_count == 0 {
+                t.name().to_string()
+            } else if converted_count == 0 {
+                header_native_str.clone()
+            } else {
+                "mixed".into()
+            };
         }
         iso.magnitude_system = system_label;
-        provenance.push(json!({ "photometric_system": system, "dataset_id": manifest.dataset_id, "manifest_id": manifest.manifest_id, "block_log_age": block.log_age, "feh_interpolation": interp }));
+        provenance.push(json!({
+            "photometric_system": system,
+            "dataset_id": manifest.dataset_id,
+            "manifest_id": manifest.manifest_id,
+            "block_log_age": block.log_age,
+            "feh_interpolation": feh_interp,
+            "afe_interpolation": afe_interp,
+        }));
         combined = Some(match combined {
             None => iso,
             Some(mut base) => {
@@ -373,6 +539,16 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
                     && base.eep.as_ref().zip(iso.eep.as_ref()).is_none_or(|(a, b)| a == b);
                 if !same {
                     return Err(Error::new(ErrorCode::ModelAlignment, format!("MIST tables for {} and {} do not share identical EEPs/initial masses.", req.photometric_systems[0], system)).at(&p));
+                }
+                if !base.magnitude_system.eq_ignore_ascii_case(&iso.magnitude_system) {
+                    ctx.warn(
+                        "MIXED_MAGNITUDE_SYSTEMS",
+                        format!(
+                            "Joined systems have different magnitude systems ('{}' vs '{}'); labeling combined isochrone as 'mixed'.",
+                            base.magnitude_system, iso.magnitude_system
+                        ),
+                    );
+                    base.magnitude_system = "mixed".into();
                 }
                 for (f, m) in iso.filters.into_iter().zip(iso.mags) {
                     if base.filters.contains(&f) {
@@ -391,9 +567,9 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
     let mut iso = combined.unwrap();
     iso.metadata = json!({
         "source": "mist",
-        "version": "1.2",
+        "version": ver.as_str(),
         "rotation": req.rotation,
-        "alpha_enhancement": 0.0,
+        "alpha_enhancement": req.alpha_enhancement,
         "requested_log_age_yr": req.log_age_yr,
         "grid_age_index": age_index,
         "grid_log_age_yr": nominal_age,

@@ -9,7 +9,7 @@ Use this skill whenever simulating Nancy Grace Roman Space Telescope Wide Field 
 
 ## 1. Quick Fetch & Import (Zero Dependencies)
 
-Run the bundled stdlib script (`scripts/fetch_roman_kit.py`, located alongside this `SKILL.md`) to download verified NASA GSFC PSFs, NASA Technical Information v1.6 effective areas & zero points, and optionally MIST v1.2 WFIRST/Roman isochrones. By default it writes into `~/.artpop-rust/{artifacts,data}`, matching `artpop-rust mcp serve` and CLI defaults (override with `--artifact-dir` / `--data-dir` if customized):
+Run the bundled stdlib script (`scripts/fetch_roman_kit.py`, located alongside this `SKILL.md`) to download verified NASA GSFC PSFs, NASA Technical Information v1.6 effective areas & zero points, and optionally MIST v2.5 native AB Roman isochrones. By default it writes into `~/.artpop-rust/{artifacts,data}`, matching `artpop-rust mcp serve` and CLI defaults (override with `--artifact-dir` / `--data-dir` if customized):
 
 ```bash
 python3 <skill-dir>/scripts/fetch_roman_kit.py \
@@ -44,9 +44,11 @@ In real drizzled Roman WFI coadds (e.g. Program 1055 M13 L3 coadds), `0.11"` pix
 - Import `Roman_effarea_v8_SCA02_20240301.ecsv` curves with `filters.import` (`transmission_kind: "effective_area_m2"`, `wavelength_unit: "um"`) and pass `instrument: {"kind": "filter_curves", "catalog": {"artifact_id": ...}}`, **or** pass `instrument: {"kind": "instrumental", "zero_points": ...}` directly from [`reference/roman_wfi_parameters.json`](reference/roman_wfi_parameters.json). Both match `synphot` to `0.0000 mag`.
 - Avoid `InstrumentSpec::Physical` with a single scalar `efficiency` across bands: Roman's peak effective area varies from `2.07 m²` (`F062`) to `2.70 m²` (`F146`).
 
-### C. MIST v1.2 `WFIRST` & Filter Naming
-- `artpop-rust` maps `"Roman"` → `"WFIRST"` for MIST v1.2 and automatically resolves `R062..F184` / `F062..F184` to the bundled `WFIRST_*` Vega→AB zero points.
-- MIST v1.2 covers 7 bands (`R062/F062`, `Z087/F087`, `Y106/F106`, `J129/F129`, `W146/F146`, `H158/F158`, `F184`) and does **not** include `F213` (use PARSEC CMD 3.9 via `isochrone.import --set format=parsec` when `F213` is required).
+### C. MIST v2.5 Native `Roman` (Default) & Filter Naming
+- MIST v2.5 (default) ships native AB **Roman** isochrones (`photometric_system: "Roman"`) covering **all 8 WFI imaging filters** (`Roman_F062`, `Roman_F087`, `Roman_F106`, `Roman_F129`, `Roman_F146`, `Roman_F158`, `Roman_F184`, `Roman_F213`, plus `Roman_Grism`/`Roman_Prism`) and self-consistent α-enhanced models (`alpha_enhancement: -0.2..+0.6`, e.g. `+0.4` for metal-poor globular clusters like M13).
+- Note on download size: `Roman.txz` is ~956 MB compressed (~8.5 GB extracted for both rotations × 5 `[a/Fe]` values; `rotation: 0.4` / `alpha_enhancements: [0.0, 0.4]` cut extracted disk space while still downloading the full tarball — run `artpop-rust data fetch` via CLI or `job.submit` rather than a synchronous MCP call).
+- `artpop-rust` resolves short names (`F062..F213`), MIST v2.5 (`Roman_F062..Roman_F213`), and legacy MIST v1.2 WFIRST (`R062..F184`) aliases transparently.
+- Pass `version: "1.2"` to `data.fetch` / `isochrone.mist` if you want the smaller (~80 MB) legacy MIST v1.2 `WFIRST` 7-band grid.
 
 ### D. `MJy/sr` Coadd Units
 Set `output_zpt` directly in `observe.artificial` / `simulate.run` so exported FITS planes are in `MJy/sr`:
