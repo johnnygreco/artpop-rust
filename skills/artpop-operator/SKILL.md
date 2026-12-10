@@ -38,13 +38,14 @@ description: Operate artpop-rust to simulate astronomical images and stellar pop
    - Set `render.output_zpt` to match physical surface-brightness units when needed (e.g. `25.27` for `MJy/sr` at `0.11"/px`, `22.26` for `MJy/sr` at `0.44"/px`).
    - Pass `outputs.rgb` (`{"filename": "out.png", "preset": "galaxy"|"cluster", "max_size": 1400}`) with `outputs.retain: []` to emit a clean auto-stretched shareable PNG directly without writing FITS files; add `outputs.export_formats: ["fits"]` and `outputs.fits_planes: ["image"]` only when FITS files are requested.
 2. **Multi-source sky scenes (cluster + background galaxies + bright foreground stars):**
-   - Build each component via `source.build` (`population` + `spatial_model`, `catalog` CSV, or `inline_stars` for a few bright foreground stars without temp CSVs).
+   - Build each component via `source.build` (`population` + `spatial_model`, `catalog` CSV, or `inline_stars` for a few bright foreground stars without temp CSVs). For large 50–200 component scenes (deep fields, galaxy groups), run independent `source.build` calls in parallel (e.g. 8 workers sharing `ARTPOP_ARTIFACT_DIR` and `ARTPOP_DATA_DIR`) before calling `source.compose` — a 195-galaxy field builds in ~10 s.
    - Combine same-geometry sources with `source.compose`, or observe specialized components separately (e.g. a bright foreground star with a large extended spider-spike PSF via `observe.ideal`) and add calibrated planes with `image.combine`.
 3. **Effective-area filter calibration:**
    Import observatory effective-area tables (in m²) via `filters.import` with `transmission_kind: "effective_area_m2"`, then reference that catalog in `instrument: {"kind": "filter_curves", "catalog": {"artifact_id": ...}}` — `artpop-rust` automatically computes and uses exact `synphot`-equivalent AB zero points.
 
 ## 4. Common Pitfalls
 
+- **Exact inline `population` JSON shapes:** Always use tagged objects for `imf` (`{"kind": "kroupa"}`, not `"kroupa"`), `normalization` (`{"kind": "current_mass", "value": 1e10}` or `{"kind": "count", "value": 50000}`), `mag_limit` (`{"magnitude": 30.5, "band": "LSST_r"}`), and an untagged per-band map or scalar for `extinction_mag` (`{"LSST_g": 0.42, "LSST_r": 0.30, "LSST_i": 0.23}` or `0.15`). Verify any unfamiliar request shape with `artpop-rust example <operation>`.
 - **`FilePolicy::Roots` in MCP:** If an import/export path is rejected, check the error's `details.allowed_roots` and restart `mcp serve` with `--allow-path <DIR>`.
 - **MIST datasets are never downloaded implicitly:** Check `data.list` first, then register a local copy (`data.import`) or download explicitly (`data.fetch`).
 - **Don't skip visual QA:** Always call `image.preview` or `image.rgb` after observing and inspect the returned image before exporting final deliverables.

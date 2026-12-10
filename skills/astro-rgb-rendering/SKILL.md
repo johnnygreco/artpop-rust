@@ -11,12 +11,14 @@ Presentation-grade astronomical composites follow **Rector et al. (2007, 2017)**
 
 1. **One hue per filter in log-wavelength (`bands` + `hue_range`):**
    - When rendering 3–7 bands (e.g., Roman WFI `F062 / F087 / F106 / F129 / F158 / F184`), pass `bands: [{ "image": ..., "bandpass": "F062" }, ...]` instead of collapsing filters into 3 averaged channels.
-   - `image.rgb` spaces hues by \(\log\lambda\) across `hue_range` (default `[240.0, 15.0]`, stopping at `15°` amber-orange rather than harsh `0°` brick-red) and normalizes RGB weights so equal flux across all bands renders exact neutral white.
-   - You can also set `hue_range: [240.0, 15.0]` on classic 3-band `{red, green, blue}` calls to warm up red giants.
-2. **True sky & noise-regularized LRGB chroma (`auto_sky`, `black_sigma`, `chroma_sigma`):**
+   - `image.rgb` spaces hues by \(\log\lambda\) across `hue_range` (`[218.0, 16.0]` STScI sapphire-to-amber in `cluster`, `galaxy`, and `wide_mosaic` presets — avoiding violet shift on hot blue stars and harsh `0°` brick-red on giants; raw `bands` mode without a preset defaults to `[240.0, 15.0]`) and normalizes RGB weights so equal flux across all bands renders exact neutral white.
+   - You can also set `hue_range: [218.0, 16.0]` on classic 3-band `{red, green, blue}` calls to warm up red giants while keeping blue stars clean sapphire.
+2. **True sky, noise realism & noise-regularized LRGB chroma (`auto_sky`, `minimum`, `black_sigma`, `chroma_sigma`):**
    - On raw FITS/mosaics or crowded cluster crops, set `auto_sky: true` to estimate sky from the **2nd percentile of 16×16 block means on the full uncropped image** (avoids over-subtracting unresolved cluster light, which turns faint stars blue).
-   - Set `black_sigma: 0.5` to anchor the black point just above the clipped sky noise (`black = black_sigma * sigma_L`).
-   - `chroma_sigma: 0.6`–`0.8` smooths only the color ratios with a `3σ_L` noise pedestal so empty sky fades smoothly to neutral black while luminance stays 100% sharp and inverse-variance weighted across all bands.
+   - **Choose the right black point for the scene:**
+     - **Crowded star clusters (`preset: "cluster"`):** `black_sigma: 0.5` anchors the black point slightly above sky noise for high star-to-sky contrast.
+     - **Deep galaxy fields & galaxy groups (preserving authentic telescope sky grain):** Because `image.rgb` clamps luminance at `0.0` *before* subtracting `black_offset = black_sigma * σ_L`, any positive `black_sigma` clips 30–65% of empty sky to flat `(0, 0, 0)`, making deep fields look airbrushed or CGI. To retain genuine `ArtImager` Poisson + sky + read noise, probe with `preset: "galaxy"` to read `diagnostics.sky_sigmas` (confirming `sky_levels ≈ 0`), compute inverse-variance \(\sigma_L = (\sum \sigma_k^{-2})^{-1/2}\), then re-render with **`auto_stretch: false`**, **`minimum: -0.45 * σ_L` to `-0.60 * σ_L`**, **`black_sigma: 0.0`**, **`stretch: 24–30 * σ_L`**, **`q: 8.5–10.0`**, **`chroma_sigma: 0.35–0.45`**, and **`neutral_shadows: 0.11–0.14`**. That shifts the 2-sided Gaussian sky noise above zero before clamping, yielding crisp neutral dark-charcoal sky grain (**`~3.5–4.5 DN` RMS**, `black_fraction ≈ 6–12%`) while faint galaxy halos dissolve organically into the noise floor.
+   - `chroma_sigma: 0.35`–`0.8` smooths only the color ratios with a `3σ_L` noise pedestal (`0.35–0.45` keeps deep-field detector grain crisp; `0.6–0.8` smooths crowded cluster sky) while luminance stays 100% sharp and inverse-variance weighted across all bands.
 3. **PSF-match chroma ONLY (`psf_match_chroma: true`):**
    - Measures isolated unsaturated star widths per band and Gaussian-blurs narrower bands to match the broadest band *for chroma only*, while keeping full unblurred bands for luminance. Eliminates red/blue chromatic rings around stars without softening the image.
    - Always runs *before* white balance so PSF core/wing bias does not leak into the color calibration.
@@ -72,7 +74,7 @@ You can also pass `"destination": "./out/image.png", "overwrite": true` directly
       { "image": { "artifact_id": "<f158>" }, "bandpass": "F158" },
       { "image": { "artifact_id": "<f184>" }, "bandpass": "F184" }
     ],
-    "hue_range": [240.0, 15.0],
+    "hue_range": [218.0, 16.0],
     "auto_sky": true,
     "black_sigma": 0.5,
     "psf_match_chroma": true,
@@ -93,7 +95,7 @@ You can also pass `"destination": "./out/image.png", "overwrite": true` directly
     "red": { "artifact_id": "<f184>" },
     "green": { "artifact_id": "<f106>" },
     "blue": { "artifact_id": "<f062>" },
-    "hue_range": [240.0, 15.0],
+    "hue_range": [218.0, 16.0],
     "white_balance": { "kind": "region", "x": 1200, "y": 1200, "radius": 350, "median_size": 15 },
     "scales": [0.96, 1.0, 1.04],
     "psf_match_chroma": true,
@@ -108,15 +110,37 @@ You can also pass `"destination": "./out/image.png", "overwrite": true` directly
     "stretch": 15.0
   }
   ```
+- **Realistic-Noise Deep Galaxy Field / Galaxy Group (calibrated from probe `σ_L`):**
+  ```json
+  {
+    "red": "<obs_i_or_f814w>",
+    "green": "<obs_r_or_f606w>",
+    "blue": "<obs_g_or_f475w>",
+    "preset": "galaxy",
+    "auto_stretch": false,
+    "q": 8.5,
+    "stretch": "<26.0 * sigma_L>",
+    "minimum": "<-0.55 * sigma_L>",
+    "black_sigma": 0.0,
+    "chroma_sigma": 0.35,
+    "neutral_shadows": 0.12,
+    "saturation": 1.20,
+    "desaturate_cores": 0.90,
+    "destination": "./output/deep_field.png",
+    "overwrite": true
+  }
+  ```
 - **Low-Surface-Brightness Dwarf Galaxy (LSST `i / r / g`, `zpt = 27`):**
   `q: 8.0`, `stretch: 5.0`, `neutral_shadows: 0.10`, `chroma_sigma: 0.5`, `saturation: 1.15`.
 
 ## 3. Mandatory Visual QA Loop
 
-1. Call `image.rgb` (MCP returns an inline PNG automatically; CLI: pass `destination` or `outputs.rgb` in `simulate.run` and inspect the PNG). Check `diagnostics` (`resolved_stretch`, `auto_stretch_applied`, `luma_percentiles`, `black_fraction`, `saturated_fraction`, `effective_scales`, `psf_sigmas_px`, `sky_levels`, `tamed_halo_count`) and any warnings (`WHITE_BALANCE_SKIPPED`, `PSF_MATCH_SKIPPED`).
-2. Diagnose and fix five common failure modes immediately:
+1. Call `image.rgb` (MCP returns an inline PNG automatically; CLI: pass `destination` or `outputs.rgb` in `simulate.run` and inspect the PNG, plus a 1:1 crop when checking fine noise texture). Check `diagnostics` (`resolved_stretch`, `auto_stretch_applied`, `luma_percentiles`, `black_fraction`, `saturated_fraction`, `effective_scales`, `psf_sigmas_px`, `sky_levels`, `sky_sigmas`, `tamed_halo_count`) and any warnings (`WHITE_BALANCE_SKIPPED`, `PSF_MATCH_SKIPPED`).
+2. Diagnose and fix seven common failure modes immediately:
    - **Red/blue halos around stars:** Enable `psf_match_chroma: true` (or broaden narrower PSFs with `psf.transform`) and keep `chroma_sigma: 0.6–0.8`.
    - **Garish single-color halos around bright foreground stars:** Enable `tame_halos: {"threshold": 15.0, "radius": 60.0, "strength": 0.85}`.
    - **Burned-out flat cluster core:** Raise `hdr_diffuse_strength` (`0.5 → 0.75`), tune `hdr_diffuse_scale` (`25–45`), or lower `hdr_highlight_rolloff`.
-   - **Blue-tinted faint stars or rainbow sky:** Enable `auto_sky: true`, raise `black_sigma` (`0.5`), switch `white_balance` to `stars` or median-filtered `region`, and raise `neutral_shadows` (`0.12 → 0.18`).
+   - **Blue-tinted faint stars or rainbow sky:** Enable `auto_sky: true`, raise `black_sigma` (`0.5` for clusters) or `neutral_shadows` (`0.12 → 0.18`), and switch `white_balance` to `stars` or median-filtered `region`.
+   - **Airbrushed / noiseless CGI deep field (`sky_rms < 1.5 DN`) or dead-black void (`black_fraction > 30%`):** Verify halos aren't flooding the frame (`sky_levels ≈ 0`), shorten over-exposed galaxy-group `exposure_s`, and set negative `minimum` (`-0.45..-0.60 σ_L`) + `black_sigma: 0.0` + `auto_stretch: false` + `stretch ≈ 24–30 σ_L` + `chroma_sigma: 0.35–0.45`.
+   - **Washed-out muddy gray sky (`p50 > 20 DN` or `bg_rms > 6 DN`):** Make `minimum` less negative (`-0.95 → -0.50 σ_L`), raise `stretch` (`13 → 26 σ_L`), and keep `q` around `8.5–9.5` so galaxy cores pop with crisp contrast.
    - **Dim/sandy stars on wide mosaics:** Render `image.rgb` directly from full-resolution science planes at final `max_size` so linear flux binning runs prior to stretching, and pick a photogenic pixel scale (`~0.11″/px` for core heroes).
