@@ -18,13 +18,67 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// An image-like artifact plane.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+/// Accepts either a bare `"sha256:..."` ID string (default plane) or `{"artifact_id": "sha256:...", "plane": "..."}`.
+#[derive(Debug, Clone, Serialize)]
 pub struct ImageRef {
     pub artifact_id: String,
     /// Observation plane (default `image`); ignored for image/psf/grid artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ImageRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Obj {
+            artifact_id: String,
+            #[serde(default)]
+            plane: Option<String>,
+        }
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = ImageRef;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a `sha256:...` artifact ID string or `{\"artifact_id\": \"sha256:...\", \"plane\": \"image\"}` object")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ImageRef { artifact_id: v.to_owned(), plane: None })
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(ImageRef { artifact_id: v, plane: None })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+                let Obj { artifact_id, plane } = Obj::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(ImageRef { artifact_id, plane })
+            }
+        }
+        deserializer.deserialize_any(Vis)
+    }
+}
+
+impl JsonSchema for ImageRef {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ImageRef".into()
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Image or observation plane reference: bare `sha256:...` ID string or `{\"artifact_id\": \"sha256:...\", \"plane\": \"image\"}`.",
+            "anyOf": [
+                { "type": "string" },
+                {
+                    "type": "object",
+                    "required": ["artifact_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "artifact_id": { "type": "string" },
+                        "plane": { "type": ["string", "null"], "default": null }
+                    }
+                }
+            ]
+        })
+    }
 }
 
 pub struct LoadedImage {

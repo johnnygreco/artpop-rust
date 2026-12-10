@@ -24,11 +24,62 @@ impl Quantity {
 }
 
 /// Reference to an immutable artifact in the store.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+/// Accepts either a bare `"sha256:..."` string or `{"artifact_id": "sha256:..."}`.
+#[derive(Debug, Clone, Serialize)]
 pub struct ArtifactInput {
     /// `sha256:<64 hex digits>` returned by a producing operation.
     pub artifact_id: String,
+}
+
+impl<'de> Deserialize<'de> for ArtifactInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Obj {
+            artifact_id: String,
+        }
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = ArtifactInput;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a `sha256:...` artifact ID string or `{\"artifact_id\": \"sha256:...\"}` object")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ArtifactInput { artifact_id: v.to_owned() })
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(ArtifactInput { artifact_id: v })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+                let Obj { artifact_id } = Obj::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(ArtifactInput { artifact_id })
+            }
+        }
+        deserializer.deserialize_any(Vis)
+    }
+}
+
+impl JsonSchema for ArtifactInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ArtifactInput".into()
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Reference to an artifact: either a bare `sha256:...` ID string or `{\"artifact_id\": \"sha256:...\"}`.",
+            "anyOf": [
+                { "type": "string" },
+                {
+                    "type": "object",
+                    "required": ["artifact_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "artifact_id": { "type": "string" }
+                    }
+                }
+            ]
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -234,10 +234,18 @@ fn get_flag_prints_one_field_and_full_errors() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(out.status.success());
     assert!(text.trim().starts_with("sha256:") && text.lines().count() == 1, "{text}");
+    // Missing pointer on success exits non-zero (2) instead of silently yielding an empty string.
+    let miss = run(&["imf", "sample", "--set", "count=10", "--seed", "0000000000000001", "--get", "/result/does_not_exist"]);
+    assert_eq!(miss.status.code(), Some(2));
+    assert!(miss.stdout.is_empty());
+    // Error with result pointer prints full error envelope; error with `/error/...` pointer projects it.
     let err = run(&["imf", "sample", "--set", "count=10", "--get", "/result/masses_artifact_id"]);
     assert_eq!(err.status.code(), Some(2));
     let env: Value = serde_json::from_slice(&err.stdout).unwrap();
     assert_eq!(env["error"]["path"], "/execution/seed");
+    let err_code = run(&["imf", "sample", "--set", "count=10", "--get", "/error/code"]);
+    assert_eq!(err_code.status.code(), Some(2));
+    assert_eq!(String::from_utf8(err_code.stdout).unwrap().trim(), "INVALID_PARAMETER");
 }
 
 #[test]
@@ -267,7 +275,7 @@ fn cli_ergonomics_help_seed_override_example_and_streaming_batch() {
     let cfg = run(&["mcp", "config"]);
     assert!(cfg.status.success());
     let cfg_val: Value = serde_json::from_slice(&cfg.stdout).unwrap();
-    assert!(cfg_val["mcpServers"]["artpop"]["command"].is_string());
+    assert!(cfg_val["mcpServers"]["artpop-rust"]["command"].is_string());
 
     // 3. Human-friendly `--seed 42` equals `--seed 000000000000002a`, and `--random-seed` works.
     let a = run(&["imf", "sample", "--count=500", "--seed", "42", "--get", "/result/masses_artifact_id"]);
@@ -413,12 +421,12 @@ async fn mcp_core_profile_and_config_defaults() {
     let cfg = Command::new(BIN).args(["mcp", "config"]).output().unwrap();
     assert!(cfg.status.success());
     let cfg_val: Value = serde_json::from_slice(&cfg.stdout).unwrap();
-    assert_eq!(cfg_val["mcpServers"]["artpop"]["args"], json!(["mcp", "serve"]));
+    assert_eq!(cfg_val["mcpServers"]["artpop-rust"]["args"], json!(["mcp", "serve"]));
 
     let toml_out = Command::new(BIN).args(["mcp", "config", "--style", "toml", "--profile", "full"]).output().unwrap();
     assert!(toml_out.status.success());
     let toml_txt = String::from_utf8(toml_out.stdout).unwrap();
-    assert!(toml_txt.contains("[mcp_servers.artpop]") && toml_txt.contains("\"--profile\", \"full\""), "{toml_txt}");
+    assert!(toml_txt.contains("[mcp_servers.artpop-rust]") && toml_txt.contains("\"--profile\", \"full\""), "{toml_txt}");
 
     let cmd_out = Command::new(BIN).args(["mcp", "config", "--style", "command"]).output().unwrap();
     assert!(cmd_out.status.success());
@@ -437,6 +445,14 @@ async fn mcp_core_profile_and_config_defaults() {
     assert_eq!(tools.len(), artpop_mcp::CORE_OPERATIONS.len());
     assert!(tools.iter().any(|t| t.name == "artpop_simulate_run"));
     assert!(tools.iter().any(|t| t.name == "artpop_psf_transform"));
+    assert!(tools.iter().any(|t| t.name == "artpop_artifact_import"));
+    assert!(tools.iter().any(|t| t.name == "artpop_observe_ideal"));
+
+    // `operations` respects `--format json` vs `--format text`.
+    let ops_json = Command::new(BIN).args(["--format", "json", "operations", "image"]).output().unwrap();
+    assert!(ops_json.status.success());
+    let ops_val: Value = serde_json::from_slice(&ops_json.stdout).unwrap();
+    assert_eq!(ops_val["operations"].as_array().unwrap().len(), 7);
 
     let caps = client
         .call_tool(CallToolRequestParams::new("artpop_system_capabilities").with_arguments(json!({}).as_object().unwrap().clone()))

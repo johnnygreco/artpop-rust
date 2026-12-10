@@ -113,12 +113,80 @@ pub struct InlineStar {
     pub mags: IndexMap<String, f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+/// Inline foreground/field star list.
+/// Accepts either a bare list `[{"x": 100, "y": 100, "mags": {"F062": 12.0}}]`
+/// or an object `{"stars": [...], "magnitude_system": "AB"}`.
+#[derive(Debug, Clone, Serialize)]
 pub struct InlineStarsInput {
     pub stars: Vec<InlineStar>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnitude_system: Option<String>,
+    #[serde(skip)]
+    pub from_bare_array: bool,
+}
+
+impl InlineStarsInput {
+    /// JSON pointer prefix for star index `r` matching the caller's input form.
+    pub fn star_pointer(&self, root: &str, idx: usize) -> String {
+        if self.from_bare_array {
+            format!("{root}/{idx}")
+        } else {
+            format!("{root}/stars/{idx}")
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InlineStarsInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Obj {
+            stars: Vec<InlineStar>,
+            #[serde(default)]
+            magnitude_system: Option<String>,
+        }
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = InlineStarsInput;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array `[{x, y, mags}]` or `{\"stars\": [{x, y, mags}], \"magnitude_system\": \"AB\"}` object")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> std::result::Result<Self::Value, A::Error> {
+                let stars = Vec::<InlineStar>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(InlineStarsInput { stars, magnitude_system: None, from_bare_array: true })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+                let Obj { stars, magnitude_system } = Obj::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(InlineStarsInput { stars, magnitude_system, from_bare_array: false })
+            }
+        }
+        deserializer.deserialize_any(Vis)
+    }
+}
+
+impl JsonSchema for InlineStarsInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "InlineStarsInput".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let star_schema = generator.subschema_for::<InlineStar>();
+        schemars::json_schema!({
+            "description": "Inline star list: either a bare array `[{x, y, mags}]` or `{\"stars\": [{x, y, mags}], \"magnitude_system\": \"AB\"}`.",
+            "anyOf": [
+                { "type": "array", "items": star_schema },
+                {
+                    "type": "object",
+                    "required": ["stars"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "stars": { "type": "array", "items": star_schema },
+                        "magnitude_system": { "type": ["string", "null"], "default": null }
+                    }
+                }
+            ]
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -127,7 +195,7 @@ pub struct BuildRequest {
     /// Positions and apparent magnitudes from a CSV table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogInput>,
-    /// Small inline star list (`[{x, y, mags: {...}}]`), ideal for injecting bright foreground stars without a CSV file.
+    /// Small inline star list (`[{"x": 100.0, "y": 100.0, "mags": {"F062": 12.0}}]` or `{"stars": [...]}`), ideal for injecting bright foreground stars without a CSV file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_stars: Option<InlineStarsInput>,
     /// A population to place with `spatial_model`.
@@ -674,10 +742,11 @@ fn inline_stars_source(ctx: &Ctx, inl: &InlineStarsInput, req: &BuildRequest) ->
     };
     let (mut invalid, mut dropped) = (0u64, 0u64);
     for (r, star) in inl.stars.iter().enumerate() {
+        let sp = inl.star_pointer("/inline_stars", r);
         let (x, y) = (star.x + req.offset_pixels[0], star.y + req.offset_pixels[1]);
         if !x.is_finite() || !y.is_finite() {
             if req.invalid == InvalidPolicy::Error {
-                return Err(Error::nonfinite(&format!("/inline_stars/stars/{r}"), "Inline star coordinate is not finite."));
+                return Err(Error::nonfinite(&sp, "Inline star coordinate is not finite."));
             }
             invalid += 1;
             continue;
@@ -694,14 +763,14 @@ fn inline_stars_source(ctx: &Ctx, inl: &InlineStarsInput, req: &BuildRequest) ->
             }
         }
         for (k, b) in bands.iter().enumerate() {
-            let m = star.mags.get(b).copied().ok_or_else(|| Error::invalid(&format!("/inline_stars/stars/{r}/mags"), format!("Star {r} is missing magnitude for band '{b}'.")))?;
+            let m = star.mags.get(b).copied().ok_or_else(|| Error::invalid(&format!("{sp}/mags"), format!("Star {r} is missing magnitude for band '{b}'.")))?;
             if !m.is_finite() {
-                return Err(Error::nonfinite(&format!("/inline_stars/stars/{r}/mags/{b}"), "Magnitude must be finite."));
+                return Err(Error::nonfinite(&format!("{sp}/mags/{b}"), "Magnitude must be finite."));
             }
             s.mags[k].push(m);
         }
         if let Some(extra) = star.mags.keys().find(|k| !bands.contains(k)) {
-            return Err(Error::invalid(&format!("/inline_stars/stars/{r}/mags/{extra}"), format!("Star {r} has extra band '{extra}' not present on star 0; every inline star must share the same band keys.")));
+            return Err(Error::invalid(&format!("{sp}/mags/{extra}"), format!("Star {r} has extra band '{extra}' not present on star 0; every inline star must share the same band keys.")));
         }
         s.x.push(x);
         s.y.push(y);

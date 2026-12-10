@@ -51,10 +51,13 @@ pub struct SourceSpec {
     pub label_type: Option<String>,
     #[serde(default = "yes")]
     pub smooth_light: bool,
+    /// Optional foreground/field stars injected directly on top of the simulated source before PSF convolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_stars: Option<crate::ops::source::InlineStarsInput>,
 }
 
-/// An inline analytic PSF build request OR an existing imported PSF artifact.
-/// Custom `Deserialize` branches on `artifact_id` so invalid fields keep exact JSON paths.
+/// An inline analytic PSF build request OR an existing imported PSF artifact (`"sha256:..."` or `{"artifact_id": "..."}`).
+/// Custom `Deserialize` branches on string / `artifact_id` so invalid fields keep exact JSON paths.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PsfSpec {
@@ -65,7 +68,7 @@ pub enum PsfSpec {
 impl<'de> Deserialize<'de> for PsfSpec {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let v = Value::deserialize(deserializer)?;
-        let is_artifact = v.as_object().is_some_and(|m| m.contains_key("artifact_id"));
+        let is_artifact = v.is_string() || v.as_object().is_some_and(|m| m.contains_key("artifact_id"));
         if is_artifact {
             ArtifactInput::deserialize(v).map(PsfSpec::Artifact).map_err(serde::de::Error::custom)
         } else {
@@ -245,6 +248,9 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     if req.outputs.directory.is_none() && !req.outputs.export_formats.is_empty() {
         ctx.warn("EXPORTS_SKIPPED", "outputs.export_formats was given without outputs.directory; only artifacts were produced.");
     }
+    if req.outputs.directory.is_some() && req.outputs.export_formats.is_empty() {
+        req.outputs.export_formats.push(ExportKind::Fits);
+    }
     req.source.geometry.validate("/source/geometry", ctx.config().limits.max_image_pixels)?;
     if req.source.offset_pixels.iter().any(|v| !v.is_finite()) {
         return Err(Error::nonfinite("/source/offset_pixels", "Offsets must be finite."));
@@ -257,6 +263,129 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
             }
         }
     }
+    // Resolve output directory and preflight `overwrite: false` BEFORE running heavy simulation stages.
+    let out_dir_path: Option<(String, PathBuf)> = match &req.outputs.directory {
+        Some(raw) => Some((raw.clone(), ctx.read_path(raw, "/outputs/directory")?)),
+        None => None,
+    };
+    let want_fits = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Fits);
+    let want_png = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Png);
+    let want_csv = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Csv);
+    if let Some((_, ref dir_path)) = out_dir_path
+        && !req.outputs.overwrite
+    {
+        let mut planned: Vec<PathBuf> = Vec::new();
+        for obs in &req.observations {
+            if want_fits {
+                planned.push(dir_path.join(format!("{}_image.fits", obs.bandpass)));
+                if req.render.kind == RenderKind::Artificial {
+                    planned.push(dir_path.join(format!("{}_source_counts.fits", obs.bandpass)));
+                    planned.push(dir_path.join(format!("{}_raw_counts.fits", obs.bandpass)));
+                    if req.outputs.include_variance {
+                        planned.push(dir_path.join(format!("{}_expected_variance_counts.fits", obs.bandpass)));
+                        planned.push(dir_path.join(format!("{}_expected_variance_calibrated.fits", obs.bandpass)));
+                    }
+                }
+            }
+            if want_png {
+                planned.push(dir_path.join(format!("{}_preview.png", obs.bandpass)));
+            }
+        }
+        if want_csv {
+            planned.push(dir_path.join("population.csv"));
+        }
+        if let Some(existing) = planned.into_iter().find(|p| p.exists()) {
+            return Err(Error::new(
+                artpop_core::ErrorCode::IoError,
+                format!("Output file {} already exists; set outputs.overwrite = true to replace it.", existing.display()),
+            )
+            .at("/outputs/overwrite"));
+        }
+    }
+
+    // Upfront validation of `source.inline_stars` BEFORE running heavy population/deposition work.
+    struct PreparedInline {
+        xs: Vec<f64>,
+        ys: Vec<f64>,
+        inside: Vec<bool>,
+        band_mags: Vec<Vec<f64>>,
+        total: usize,
+        outside_marked: u64,
+        outside_dropped: u64,
+        magnitude_system: Option<String>,
+        digest: String,
+    }
+    let prepared_inline: Option<PreparedInline> = if let Some(ref inl) = req.source.inline_stars {
+        if inl.stars.len() > ctx.config().limits.max_inline_values {
+            return Err(Error::new(artpop_core::ErrorCode::ResourceLimit, "Inline stars exceed max_inline_values; use a CSV catalog.").at("/source/inline_stars"));
+        }
+        let mut xs = Vec::with_capacity(inl.stars.len());
+        let mut ys = Vec::with_capacity(inl.stars.len());
+        let mut inside = Vec::with_capacity(inl.stars.len());
+        let mut band_mags: Vec<Vec<f64>> = vec![Vec::with_capacity(inl.stars.len()); req.observations.len()];
+        let (mut outside_marked, mut outside_dropped) = (0u64, 0u64);
+        let g = &req.source.geometry;
+        for (r, star) in inl.stars.iter().enumerate() {
+            let sp = inl.star_pointer("/source/inline_stars", r);
+            let x = star.x + req.source.offset_pixels[0];
+            let y = star.y + req.source.offset_pixels[1];
+            if !x.is_finite() || !y.is_finite() {
+                return Err(Error::nonfinite(&sp, "Inline star coordinate is not finite."));
+            }
+            let ins = g.coordinates.inside(x, y, g.width, g.height);
+            if !ins {
+                match req.source.outside {
+                    OutsidePolicy::Error => return Err(Error::new(artpop_core::ErrorCode::OutOfDomain, format!("Inline star {r} lies outside the frame.")).at("/source/outside")),
+                    OutsidePolicy::Drop => {
+                        outside_dropped += 1;
+                        continue;
+                    }
+                    OutsidePolicy::RetainMarked => {
+                        outside_marked += 1;
+                    }
+                }
+            }
+            for (bi, obs) in req.observations.iter().enumerate() {
+                let m = star
+                    .mags
+                    .get(&obs.bandpass)
+                    .or_else(|| star.mags.iter().find(|(k, _)| artpop_core::filters::bands_match(k, &obs.bandpass)).map(|(_, v)| v))
+                    .copied()
+                    .ok_or_else(|| {
+                        Error::invalid(
+                            &format!("{sp}/mags"),
+                            format!("Inline star {r} is missing magnitude for observed bandpass '{}'.", obs.bandpass),
+                        )
+                    })?;
+                if !m.is_finite() {
+                    return Err(Error::nonfinite(&format!("{sp}/mags/{}", obs.bandpass), "Inline star magnitude must be finite."));
+                }
+                band_mags[bi].push(m);
+            }
+            xs.push(x);
+            ys.push(y);
+            inside.push(ins);
+        }
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut digest = String::from("sha256:");
+        for b in Sha256::digest(serde_json::to_vec(&inl.stars).unwrap_or_default()) {
+            let _ = write!(digest, "{b:02x}");
+        }
+        Some(PreparedInline {
+            xs,
+            ys,
+            inside,
+            band_mags,
+            total: inl.stars.len(),
+            outside_marked,
+            outside_dropped,
+            magnitude_system: inl.magnitude_system.clone(),
+            digest,
+        })
+    } else {
+        None
+    };
 
     let retain_all = req.outputs.retain.is_none();
     let retains = |k: RetainKind| retain_all || req.outputs.retain.as_ref().is_some_and(|v| v.contains(&k));
@@ -354,13 +483,6 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         per_band_psfs.push(band_psf);
     }
 
-    // Resolve output directory path once if exports were requested.
-    let out_dir_path: Option<(String, PathBuf)> = match &req.outputs.directory {
-        Some(raw) => Some((raw.clone(), ctx.read_path(raw, "/outputs/directory")?)),
-        None => None,
-    };
-    let want_fits = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Fits);
-    let want_png = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Png);
     let retain_obs = retains(RetainKind::Observations);
 
     // 4. Fused multi-band deposition (draws positions, masses, and isochrone
@@ -396,8 +518,30 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         band_specs.push((bi, scale));
     }
 
+    // Verify `source.inline_stars.magnitude_system` matches the population/instrument magnitude system.
+    if let Some(ref inl) = prepared_inline
+        && let Some(ref inl_ms) = inl.magnitude_system
+    {
+        if rs.magnitude_system != "unspecified" && !inl_ms.eq_ignore_ascii_case(&rs.magnitude_system) {
+            return Err(Error::new(
+                artpop_core::ErrorCode::UnitMismatch,
+                format!("Inline stars are in '{}' but the source population is '{}'.", inl_ms, rs.magnitude_system),
+            )
+            .at("/source/inline_stars/magnitude_system"));
+        }
+        if let Some(ref inst) = inst_built
+            && !inl_ms.eq_ignore_ascii_case(&inst.magnitude_system)
+        {
+            return Err(Error::new(
+                artpop_core::ErrorCode::UnitMismatch,
+                format!("Inline stars are in '{}' but the instrument expects '{}'.", inl_ms, inst.magnitude_system),
+            )
+            .at("/source/inline_stars/magnitude_system"));
+        }
+    }
+
     let t_dep = std::time::Instant::now();
-    let deposited = rs.deposit_multi_band_streaming(
+    let mut deposited = rs.deposit_multi_band_streaming(
         &band_specs,
         rs.geometry.coordinates,
         rs.geometry.width,
@@ -406,6 +550,47 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         ctx.exec.max_grid_pixels,
         InvalidPolicy::Error,
     )?;
+
+    // Optional foreground/field inline stars deposited directly on top of every band before PSF convolution.
+    let mut inline_meta: Option<Value> = None;
+    if let Some(ref inl) = prepared_inline {
+        let mut deposited_count = 0u64;
+        if !inl.xs.is_empty() {
+            for (bi, (img, _, _)) in deposited.iter_mut().enumerate() {
+                let scale = band_specs[bi].1;
+                let weights: Vec<f64> = inl.band_mags[bi].iter().map(|&m| scale * 10f64.powf(-0.4 * m)).collect();
+                let (add_img, add_st) = artpop_core::image::deposit(
+                    rs.geometry.coordinates,
+                    rs.geometry.width,
+                    rs.geometry.height,
+                    &inl.xs,
+                    &inl.ys,
+                    Some(&weights),
+                    Some(&inl.inside),
+                    InvalidPolicy::Error,
+                )?;
+                for (d, a) in img.data.iter_mut().zip(&add_img.data) {
+                    *d += a;
+                }
+                if bi == 0 {
+                    deposited_count = add_st.deposited;
+                }
+            }
+        }
+        let info = json!({
+            "count": inl.total,
+            "deposited": deposited_count,
+            "outside_marked": inl.outside_marked,
+            "outside_dropped": inl.outside_dropped,
+            "magnitude_system": inl.magnitude_system.as_deref().unwrap_or(rs.magnitude_system.as_str()),
+            "digest": inl.digest,
+        });
+        stages.insert("inline_stars".into(), info.clone());
+        if let Some(Value::Object(src_stage)) = stages.get_mut("source") {
+            src_stage.insert("inline_stars".into(), info.clone());
+        }
+        inline_meta = Some(info);
+    }
     let dep_ms_each = t_dep.elapsed().as_secs_f64() * 1000.0 / req.observations.len() as f64;
 
     let store = ctx.store();
@@ -418,6 +603,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     let boundary = req.render.boundary;
     let render_kind = req.render.kind;
 
+    let inline_meta_ref = inline_meta.as_ref();
     let band_outputs: Result<Vec<(Value, Vec<crate::store::ArtifactRef>)>> = req
         .observations
         .par_iter()
@@ -457,7 +643,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                 RenderKind::Ideal => {
                     let sum = img.sum();
                     let (width, height) = (img.width, img.height);
-                    let meta = json!({
+                    let mut meta = json!({
                         "kind": "ideal",
                         "bandpass": obs.bandpass,
                         "zpt": output_zpt,
@@ -472,6 +658,9 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                         "boundary": boundary,
                         "planes": { "image": unit },
                     });
+                    if let Some(im) = inline_meta_ref {
+                        meta["inline_stars"] = im.clone();
+                    }
                     let (oid, ideal_keep) = if retain_obs {
                         let shared = std::sync::Arc::new(img.data);
                         let (a, _) = store.put(Bundle {
@@ -526,7 +715,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                         "expected_variance_counts": "counts^2",
                         "expected_variance_calibrated": format!("({unit})^2"),
                     });
-                    let meta = json!({
+                    let mut meta = json!({
                         "kind": "artificial",
                         "bandpass": obs.bandpass,
                         "zpt": output_zpt,
@@ -549,6 +738,9 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                         "noise": { "poisson": artpop_core::rng::POISSON_ALGORITHM, "normal": artpop_core::rng::NORMAL_ALGORITHM, "blocks": artpop_core::rng::BLOCK_ALGORITHM, "streams": ["observe.shot_noise/<band>/block<k>", "observe.read_noise/<band>/block<k>"] },
                         "planes": planes,
                     });
+                    if let Some(im) = inline_meta_ref {
+                        meta["inline_stars"] = im.clone();
+                    }
                     timings.lap("planes");
                     let (oid, src_keep, raw_keep) = if retain_obs {
                         let src_arc = std::sync::Arc::new(img.data);

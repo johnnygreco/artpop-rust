@@ -154,6 +154,20 @@ pub fn example(id: &str) -> Value {
         "spatial.sample" => json!({ "schema_version": "1", "distribution": { "kind": "uniform" }, "count": 100000, "geometry": { "width": 501, "height": 501 }, "execution": seed }),
         "psf.build" => json!({ "schema_version": "1", "kind": "moffat", "fwhm": { "value": 0.6, "unit": "arcsec" }, "pixel_scale_arcsec": 0.2, "width": 41, "height": 41 }),
         "psf.transform" => json!({ "schema_version": "1", "psf": { "artifact_id": "sha256:..." }, "target_fwhm_pixels": 2.36, "bin_factor": 8, "normalize": true }),
+        "filters.import" => json!({
+            "schema_version": "1",
+            "curves": [
+                {
+                    "name": "F062",
+                    "path": "filters/F062.csv",
+                    "wavelength_column": "wavelength",
+                    "transmission_column": "effective_area",
+                    "wavelength_unit": "Angstrom",
+                    "transmission_kind": "effective_area_m2"
+                }
+            ],
+            "magnitude_system": "AB"
+        }),
         "image.histogram" => json!({ "schema_version": "1", "positions": { "artifact_id": "sha256:..." } }),
         "image.convolve" => json!({ "schema_version": "1", "image": { "artifact_id": "sha256:..." }, "psf": { "artifact_id": "sha256:..." } }),
         "image.preview" => json!({ "schema_version": "1", "image": { "artifact_id": "sha256:..." }, "stretch": "asinh", "colormap": "magma" }),
@@ -209,8 +223,12 @@ pub struct ValidateRequest {
     pub request: Value,
 }
 
-pub fn validate(ctx: &Ctx, req: ValidateRequest) -> Result<OpOutput> {
+pub fn validate(ctx: &Ctx, mut req: ValidateRequest) -> Result<OpOutput> {
     let d = registry::find(&req.operation).ok_or_else(|| Error::invalid("/operation", format!("Unknown operation '{}'.", req.operation)))?;
+    // Match CLI/MCP convenience: default missing `schema_version` inside nested `request` to `"1"`.
+    if let Value::Object(ref mut m) = req.request {
+        m.entry("schema_version".to_string()).or_insert_with(|| json!("1"));
+    }
     let (obj, exec) = ctx.svc.prepare(req.request).map_err(|e| e.under("/request"))?;
     let resolved = (d.validate)(Value::Object(obj)).map_err(|e| e.under("/request"))?;
     let mut warnings = Vec::new();

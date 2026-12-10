@@ -48,9 +48,9 @@ struct Global {
     /// Model data directory (MIST manifests). Default: $ARTPOP_DATA_DIR or ~/.artpop-rust/data.
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
-    /// Output format for results.
-    #[arg(long, global = true, value_enum, default_value_t = Format::Json)]
-    format: Format,
+    /// Output format for results (default: json for operations; text at terminal for setup/operations/skills).
+    #[arg(long, global = true, value_enum)]
+    format: Option<Format>,
     /// Pretty-print JSON (default when stdout is a terminal).
     #[arg(long, global = true)]
     pretty: bool,
@@ -171,7 +171,7 @@ enum McpAction {
     Serve {
         #[arg(long, default_value = "stdio")]
         transport: String,
-        /// Tool surface advertised by `tools/list`: `core` (curated 21-tool subset, default) or `full` (all 69).
+        /// Tool surface advertised by `tools/list`: `core` (curated 23-tool subset, default) or `full` (all 69).
         #[arg(long, value_enum, default_value_t = McpProfileArg::Core)]
         profile: McpProfileArg,
         /// Extra directories requests may read or write (defaults to cwd if safe; artifact & data dirs are always allowed).
@@ -237,9 +237,9 @@ struct SetupArgs {
     /// MCP launcher command: `auto` (uses `uvx` when invoked from uvx cache), `binary`, or `uvx`.
     #[arg(long, value_enum, default_value_t = McpCmdArg::Auto)]
     mcp_command: McpCmdArg,
-    /// Advertise the full 69-tool MCP surface instead of the curated 21-tool `core` profile.
-    #[arg(long)]
-    full_profile: bool,
+    /// Tool surface advertised by MCP `tools/list`: `core` (curated 23-tool subset, default) or `full` (all 69).
+    #[arg(long, value_enum, default_value_t = McpProfileArg::Core)]
+    profile: McpProfileArg,
     /// Preview all planned skill/config changes without writing any files.
     #[arg(long)]
     dry_run: bool,
@@ -270,6 +270,7 @@ enum SkillsAction {
 enum RgbPresetArg {
     Cluster,
     Galaxy,
+    #[value(alias = "wide_mosaic")]
     WideMosaic,
     Lupton,
 }
@@ -509,32 +510,54 @@ fn error_envelope(operation: &str, code: &str, message: &str, path: &str) -> Val
     })
 }
 
-fn emit(g: &Global, v: &Value) {
+/// Emit response envelope (or `--get` projection). Returns `false` if `--get` could not
+/// resolve the requested JSON pointer on a successful response.
+fn emit(g: &Global, v: &Value) -> bool {
     let pretty = g.pretty || std::io::stdout().is_terminal();
     let mut out = std::io::stdout().lock();
     if let Some(ptr) = &g.get {
         if v["status"] == "error" {
-            let _ = writeln!(out, "{}", serde_json::to_string(v).unwrap());
-            return;
+            // If the caller explicitly projected an error field (e.g. `--get /error/code`),
+            // print that field; otherwise print the full error envelope so scripts see why it failed.
+            if ptr.starts_with("/error")
+                && let Some(val) = v.pointer(ptr)
+            {
+                match val {
+                    Value::String(s) => {
+                        let _ = writeln!(out, "{s}");
+                    }
+                    other => {
+                        let _ = writeln!(out, "{other}");
+                    }
+                }
+            } else {
+                let _ = writeln!(out, "{}", serde_json::to_string(v).unwrap());
+            }
+            return true;
         }
         match v.pointer(ptr) {
             Some(Value::String(s)) => {
                 let _ = writeln!(out, "{s}");
+                return true;
             }
             Some(other) => {
                 let _ = writeln!(out, "{other}");
+                return true;
             }
-            None => eprintln!("--get: no value at {ptr}"),
+            None => {
+                eprintln!("--get: no value at {ptr}");
+                return false;
+            }
         }
-        return;
     }
-    if g.format == Format::Text {
+    if g.format == Some(Format::Text) {
         let _ = writeln!(out, "{}", text_summary(v));
     } else if pretty {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(v).unwrap());
     } else {
         let _ = writeln!(out, "{}", serde_json::to_string(v).unwrap());
     }
+    true
 }
 
 fn fmt_bytes(b: u64) -> String {
@@ -664,11 +687,12 @@ fn run_operation(g: &Global, svc: &Service, operation: &str, args: &RequestArgs)
     match build_request(args) {
         Ok(req) => {
             let env: Envelope = svc.execute(operation, req);
-            emit(g, &serde_json::to_value(&env).unwrap());
-            env.exit_code()
+            let ok = emit(g, &serde_json::to_value(&env).unwrap());
+            let code = env.exit_code();
+            if code == 0 && !ok { 2 } else { code }
         }
         Err((msg, path)) => {
-            emit(g, &error_envelope(operation, "INVALID_PARAMETER", &msg, &path));
+            let _ = emit(g, &error_envelope(operation, "INVALID_PARAMETER", &msg, &path));
             2
         }
     }
@@ -715,11 +739,11 @@ fn parse_domain(args: &[String], g: &mut Global) -> Result<DomainParsed, String>
             "--artifact-dir" | "--output-dir" => g.artifact_dir = Some(PathBuf::from(take(flag)?)),
             "--data-dir" => g.data_dir = Some(PathBuf::from(take(flag)?)),
             "--format" => {
-                g.format = match take(flag)?.as_str() {
+                g.format = Some(match take(flag)?.as_str() {
                     "json" => Format::Json,
                     "text" => Format::Text,
                     other => return Err(format!("Unknown format '{other}' (json or text).")),
-                }
+                })
             }
             "--pretty" => g.pretty = true,
             "--get" => g.get = Some(take(flag)?),
@@ -780,7 +804,7 @@ fn run_batch_lines<R: BufRead>(g: &Global, svc: &Service, reader: R, continue_on
             }
             Err(e) => error_envelope("batch", "INVALID_PARAMETER", &format!("Line {} is not JSON: {e}", n + 1), ""),
         };
-        if g.format == Format::Text {
+        if g.format == Some(Format::Text) {
             let _ = writeln!(out, "{}", text_summary(&env));
         } else {
             let _ = writeln!(out, "{}", serde_json::to_string(&env).unwrap());
@@ -837,8 +861,22 @@ fn main() {
                 eprintln!("Unknown domain '{}'. Run `artpop-rust operations` for all domains.", domain.unwrap_or_default());
                 2
             } else {
-                for d in ops {
-                    println!("{:28} {:34} {}", d.id, d.mcp_name(), d.summary);
+                let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && !g.pretty);
+                if want_text {
+                    for d in ops {
+                        println!("{:28} {:34} {}", d.id, d.mcp_name(), d.summary);
+                    }
+                } else {
+                    let items: Vec<Value> = ops
+                        .iter()
+                        .map(|d| json!({ "id": d.id, "mcp_name": d.mcp_name(), "domain": d.domain(), "summary": d.summary, "stochastic": d.stochastic }))
+                        .collect();
+                    let payload = json!({ "operations": items });
+                    if g.pretty || std::io::stdout().is_terminal() {
+                        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                    } else {
+                        println!("{}", serde_json::to_string(&payload).unwrap());
+                    }
                 }
                 0
             }
@@ -909,12 +947,8 @@ fn main() {
                 }
             }
             McpAction::Config { profile, style, allow_path } => {
-                let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "artpop-rust".into());
-                let mut args = vec!["mcp".to_string(), "serve".to_string()];
-                if profile == McpProfileArg::Full {
-                    args.push("--profile".into());
-                    args.push("full".into());
-                }
+                let exe_path = std::env::current_exe().ok();
+                let (exe, mut args) = setup::resolve_mcp_command(setup::McpCommandMode::Auto, exe_path.as_deref(), profile == McpProfileArg::Full);
                 if let Some(ref d) = g.artifact_dir {
                     let abs = if d.is_absolute() { d.clone() } else { std::env::current_dir().map(|cwd| cwd.join(d)).unwrap_or_else(|_| d.clone()) };
                     args.push("--artifact-dir".into());
@@ -944,7 +978,7 @@ fn main() {
                     McpConfigStyle::Json => {
                         let snippet = json!({
                             "mcpServers": {
-                                "artpop": {
+                                "artpop-rust": {
                                     "command": exe,
                                     "args": args
                                 }
@@ -954,7 +988,7 @@ fn main() {
                     }
                     McpConfigStyle::Toml => {
                         let quoted_args: Vec<String> = args.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
-                        println!("[mcp_servers.artpop]");
+                        println!("[mcp_servers.artpop-rust]");
                         println!("command = {}", serde_json::to_string(&exe).unwrap());
                         println!("args = [{}]", quoted_args.join(", "));
                     }
@@ -1018,7 +1052,8 @@ fn parse_agent_targets(args: &[AgentArg]) -> (Vec<setup::Harness>, bool) {
 
 fn print_setup_summary(g: &Global, result: &Value) {
     let pretty = g.pretty || std::io::stdout().is_terminal();
-    if g.format == Format::Text || (std::io::stdout().is_terminal() && g.get.is_none() && !g.pretty) {
+    let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && g.get.is_none() && !g.pretty);
+    if want_text {
         let dry = result["dry_run"].as_bool().unwrap_or(false);
         let harnesses: Vec<&str> = result["harnesses"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         println!(
@@ -1095,7 +1130,7 @@ fn run_setup_cli(g: &Global, a: SetupArgs) -> i32 {
             McpCmdArg::Binary => setup::McpCommandMode::Binary,
             McpCmdArg::Uvx => setup::McpCommandMode::Uvx,
         },
-        mcp_profile_full: a.full_profile,
+        mcp_profile_full: a.profile == McpProfileArg::Full,
         dry_run: a.dry_run,
     };
     match setup::run_setup_with_roots(&home, &cwd, exe.as_deref(), &opts) {
@@ -1113,7 +1148,8 @@ fn run_setup_cli(g: &Global, a: SetupArgs) -> i32 {
 fn run_skills_cli(g: &Global, action: SkillsAction) -> i32 {
     match action {
         SkillsAction::List => {
-            if g.format == Format::Text || std::io::stdout().is_terminal() {
+            let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && !g.pretty);
+            if want_text {
                 for s in setup::BUNDLED_SKILLS {
                     println!("{:24} {}", s.name, s.description);
                 }
@@ -1312,7 +1348,7 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
         "stretch": stretch,
         "diagnostics": diag,
     });
-    if g.format == Format::Text {
+    if g.format == Some(Format::Text) {
         println!(
             "wrote {} ({}x{}, {} bands [{}], {:.1} KiB)",
             a.output.display(),

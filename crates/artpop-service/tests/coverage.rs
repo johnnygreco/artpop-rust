@@ -384,4 +384,95 @@ fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb(
         }),
     );
     assert_eq!(bad_nband_scales["code"], "INVALID_PARAMETER");
+
+    // - simulate.run with outputs.directory defaults export_formats to ["fits"], preflights overwrite=false,
+    //   accepts bare string artifact IDs (`isochrone`, `psf`, `image.rgb` planes), and injects `source.inline_stars`.
+    let out_dir = e.dir.join("sim_default_fits");
+    let sim_exp = e.ok(
+        "simulate.run",
+        json!({
+            "population": { "isochrone": iso, "normalization": { "kind": "count", "value": 50 } },
+            "source": {
+                "spatial_model": { "kind": "uniform" },
+                "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 },
+                "inline_stars": [
+                    { "x": 10.0, "y": 10.0, "mags": { "LSST_i": 12.0 } },
+                    { "x": 99.0, "y": 99.0, "mags": { "LSST_i": 12.0 } }
+                ]
+            },
+            "observations": [{ "bandpass": "LSST_i", "psf": p_red_id }],
+            "render": { "kind": "ideal" },
+            "outputs": { "directory": out_dir },
+            "execution": { "seed": 7 }
+        }),
+    );
+    assert!(out_dir.join("LSST_i_image.fits").is_file(), "{sim_exp}");
+    assert_eq!(sim_exp["result"]["stages"]["inline_stars"]["count"], 2);
+    assert_eq!(sim_exp["result"]["stages"]["inline_stars"]["deposited"], 1);
+    assert_eq!(sim_exp["result"]["stages"]["inline_stars"]["outside_marked"], 1);
+    let obs_id = sim_exp["result"]["stages"]["observations"][0]["observation_artifact_id"].as_str().unwrap().to_string();
+    // Observation metadata records inline_stars provenance.
+    let obs_insp = e.ok("observation.inspect", json!({ "artifact_id": obs_id }));
+    assert_eq!(obs_insp["result"]["inline_stars"]["deposited"], 1);
+    // Mismatched inline_stars magnitude_system is rejected with UNIT_MISMATCH.
+    let bad_ms = e.err(
+        "simulate.run",
+        json!({
+            "population": { "isochrone": iso, "normalization": { "kind": "count", "value": 50 } },
+            "source": {
+                "spatial_model": { "kind": "uniform" },
+                "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 },
+                "inline_stars": { "stars": [{ "x": 10.0, "y": 10.0, "mags": { "LSST_i": 12.0 } }], "magnitude_system": "Vega" }
+            },
+            "observations": [{ "bandpass": "LSST_i" }],
+            "render": { "kind": "ideal" },
+            "execution": { "seed": 7 }
+        }),
+    );
+    assert_eq!(bad_ms["code"], "UNIT_MISMATCH");
+    assert_eq!(bad_ms["path"], "/source/inline_stars/magnitude_system");
+    // Specific field-level errors (no `untagged enum Helper` leak) for malformed ArtifactInput, ImageRef, and InlineStarsInput.
+    let bad_art = e.err("psf.transform", json!({ "psf": { "artifact_id": p_red_id, "plane": "image" }, "bin_factor": 1 }));
+    assert!(bad_art["message"].as_str().unwrap().contains("unknown field `plane`"), "{bad_art}");
+    let bad_img = e.err("image.preview", json!({ "image": { "artifact_id": obs_id, "planes": "image" } }));
+    assert!(bad_img["message"].as_str().unwrap().contains("unknown field `planes`"), "{bad_img}");
+    let bad_star = e.err("source.build", json!({ "inline_stars": [{ "x": 5.0, "y": 5.0, "mag": { "g": 15.0 } }], "geometry": { "width": 11, "height": 11 } }));
+    assert!(bad_star["message"].as_str().unwrap().contains("unknown field `mag`"), "{bad_star}");
+    // Bare array inline_stars reports exact `/inline_stars/1/mags` pointer (not `/inline_stars/stars/1/mags`).
+    let bad_bare_band = e.err(
+        "source.build",
+        json!({
+            "inline_stars": [
+                { "x": 1.0, "y": 1.0, "mags": { "g": 20.0 } },
+                { "x": 2.0, "y": 2.0, "mags": { "r": 19.0 } }
+            ],
+            "geometry": { "width": 11, "height": 11 }
+        }),
+    );
+    assert_eq!(bad_bare_band["path"], "/inline_stars/1/mags");
+    // Bare string ImageRef in image.rgb + bare array inline_stars in source.build.
+    let bare_rgb = e.ok("image.rgb", json!({ "red": obs_id, "green": obs_id, "blue": obs_id, "preset": "lupton" }));
+    assert_eq!(bare_rgb["result"]["width"], 21);
+    let bare_inl = e.ok(
+        "source.build",
+        json!({
+            "inline_stars": [{ "x": 5.0, "y": 5.0, "mags": { "g": 15.0 } }],
+            "geometry": { "width": 11, "height": 11 }
+        }),
+    );
+    assert_eq!(bare_inl["result"]["num_stars"], 1);
+
+    let dup = e.err(
+        "simulate.run",
+        json!({
+            "population": { "isochrone": iso, "normalization": { "kind": "count", "value": 50 } },
+            "source": { "spatial_model": { "kind": "uniform" }, "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 } },
+            "observations": [{ "bandpass": "LSST_i" }],
+            "render": { "kind": "ideal" },
+            "outputs": { "directory": out_dir, "overwrite": false },
+            "execution": { "seed": 7 }
+        }),
+    );
+    assert_eq!(dup["code"], "IO_ERROR");
+    assert_eq!(dup["path"], "/outputs/overwrite");
 }

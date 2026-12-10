@@ -331,26 +331,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Check PyPI authentication mode
-        id: auth
-        env:
-          TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          if [ -n "$TOKEN" ]; then
-            echo "mode=token" >> "$GITHUB_OUTPUT"
-          else
-            echo "mode=oidc" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Publish to PyPI (API token)
-        if: steps.auth.outputs.mode == 'token'
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist
-          password: ${{ secrets.PYPI_API_TOKEN }}
-
       - name: Publish to PyPI (Trusted Publishing OIDC)
-        if: steps.auth.outputs.mode == 'oidc'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist

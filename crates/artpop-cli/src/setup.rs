@@ -147,9 +147,27 @@ pub fn detect_harnesses(home: &Path, cwd: &Path, scope: Scope) -> Vec<Harness> {
     found
 }
 
+fn is_uvx_ephemeral_cache(s: &str) -> bool {
+    // Match uvx ephemeral archive directories (`.../archive-v0/...`, `.../cache/uv/...`, `.../uv-cache/...`)
+    // without false-matching unrelated directories like `~/archive-viewer/bin/`.
+    let bytes = s.as_bytes();
+    for needle in [b"/archive-v".as_slice(), b"\\archive-v".as_slice()] {
+        let mut start = 0;
+        while let Some(pos) = s[start..].find(std::str::from_utf8(needle).unwrap()) {
+            let after = start + pos + needle.len();
+            if bytes.get(after).is_some_and(u8::is_ascii_digit) {
+                return true;
+            }
+            start = after;
+        }
+    }
+    s.contains("/cache/uv/") || s.contains("\\cache\\uv\\") || s.contains("/uv-cache/")
+}
+
 /// Choose the `(command, args)` pair written into MCP client configs.
-/// When running from an ephemeral `uvx` cache directory, defaults to `uvx artpop-rust mcp serve`
-/// so MCP configs never point at a temporary cache path.
+/// Keeps absolute paths for local binary installs so GUI MCP clients (Cursor, Claude Desktop)
+/// work even when `~/.local/bin` is not on the GUI PATH, and switches to `uvx artpop-rust mcp serve`
+/// when invoked from an ephemeral `uvx` cache directory.
 pub fn resolve_mcp_command(mode: McpCommandMode, current_exe: Option<&Path>, profile_full: bool) -> (String, Vec<String>) {
     let mut tail = vec!["mcp".to_string(), "serve".to_string()];
     if profile_full {
@@ -161,33 +179,47 @@ pub fn resolve_mcp_command(mode: McpCommandMode, current_exe: Option<&Path>, pro
         args.extend(tail.clone());
         ("uvx".to_string(), args)
     };
-    let bin_cmd = || {
-        if let Some(exe) = current_exe {
-            let s = exe.to_string_lossy();
-            // Stable PATH install (`~/.local/bin/artpop-rust` or `/usr/local/bin/artpop-rust` or `/opt/homebrew/bin/artpop-rust`)
-            if s.ends_with("/.local/bin/artpop-rust")
-                || s.ends_with("/usr/local/bin/artpop-rust")
-                || s.ends_with("/opt/homebrew/bin/artpop-rust")
-                || s.contains("/.local/share/uv/tools/artpop-rust/")
-            {
-                return ("artpop-rust".to_string(), tail.clone());
-            }
-            return (s.into_owned(), tail.clone());
-        }
-        ("artpop-rust".to_string(), tail.clone())
+    let bin_cmd = || match current_exe {
+        Some(exe) => (exe.to_string_lossy().into_owned(), tail.clone()),
+        None => ("artpop-rust".to_string(), tail.clone()),
     };
     match mode {
         McpCommandMode::Uvx => uvx_cmd(),
         McpCommandMode::Binary => bin_cmd(),
         McpCommandMode::Auto => {
-            if let Some(exe) = current_exe {
-                let s = exe.to_string_lossy();
-                if s.contains("/uv/archive-v") || s.contains("/cache/uv/") || s.contains("\\uv\\archive-v") || s.contains("\\cache\\uv\\") {
-                    return uvx_cmd();
-                }
+            if let Some(exe) = current_exe
+                && is_uvx_ephemeral_cache(&exe.to_string_lossy())
+            {
+                return uvx_cmd();
             }
             bin_cmd()
         }
+    }
+}
+
+fn skill_dir_matches(dest_skill_dir: &Path, skill: &EmbeddedSkill) -> bool {
+    if !dest_skill_dir.is_dir() || dest_skill_dir.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return false;
+    }
+    for f in skill.files {
+        let target = dest_skill_dir.join(f.rel_path);
+        match fs::read(&target) {
+            Ok(bytes) if bytes == f.contents.as_bytes() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn symlink_matches(canonical_skill_dir: &Path, link_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        fs::read_link(link_path).is_ok_and(|target| target == canonical_skill_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (canonical_skill_dir, link_path);
+        false
     }
 }
 
@@ -274,6 +306,9 @@ fn upsert_json_mcp_config(path: &Path, command: &str, args: &[String], dry_run: 
         .ok_or_else(|| format!("{} field `mcpServers` is not a JSON object", path.display()))?;
     let entry = json!({ "command": command, "args": args });
     let existed = servers_obj.contains_key("artpop-rust");
+    if servers_obj.get("artpop-rust") == Some(&entry) {
+        return Ok("unchanged");
+    }
     servers_obj.insert("artpop-rust".into(), entry);
     if !dry_run {
         let mut pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
@@ -335,6 +370,9 @@ fn upsert_codex_toml_config(path: &Path, command: &str, args: &[String], dry_run
         }
         out.push_str(&block);
     }
+    if replaced && out == existing {
+        return Ok("unchanged");
+    }
     if !dry_run {
         write_atomic(path, out.as_bytes())?;
     }
@@ -361,14 +399,20 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
     if opts.install_skills {
         for skill in BUNDLED_SKILLS {
             let dest = canonical_skills_dir.join(skill.name);
-            if !opts.dry_run {
+            let up_to_date = skill_dir_matches(&dest, skill);
+            let action = if up_to_date {
+                "unchanged"
+            } else if opts.dry_run {
+                "would_install"
+            } else {
                 write_skill_dir(&dest, skill)?;
-            }
+                "installed"
+            };
             skill_actions.push(json!({
                 "skill": skill.name,
                 "target": "canonical",
                 "path": dest,
-                "action": if opts.dry_run { "would_install" } else { "installed" },
+                "action": action,
             }));
             for &h in &harnesses {
                 let h_dir = match h {
@@ -380,7 +424,9 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
                     continue;
                 }
                 let link_path = h_dir.join(skill.name);
-                let act = if opts.dry_run {
+                let act = if symlink_matches(&dest, &link_path) {
+                    "unchanged"
+                } else if opts.dry_run {
                     "would_link"
                 } else {
                     link_or_copy_skill(&dest, &link_path, skill)?
@@ -419,7 +465,9 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
                     (p, s)
                 }
             };
-            let action = if opts.dry_run {
+            let action = if status == "unchanged" {
+                "unchanged"
+            } else if opts.dry_run {
                 if status == "updated" { "would_update" } else { "would_add" }
             } else {
                 status
@@ -500,10 +548,10 @@ mod tests {
         assert!(!home.join(".agents/skills").exists());
         assert_eq!(dry["mcp"][0]["command"], "uvx");
 
-        // Real run + idempotent second run.
+        // Real run + idempotent second run (preserves absolute path so GUI MCP clients work without ~/.local/bin on PATH).
         let opts_real = SetupOptions { dry_run: false, ..opts };
         let res1 = run_setup_with_roots(&home, &cwd, Some(Path::new("/Users/me/.local/bin/artpop-rust")), &opts_real).unwrap();
-        assert_eq!(res1["mcp"][0]["command"], "artpop-rust");
+        assert_eq!(res1["mcp"][0]["command"], "/Users/me/.local/bin/artpop-rust");
         assert!(home.join(".agents/skills/observatory-roman-wfi/scripts/fetch_roman_kit.py").is_file());
         assert!(home.join(".cursor/skills/artpop-operator").exists());
         assert!(home.join(".claude/skills/astro-rgb-rendering").exists());
@@ -512,19 +560,35 @@ mod tests {
         // Verify existing configs preserved cleanly.
         let cursor_cfg: Value = serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap();
         assert!(cursor_cfg["mcpServers"]["other"].is_object());
-        assert_eq!(cursor_cfg["mcpServers"]["artpop-rust"]["command"], "artpop-rust");
+        assert_eq!(cursor_cfg["mcpServers"]["artpop-rust"]["command"], "/Users/me/.local/bin/artpop-rust");
         let claude_cfg: Value = serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
         assert_eq!(claude_cfg["theme"], "dark");
         assert!(claude_cfg["mcpServers"]["keep"].is_object());
-        assert_eq!(claude_cfg["mcpServers"]["artpop-rust"]["command"], "artpop-rust");
+        assert_eq!(claude_cfg["mcpServers"]["artpop-rust"]["command"], "/Users/me/.local/bin/artpop-rust");
         let codex_cfg = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(codex_cfg.contains("model = \"gpt-5\""));
         assert!(codex_cfg.contains("[mcp_servers.other]"));
         assert!(codex_cfg.contains("[mcp_servers.artpop-rust]"));
 
-        // Second run updates cleanly without duplicating TOML blocks.
+        // Verify custom UV_CACHE_DIR (`.../uv-cache/archive-v0/...`) resolves to `uvx`,
+        // while unrelated paths like `~/archive-viewer/bin/artpop-rust` stay binary paths.
+        let (uvx_cmd, _) = resolve_mcp_command(
+            McpCommandMode::Auto,
+            Some(Path::new("/tmp/custom-uv-cache/archive-v0/EbSeVx5ga/bin/artpop-rust")),
+            false,
+        );
+        assert_eq!(uvx_cmd, "uvx");
+        let (non_uvx, _) = resolve_mcp_command(
+            McpCommandMode::Auto,
+            Some(Path::new("/Users/me/archive-viewer/bin/artpop-rust")),
+            false,
+        );
+        assert_eq!(non_uvx, "/Users/me/archive-viewer/bin/artpop-rust");
+
+        // Second run reports `unchanged` for both skills and MCP configs without duplicating TOML blocks.
         let res2 = run_setup_with_roots(&home, &cwd, Some(Path::new("/Users/me/.local/bin/artpop-rust")), &opts_real).unwrap();
-        assert_eq!(res2["mcp"][2]["action"], "updated");
+        assert!(res2["skills"].as_array().unwrap().iter().all(|s| s["action"] == "unchanged"), "{}", res2["skills"]);
+        assert!(res2["mcp"].as_array().unwrap().iter().all(|m| m["action"] == "unchanged"), "{}", res2["mcp"]);
         let codex_cfg2 = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert_eq!(codex_cfg2.matches("[mcp_servers.artpop-rust]").count(), 1);
 
