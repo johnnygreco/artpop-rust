@@ -51,7 +51,7 @@ pub struct MistInline {
 }
 
 fn v12() -> String {
-    "1.2".into()
+    artpop_core::mist::DEFAULT_MIST_VERSION.into()
 }
 fn rot() -> f64 {
     0.4

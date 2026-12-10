@@ -86,31 +86,44 @@ impl MagSystem {
     }
 }
 
-/// Canonical Roman WFI -> MIST v1.2 WFIRST filter name aliases.
-const ROMAN_FILTER_ALIASES: &[(&str, &str)] = &[
-    ("F062", "R062"),
-    ("F087", "Z087"),
-    ("F106", "Y106"),
-    ("F129", "J129"),
-    ("F146", "W146"),
-    ("F158", "H158"),
-    ("F184", "F184"),
+/// Canonical Roman WFI filter aliases across short names (`F062`), MIST v2.5 (`Roman_F062`),
+/// and MIST v1.2 WFIRST (`R062`).
+const ROMAN_FILTER_ALIASES: &[(&str, &str, &str)] = &[
+    ("F062", "Roman_F062", "R062"),
+    ("F087", "Roman_F087", "Z087"),
+    ("F106", "Roman_F106", "Y106"),
+    ("F129", "Roman_F129", "J129"),
+    ("F146", "Roman_F146", "W146"),
+    ("F158", "Roman_F158", "H158"),
+    ("F184", "Roman_F184", "F184"),
+    ("F213", "Roman_F213", "K213"),
 ];
 
 /// Return true if `a` and `b` name the same band directly or through a
-/// canonical Roman WFI ↔ MIST v1.2 WFIRST alias pair (e.g. `F062` ↔ `R062`).
+/// canonical Roman WFI / WFIRST (`F062` ↔ `Roman_F062` ↔ `R062`) or
+/// JWST NIRCam (`F070W` ↔ `NIRCAM_F070W` ↔ `JWST_F070W`) alias.
 pub fn bands_match(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    ROMAN_FILTER_ALIASES.iter().any(|&(roman, wfirst)| {
-        (a.eq_ignore_ascii_case(roman) && b.eq_ignore_ascii_case(wfirst))
-            || (a.eq_ignore_ascii_case(wfirst) && b.eq_ignore_ascii_case(roman))
-    })
+    let roman_eq = ROMAN_FILTER_ALIASES.iter().any(|&(short, v25, wfirst)| {
+        let in_group = |s: &str| s.eq_ignore_ascii_case(short) || s.eq_ignore_ascii_case(v25) || s.eq_ignore_ascii_case(wfirst);
+        in_group(a) && in_group(b)
+    });
+    if roman_eq {
+        return true;
+    }
+    fn strip_nircam(s: &str) -> &str {
+        s.strip_prefix("NIRCAM_")
+            .or_else(|| s.strip_prefix("JWST_"))
+            .unwrap_or(s)
+    }
+    let (sa, sb) = (strip_nircam(a), strip_nircam(b));
+    (sa != a || sb != b) && sa.eq_ignore_ascii_case(sb)
 }
 
 /// Find a band's index in `bands`, preferring an exact match and falling back
-/// to canonical Roman WFI ↔ MIST v1.2 WFIRST aliases.
+/// to canonical Roman WFI / WFIRST and JWST NIRCam aliases.
 pub fn find_band(bands: &[String], query: &str) -> Option<usize> {
     bands.iter().position(|b| b == query).or_else(|| bands.iter().position(|b| bands_match(b, query)))
 }
@@ -120,10 +133,15 @@ impl Catalog {
         if self.by_name.contains_key(name) {
             return name;
         }
-        for &(roman, wfirst) in ROMAN_FILTER_ALIASES {
-            if name.eq_ignore_ascii_case(roman) {
+        for &(short, v25, wfirst) in ROMAN_FILTER_ALIASES {
+            if (name.eq_ignore_ascii_case(short) || name.eq_ignore_ascii_case(v25)) && self.by_name.contains_key(wfirst) {
                 return wfirst;
             }
+        }
+        if let Some(stripped) = name.strip_prefix("NIRCAM_").or_else(|| name.strip_prefix("JWST_"))
+            && self.by_name.contains_key(stripped)
+        {
+            return stripped;
         }
         name
     }

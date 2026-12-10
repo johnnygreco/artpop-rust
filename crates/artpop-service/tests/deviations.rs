@@ -185,7 +185,7 @@ fn off_grid_mist_uses_the_requested_rotation_and_accepts_age_10_3() {
         e.ok("data.import", json!({ "path": e.path(&format!("grid/{dir}")) }));
     }
     let mag = |rot: f64, feh: f64| -> f64 {
-        let r = e.ok("isochrone.mist", json!({ "log_age_yr": 10.3, "feh": feh, "rotation": rot, "photometric_systems": ["LSST"] }));
+        let r = e.ok("isochrone.mist", json!({ "version": "1.2", "log_age_yr": 10.3, "feh": feh, "rotation": rot, "photometric_systems": ["LSST"] }));
         assert_eq!(r["result"]["grid_age_index"], 106);
         let iso = id(&r, "isochrone_artifact_id");
         let q = e.ok("isochrone.inspect", json!({ "artifact_id": iso, "columns": ["LSST_i"] }));

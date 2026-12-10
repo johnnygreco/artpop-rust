@@ -67,9 +67,9 @@ $B --ephemeral batch --input -
 $B mcp serve
 $B mcp config                                # harness-agnostic config snippet (--style json | toml | command)
 
-# MIST grids are explicit data (stored in ~/.artpop-rust/data by default; override with --data-dir or $ARTPOP_DATA_DIR).
+# MIST grids are explicit data (MIST v2.5 alpha-enhanced default; stored in ~/.artpop-rust/data; pass --set version=1.2 for ArtPop 0.1.2 parity).
 $B data fetch --set photometric_system=LSST
-$B data fetch --set photometric_system=WFIRST                                 # Roman / WFIRST v1.2 (R062..F184, aliases F062..F184)
+$B data fetch --set photometric_system=Roman                                  # MIST v2.5 native AB Roman (Roman_F062..Roman_F213, [a/Fe] -0.2..+0.6)
 ```
 
 ### Bundled Agent Skills
@@ -94,7 +94,7 @@ Every command prints one JSON result envelope on stdout (`--format text` for a h
 
 ## Verification
 
-- **Rust tests:** 117, covering unit, accuracy (`<= 2` ULP fastmath, bit-exact NEON ChaCha8, bit-exact fused detector noise, guide-table CDF/IMF, separable/sparse FFT, streaming populations), deviation-regression, workflow, bundle round-trip, coverage, CLI, and MCP-client tests (`cargo test --workspace`). Each of the 69 operations is exercised directly. Unit tests also pin the FITS encoder to CFITSIO's bytes and the parallel histogram, sums, samplers, and CSV parser to their sequential forms.
+- **Rust tests:** 119, covering unit, accuracy (`<= 2` ULP fastmath, bit-exact NEON ChaCha8, bit-exact fused detector noise, guide-table CDF/IMF, separable/sparse FFT, streaming populations), deviation-regression, workflow, bundle round-trip, coverage, CLI, and MCP-client tests (`cargo test --workspace`). Each of the 69 operations is exercised directly. Unit tests also pin the FITS encoder to CFITSIO's bytes and the parallel histogram, sums, samplers, and CSV parser to their sequential forms.
 - **Python reference comparisons:** 36 tests (`validation/`, run with `--require-rust`). These are the 5 original end-to-end workflows (histogram exactly equal, ideal image to 1.1e-15 relative L1, statistical noise, population, and grid checks), 4 comparator self-tests, and 27 extended checks: IMFs, isochrone integrals against a 50-digit oracle, magnitude limits and inversion, all SciPy interpolation kinds, all four PSF modes, wrap/fill convolution, smooth amplitudes, detector conversions, 164 filters and zero points, MIST selection bit-for-bit, and sampler statistics.
 - **MIST data:** a live `data.fetch` from mist.science reproduced the analysis grid byte for byte. MIST isochrones (on- and off-grid [Fe/H]) match ArtPop's `MISTIsochrone` exactly.
 - **Deliberate differences** from ArtPop (corrected defects, documented options) are listed with their regression tests in [IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md#deliberate-differences-from-artpop-012-rust-v1).
