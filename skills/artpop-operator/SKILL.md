@@ -13,11 +13,12 @@ description: Operate artpop-rust to simulate astronomical images and stellar pop
   ```bash
   artpop-rust mcp config                  # JSON (default), or --style toml | command
   ```
-  Defaults: `stdio` transport, `--profile core` (21 high-level tools; all 69 remain callable by name, pass `--profile full` to list all 69), `~/.artpop-rust/artifacts`, `~/.artpop-rust/data`, and auto-allowed safe cwd (when not `/` or `$HOME`).
+  Defaults: `stdio` transport, `--profile core` (23 high-level tools; all 69 remain callable by name, pass `--profile full` to list all 69), `~/.artpop-rust/artifacts`, `~/.artpop-rust/data`, and auto-allowed safe cwd (when not `/` or `$HOME`).
+- **Same-session CLI execution:** When skills are installed mid-session (e.g. via `artpop-rust init ./artpop-rust-simulation`), drive `artpop-rust` immediately via CLI without restarting your client.
 - **Inspect schemas & examples before guessing field names:**
   - MCP: `artpop_system_schema` (`{"operation": "simulate.run"}`) or read resource `artpop://schemas/{operation}/1`.
   - CLI: `artpop-rust <domain> <action> --help` or `artpop-rust example <operation>`.
-- **Warm multi-step CLI sessions:** Prefer `artpop-rust --ephemeral batch --input -` (one warm process with in-memory LRU cache, JSONL in/out) or `--get /result/<field>` for scripting.
+- **Warm multi-step CLI sessions:** Prefer `artpop-rust --ephemeral batch --input -` (one warm process with in-memory LRU cache, JSONL in/out) or `--get /result/<field>` for scripting. Clean cached artifacts anytime with `artpop-rust clean`.
 
 ## 2. Core Contract Rules
 
@@ -35,6 +36,7 @@ description: Operate artpop-rust to simulate astronomical images and stellar pop
    - Pass a shared `psf` (analytic `kind: "moffat"|"gaussian"` OR `{"artifact_id": "sha256:..."}`) and/or per-band `observations[i].psf` overrides for wavelength-dependent space-telescope PSFs.
    - Set `render.boundary: "fill"` whenever bright stars have extended diffraction spikes (default `"wrap"` wraps spikes across opposite image edges).
    - Set `render.output_zpt` to match physical surface-brightness units when needed (e.g. `25.27` for `MJy/sr` at `0.11"/px`, `22.26` for `MJy/sr` at `0.44"/px`).
+   - Pass `outputs.rgb` (`{"filename": "out.png", "preset": "galaxy"|"cluster", "max_size": 1400}`) with `outputs.retain: []` to emit a clean auto-stretched shareable PNG directly without writing FITS files; add `outputs.export_formats: ["fits"]` and `outputs.fits_planes: ["image"]` only when FITS files are requested.
 2. **Multi-source sky scenes (cluster + background galaxies + bright foreground stars):**
    - Build each component via `source.build` (`population` + `spatial_model`, `catalog` CSV, or `inline_stars` for a few bright foreground stars without temp CSVs).
    - Combine same-geometry sources with `source.compose`, or observe specialized components separately (e.g. a bright foreground star with a large extended spider-spike PSF via `observe.ideal`) and add calibrated planes with `image.combine`.

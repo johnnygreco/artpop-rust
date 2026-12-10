@@ -373,6 +373,14 @@ pub struct RgbDiagnostics {
     pub white_balance_applied: bool,
     pub psf_match_applied: bool,
     pub tamed_halo_count: usize,
+    pub resolved_stretch: f64,
+    pub auto_stretch_applied: bool,
+    /// `[p50, p90, p99, p99.9]` of rendered display luminance in `[0, 1]`.
+    pub luma_percentiles: [f64; 4],
+    /// Fraction of pixels near black (`luma < 0.01`).
+    pub black_fraction: f64,
+    /// Fraction of pixels saturated (`luma >= 0.99`).
+    pub saturated_fraction: f64,
 }
 
 /// Optional HDR/tone-mapping enhancements for `render_rgb_advanced` and `render_multiband_rgb`.
@@ -386,6 +394,9 @@ pub struct RgbAdvancedOptions {
     /// Estimate and subtract per-band sky from the 2nd percentile of 16x16 block means on the full image.
     #[serde(default)]
     pub auto_sky: bool,
+    /// Automatically calibrate scale-invariant asinh `stretch` from sky noise and signal percentiles.
+    #[serde(default)]
+    pub auto_stretch: bool,
     /// Black-point offset in units of measured luminance sky sigma (`black = black_sigma * sigma_L`, e.g. `0.5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub black_sigma: Option<f64>,
@@ -1138,6 +1149,7 @@ pub fn render_multiband_rgb(
         && adv.hue_range.is_none()
         && bands_in.iter().all(|b| b.hue_deg.is_none())
         && !adv.auto_sky
+        && !adv.auto_stretch
         && adv.black_sigma.is_none()
         && !adv.psf_match_chroma
         && adv.hdr_diffuse_strength.is_none()
@@ -1226,6 +1238,7 @@ pub fn render_multiband_rgb(
                 out_row[o + 2] = ((p2 * inv_m).clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         });
+        let (luma_percentiles, black_fraction, saturated_fraction) = rgb_luma_stats(&rgb);
         let diag = RgbDiagnostics {
             width: dw,
             height: dh,
@@ -1239,6 +1252,11 @@ pub fn render_multiband_rgb(
             white_balance_applied: wb_applied,
             psf_match_applied: false,
             tamed_halo_count: 0,
+            resolved_stretch: stretch_value,
+            auto_stretch_applied: false,
+            luma_percentiles,
+            black_fraction,
+            saturated_fraction,
         };
         return Ok((encode_png(dw, dh, &rgb)?, diag));
     }
@@ -1479,14 +1497,24 @@ pub fn render_multiband_rgb(
                         tot_det.data[i] += v * inv_norm;
                     }
                 }
+                let (_, tot_det_sig) = clipped_sky_sigma(&tot_det.data);
                 let mx = maximum_filter_2d(&tot_det, 5);
                 let mut peak_indices = Vec::new();
                 let mut peak_vals = Vec::new();
-                for (i, &is_valid) in valid.iter().enumerate() {
-                    let v = tot_det.data[i];
-                    if is_valid && v > 0.0 && tot_raw.data[i] > 0.0 && v == mx.data[i] {
-                        peak_indices.push(i);
-                        peak_vals.push(v);
+                // Reject empty-sky noise maxima so sparse fields never white-balance on sky noise!
+                for snr in [8.0, 4.0, 0.0] {
+                    peak_indices.clear();
+                    peak_vals.clear();
+                    let floor = (snr * tot_det_sig).max(0.0);
+                    for (i, &is_valid) in valid.iter().enumerate() {
+                        let v = tot_det.data[i];
+                        if is_valid && v > floor && tot_raw.data[i] > 0.0 && v == mx.data[i] {
+                            peak_indices.push(i);
+                            peak_vals.push(v);
+                        }
+                    }
+                    if peak_vals.len() >= 5 {
+                        break;
                     }
                 }
                 if peak_vals.len() >= 3 {
@@ -1617,11 +1645,44 @@ pub fn render_multiband_rgb(
         }
     }
 
+    // Optional Malin diffuse-light HDR compression (`Lw /= (1 + model / ref)^strength`).
+    let mut lw = Image::zeros(dw, dh);
+    for i in 0..npix {
+        lw.data[i] = lum_plane.data[i].max(0.0);
+    }
+    if let Some(hdr_str) = adv.hdr_diffuse_strength
+        && hdr_str > 0.0
+    {
+        let blk = if dw >= 16 && dh >= 16 { 4 } else { 1 };
+        let sm = block_average(&lw, blk);
+        let med_sz = (9usize.min(sm.width).min(sm.height) | 1).max(1);
+        let med = median_filter_2d(&sm, med_sz);
+        let model_sm = artpop_core::psf::gaussian_blur(&med, (hdr_scale / blk as f64).max(0.5))?;
+        let model = zoom_bilinear(&model_sm, dw, dh);
+        let m_valid: Vec<f64> = model.data.iter().enumerate().filter(|&(i, _)| valid[i]).map(|(_, &v)| v).collect();
+        let ref_val = nanpercentile(&m_valid, hdr_ref_pct).unwrap_or(0.0).max(0.0);
+        if ref_val > 0.0 && ref_val.is_finite() {
+            let inv_ref = 1.0 / ref_val;
+            for i in 0..npix {
+                let m = model.data[i].max(0.0);
+                lw.data[i] /= (1.0 + m * inv_ref).powf(hdr_str);
+            }
+        }
+    }
+
+    let black_offset = adv.black_sigma.unwrap_or(0.0) * sig_l;
+    let (resolved_stretch, auto_stretch_applied) = if adv.auto_stretch {
+        compute_auto_stretch(&lw.data, &valid, black_offset, sig_l, q, stretch_value)
+    } else {
+        (stretch_value, false)
+    };
+    let q_over_s = q / resolved_stretch;
+
     // Optional bright-star halo taming (`render_pretty.py --tame-halos`).
     let mut tamed_halo_count = 0usize;
     if let Some(ref th) = adv.tame_halos {
         let mut lc = Image::zeros(dw, dh);
-        let inv_s = 1.0 / stretch_value;
+        let inv_s = 1.0 / resolved_stretch;
         for i in 0..npix {
             lc.data[i] = (lum_plane.data[i].max(0.0) * inv_s).min(200.0);
         }
@@ -1678,31 +1739,7 @@ pub fn render_multiband_rgb(
         }
     }
 
-    // Optional Malin diffuse-light HDR compression (`Lw /= (1 + model / ref)^strength`).
-    let mut lw = Image::zeros(dw, dh);
-    for i in 0..npix {
-        lw.data[i] = lum_plane.data[i].max(0.0);
-    }
-    if let Some(hdr_str) = adv.hdr_diffuse_strength
-        && hdr_str > 0.0
-    {
-        let blk = if dw >= 16 && dh >= 16 { 4 } else { 1 };
-        let sm = block_average(&lw, blk);
-        let med_sz = (9usize.min(sm.width).min(sm.height) | 1).max(1);
-        let med = median_filter_2d(&sm, med_sz);
-        let model_sm = artpop_core::psf::gaussian_blur(&med, (hdr_scale / blk as f64).max(0.5))?;
-        let model = zoom_bilinear(&model_sm, dw, dh);
-        let m_valid: Vec<f64> = model.data.iter().enumerate().filter(|&(i, _)| valid[i]).map(|(_, &v)| v).collect();
-        let ref_val = nanpercentile(&m_valid, hdr_ref_pct).unwrap_or(0.0).max(0.0) + 1e-6;
-        let inv_ref = 1.0 / ref_val;
-        for i in 0..npix {
-            let m = model.data[i].max(0.0);
-            lw.data[i] /= (1.0 + m * inv_ref).powf(hdr_str);
-        }
-    }
-
     // Stretch luminance, apply neutral shadows / bright-core desaturation / Lupton clip / OKLab saturation.
-    let black_offset = adv.black_sigma.unwrap_or(0.0) * sig_l;
     let rolloff = adv.hdr_highlight_rolloff;
     let inv_gamma = adv.gamma.map(|g| 1.0 / g);
     let shad = adv.neutral_shadows;
@@ -1762,6 +1799,7 @@ pub fn render_multiband_rgb(
         }
     });
 
+    let (luma_percentiles, black_fraction, saturated_fraction) = rgb_luma_stats(&rgb);
     let diag = RgbDiagnostics {
         width: dw,
         height: dh,
@@ -1775,8 +1813,83 @@ pub fn render_multiband_rgb(
         white_balance_applied: wb_applied,
         psf_match_applied,
         tamed_halo_count,
+        resolved_stretch,
+        auto_stretch_applied,
+        luma_percentiles,
+        black_fraction,
+        saturated_fraction,
     };
     Ok((encode_png(dw, dh, &rgb)?, diag))
+}
+
+/// Calibrate a scale-invariant Lupton asinh `stretch` from sky noise and signal percentiles
+/// so any object/zero-point renders cleanly without manual trial-and-error.
+fn compute_auto_stretch(lw: &[f64], valid: &[bool], black_offset: f64, sig_l: f64, q: f64, fallback: f64) -> (f64, bool) {
+    let thresh = (4.0 * sig_l).max(0.0);
+    let mut sig_pos = Vec::new();
+    let mut all_pos = Vec::new();
+    for (i, &v) in lw.iter().enumerate() {
+        if !valid[i] || !v.is_finite() {
+            continue;
+        }
+        let x = v - black_offset;
+        if x > 0.0 {
+            all_pos.push(x);
+            if x > thresh {
+                sig_pos.push(x);
+            }
+        }
+    }
+    let sample = if sig_pos.len() >= 16 {
+        &mut sig_pos
+    } else if !all_pos.is_empty() {
+        &mut all_pos
+    } else {
+        return (fallback, false);
+    };
+    let p_mid = select_percentile(sample, 75.0);
+    let p_hi = select_percentile(sample, 99.5);
+    if !(p_hi > 0.0 && p_hi.is_finite()) {
+        return (fallback, false);
+    }
+    let s_hi = p_hi * q / (0.88 * q).sinh().max(1e-12);
+    let s_mid = if p_mid > 0.0 { p_mid * q / (0.30 * q).sinh().max(1e-12) } else { s_hi };
+    let mut s = (s_mid * s_hi).sqrt();
+    if sig_l > 0.0 && sig_l.is_finite() {
+        let sky_floor = 14.0 * sig_l;
+        if s < sky_floor {
+            s = sky_floor;
+        }
+    }
+    if s > 0.0 && s.is_finite() { (s, true) } else { (fallback, false) }
+}
+
+/// Fast 256-bin histogram summary of rendered sRGB perceptual luminance (`[p50, p90, p99, p99.9]`,
+/// near-black fraction, and saturated fraction) for automated visual QA.
+fn rgb_luma_stats(rgb: &[u8]) -> ([f64; 4], f64, f64) {
+    let mut hist = [0u64; 256];
+    let n = (rgb.len() / 3) as u64;
+    if n == 0 {
+        return ([0.0; 4], 0.0, 0.0);
+    }
+    for px in rgb.as_chunks::<3>().0 {
+        let y = (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64).round().clamp(0.0, 255.0) as usize;
+        hist[y] += 1;
+    }
+    let pct = |q: f64| -> f64 {
+        let target = ((q / 100.0) * (n - 1) as f64).round() as u64;
+        let mut acc = 0u64;
+        for (i, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc > target {
+                return i as f64 / 255.0;
+            }
+        }
+        1.0
+    };
+    let black = (hist[0] + hist[1] + hist[2]) as f64 / n as f64;
+    let sat = (hist[253] + hist[254] + hist[255]) as f64 / n as f64;
+    ([pct(50.0), pct(90.0), pct(99.0), pct(99.9)], black, sat)
 }
 
 pub struct Series<'a> {
@@ -1985,6 +2098,7 @@ mod tests {
         let adv = RgbAdvancedOptions {
             hue_range: Some([240.0, 15.0]),
             auto_sky: true,
+            auto_stretch: false,
             black_sigma: Some(0.5),
             psf_match_chroma: true,
             white_balance: Some(WhiteBalance::Stars { percentile_low: 20.0, percentile_high: 90.0 }),
@@ -2034,6 +2148,92 @@ mod tests {
         // with caller scales 0.90 / 1.10, eff[0]/eff[2] should be ~2.0 * (0.90 / 1.10) ~= 1.636.
         let ratio = d_reg.effective_scales[0] / d_reg.effective_scales[2];
         assert!((ratio - 2.0 * 0.90 / 1.10).abs() < 0.25, "ratio={ratio}, eff={:?}", d_reg.effective_scales);
+
+        // Verify auto_stretch is scale-invariant across 8 orders of magnitude of flux calibration.
+        let scale_img = |img: &Image, k: f64| Image { width: img.width, height: img.height, data: img.data.iter().map(|v| v * k).collect() };
+        let b0_lo = scale_img(&b0, 1e-4);
+        let b1_lo = scale_img(&b1, 1e-4);
+        let b2_lo = scale_img(&b2, 1e-4);
+        let b0_hi = scale_img(&b0, 1e+4);
+        let b1_hi = scale_img(&b1, 1e+4);
+        let b2_hi = scale_img(&b2, 1e+4);
+        let adv_auto = RgbAdvancedOptions {
+            hue_range: Some([240.0, 15.0]),
+            auto_sky: true,
+            auto_stretch: true,
+            black_sigma: Some(0.5),
+            white_balance: Some(WhiteBalance::Percentile { q: 99.0 }),
+            hdr_diffuse_strength: Some(0.5),
+            hdr_diffuse_scale: Some(20.0),
+            saturation: Some(1.2),
+            neutral_shadows: Some(0.12),
+            ..Default::default()
+        };
+        let bands_lo = [
+            BandInput { image: &b0_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None },
+            BandInput { image: &b1_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None },
+            BandInput { image: &b2_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None },
+        ];
+        let bands_hi = [
+            BandInput { image: &b0_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None },
+            BandInput { image: &b1_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None },
+            BandInput { image: &b2_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None },
+        ];
+        let (png_lo, d_lo) = render_multiband_rgb(&bands_lo, false, 10.0, 5.0, 0.0, Origin::Lower, 256, &adv_auto).unwrap();
+        let (png_hi, d_hi) = render_multiband_rgb(&bands_hi, false, 10.0, 5.0, 0.0, Origin::Lower, 256, &adv_auto).unwrap();
+        assert!(d_lo.auto_stretch_applied && d_hi.auto_stretch_applied);
+        let stretch_ratio = d_hi.resolved_stretch / d_lo.resolved_stretch;
+        assert!((stretch_ratio / 1e8 - 1.0).abs() < 1e-6, "stretch_ratio={stretch_ratio}");
+        assert_eq!(png_lo, png_hi, "auto_stretch PNG should be bit-identical across 8 orders of magnitude of flux scale");
+        assert!(d_lo.luma_percentiles[2] > 0.25 && d_lo.saturated_fraction < 0.05, "luma={:?} sat={}", d_lo.luma_percentiles, d_lo.saturated_fraction);
+
+        // Verify WhiteBalance::Stars ignores asymmetric empty-sky noise peaks on sparse star fields.
+        let mut s_b = Image::zeros(w, h);
+        let mut s_g = Image::zeros(w, h);
+        let mut s_r = Image::zeros(w, h);
+        let mut rng_state = 0x1234_5678_9abc_def0u64;
+        let mut next_n = || -> f64 {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng_state >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+        };
+        for i in 0..(w * h) {
+            s_b.data[i] = 0.05 * next_n();
+            s_g.data[i] = 0.15 * next_n();
+            s_r.data[i] = 0.40 * next_n(); // 8x noisier red sky
+        }
+        // Place 20 genuine neutral-white stars (equal flux in B, G, R)
+        for k in 0..20 {
+            let sx = 14.0 + ((k * 23) % (w - 28)) as f64;
+            let sy = 14.0 + ((k * 37) % (h - 28)) as f64;
+            for y in 0..h {
+                for x in 0..w {
+                    let r2 = (x as f64 - sx).powi(2) + (y as f64 - sy).powi(2);
+                    if r2 < 25.0 {
+                        let gval = 25.0 * (-r2 / (2.0 * 1.4 * 1.4)).exp();
+                        s_b.data[y * w + x] += gval;
+                        s_g.data[y * w + x] += gval;
+                        s_r.data[y * w + x] += gval;
+                    }
+                }
+            }
+        }
+        let sparse_bands = [
+            BandInput { image: &s_b, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_g"), hue_deg: None },
+            BandInput { image: &s_g, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_r"), hue_deg: None },
+            BandInput { image: &s_r, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_i"), hue_deg: None },
+        ];
+        let adv_sparse = RgbAdvancedOptions {
+            auto_sky: true,
+            auto_stretch: true,
+            white_balance: Some(WhiteBalance::Stars { percentile_low: 25.0, percentile_high: 90.0 }),
+            ..Default::default()
+        };
+        let (_, d_sp) = render_multiband_rgb(&sparse_bands, false, 10.0, 5.0, 0.0, Origin::Lower, 256, &adv_sparse).unwrap();
+        assert!(d_sp.white_balance_applied);
+        // True stars are neutral white; scales must stay close to 1.0 (not skewed 5x by noisy red sky).
+        for sc in &d_sp.effective_scales {
+            assert!((sc - 1.0).abs() < 0.15, "sky noise corrupted star WB: {:?}", d_sp.effective_scales);
+        }
 
         // Validation guardrails.
         assert!(render_multiband_rgb(&bands[..1], false, 8.0, 5.0, 0.0, Origin::Lower, 256, &RgbAdvancedOptions::default()).is_err());

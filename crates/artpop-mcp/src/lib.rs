@@ -335,17 +335,17 @@ impl ServerHandler for ArtpopMcp {
         let id = def.id;
         let (env, inline_png) = tokio::task::spawn_blocking(move || {
             let env = svc.execute(id, args.clone());
-            let png = if env.status == "completed" && matches!(id, "image.preview" | "image.rgb") {
+            let png = if env.status == "completed" && matches!(id, "image.preview" | "image.rgb" | "simulate.run") {
                 let direct = env
                     .result
                     .as_ref()
-                    .and_then(|r| r.get("preview_artifact_id"))
+                    .and_then(|r| r.get("preview_artifact_id").or_else(|| r.get("rgb_preview_artifact_id")))
                     .and_then(Value::as_str)
                     .and_then(|pid| svc.store.load(pid, "/result/preview_artifact_id", &["preview"]).ok())
                     .and_then(|l| l.bytes("png").ok());
                 match direct {
                     Some(b) if b.len() <= MAX_INLINE_PREVIEW_BYTES => Some(b),
-                    Some(_) => {
+                    Some(_) if matches!(id, "image.preview" | "image.rgb") => {
                         // Full PNG remains stored in the artifact; render a compact inline copy in memory
                         // without writing orphan preview artifacts to disk.
                         let mut compact = None;
@@ -359,7 +359,7 @@ impl ServerHandler for ArtpopMcp {
                         }
                         compact
                     }
-                    None => None,
+                    _ => None,
                 }
             } else {
                 None

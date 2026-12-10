@@ -470,3 +470,139 @@ async fn mcp_core_profile_and_config_defaults() {
     assert_eq!(non_core.is_error, Some(false));
     client.cancel().await.unwrap();
 }
+
+#[test]
+fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
+    let d = Dir::new("init-skills-rgb-clean");
+    let fake_home = d.0.join("home");
+    let proj = d.0.join("artpop-rust-simulation");
+    std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+
+    // 1. `artpop-rust init <dir>` creates project workspace + installs all 5 project-level skills + output dir.
+    let init_out = Command::new(BIN)
+        .env("HOME", &fake_home)
+        .env("CLAUDECODE", "1")
+        .env_remove("CURSOR_AGENT")
+        .env_remove("CURSOR_TRACE_ID")
+        .env_remove("CURSOR_SESSION_ID")
+        .env_remove("CODEX_SANDBOX")
+        .env_remove("CODEX_THREAD_ID")
+        .args(["init", proj.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "stderr: {}", String::from_utf8_lossy(&init_out.stderr));
+    let init_val: Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    assert_eq!(init_val["scope"], "project");
+    assert_eq!(init_val["harnesses"], json!(["claude"]));
+    assert!(proj.join("output").is_dir());
+    assert!(proj.join(".agents/skills/simulate-astro-object/SKILL.md").is_file());
+    assert!(proj.join(".claude/skills/simulate-astro-object/SKILL.md").is_file());
+
+    // 2. `artpop-rust skills show` prints the primary playbook skill directly.
+    let show_out = Command::new(BIN).args(["skills", "show"]).output().unwrap();
+    assert!(show_out.status.success());
+    let show_txt = String::from_utf8(show_out.stdout).unwrap();
+    assert!(show_txt.contains("name: simulate-astro-object"), "{show_txt}");
+
+    // 3. `artpop-rust skills install` defaults to project scope (`--path`).
+    let proj2 = d.0.join("proj-default-scope");
+    let sk_out = Command::new(BIN)
+        .env("HOME", &fake_home)
+        .env_remove("CLAUDECODE")
+        .env_remove("CURSOR_AGENT")
+        .env_remove("CURSOR_TRACE_ID")
+        .env_remove("CURSOR_SESSION_ID")
+        .args(["skills", "install", "--path", proj2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(sk_out.status.success(), "stderr: {}", String::from_utf8_lossy(&sk_out.stderr));
+    let sk_val: Value = serde_json::from_slice(&sk_out.stdout).unwrap();
+    assert_eq!(sk_val["scope"], "project");
+    assert_eq!(sk_val["detection_source"], "home_fallback");
+    assert!(proj2.join(".agents/skills/simulate-astro-object/SKILL.md").is_file());
+
+    // 4. `artpop-rust rgb` accepts observation `sha256:...` artifact IDs directly (no FITS export needed!)
+    //    and `artpop-rust clean` prunes cached artifacts cleanly.
+    let art_dir = d.0.join("art-store");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/lsst_feh_m1.00_10gyr_iso.csv");
+    let iso_out = Command::new(BIN)
+        .args([
+            "--artifact-dir",
+            art_dir.to_str().unwrap(),
+            "isochrone",
+            "import",
+            "--set",
+            "format=csv",
+            "--set",
+            &format!("path={}", serde_json::to_string(fixture.to_str().unwrap()).unwrap()),
+            "--set",
+            r#"magnitude_columns={"LSST_g":"LSST_g","LSST_r":"LSST_r","LSST_i":"LSST_i"}"#,
+            "--set",
+            "magnitude_system=AB",
+            "--get",
+            "/result/isochrone_artifact_id",
+        ])
+        .output()
+        .unwrap();
+    assert!(iso_out.status.success(), "{}", String::from_utf8_lossy(&iso_out.stderr));
+    let iso_id = String::from_utf8(iso_out.stdout).unwrap().trim().to_string();
+
+    let sim_req = json!({
+        "schema_version": "1",
+        "population": { "isochrone": { "artifact_id": iso_id }, "normalization": { "kind": "count", "value": 8000 }, "distance": { "value": 3, "unit": "Mpc" } },
+        "source": { "spatial_model": { "kind": "plummer", "scale_radius": { "value": 40, "unit": "pc" } }, "geometry": { "width": 81, "height": 81, "pixel_scale_arcsec": 0.2 } },
+        "psf": { "kind": "gaussian", "fwhm": { "value": 0.6, "unit": "arcsec" }, "width": 15, "height": 15 },
+        "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4.0 },
+        "observations": [
+            { "bandpass": "LSST_g", "exposure_s": 600, "sky_sb_mag_arcsec2": 22.0 },
+            { "bandpass": "LSST_r", "exposure_s": 600, "sky_sb_mag_arcsec2": 21.0 },
+            { "bandpass": "LSST_i", "exposure_s": 600, "sky_sb_mag_arcsec2": 20.5 }
+        ],
+        "render": { "kind": "artificial" },
+        "execution": { "seed": 42 }
+    });
+    let mut sim_child = Command::new(BIN)
+        .args(["--artifact-dir", art_dir.to_str().unwrap(), "simulate", "run", "--input", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    sim_child.stdin.take().unwrap().write_all(sim_req.to_string().as_bytes()).unwrap();
+    let sim_out = sim_child.wait_with_output().unwrap();
+    assert!(sim_out.status.success(), "{}", String::from_utf8_lossy(&sim_out.stderr));
+    let sim_val: Value = serde_json::from_slice(&sim_out.stdout).unwrap();
+    let obs = sim_val["result"]["stages"]["observations"].as_array().unwrap();
+    let g_id = obs[0]["observation_artifact_id"].as_str().unwrap();
+    let r_id = obs[1]["observation_artifact_id"].as_str().unwrap();
+    let i_id = obs[2]["observation_artifact_id"].as_str().unwrap();
+
+    let rgb_png = proj.join("output/from_artifacts.png");
+    let rgb_out = Command::new(BIN)
+        .args([
+            "--artifact-dir",
+            art_dir.to_str().unwrap(),
+            "rgb",
+            rgb_png.to_str().unwrap(),
+            &format!("LSST_g={g_id}"),
+            &format!("LSST_r={r_id}"),
+            &format!("LSST_i={i_id}"),
+            "--preset",
+            "galaxy",
+        ])
+        .output()
+        .unwrap();
+    assert!(rgb_out.status.success(), "{}", String::from_utf8_lossy(&rgb_out.stderr));
+    assert!(rgb_png.is_file());
+    assert_eq!(&std::fs::read(&rgb_png).unwrap()[1..4], b"PNG");
+
+    let clean_out = Command::new(BIN)
+        .args(["--artifact-dir", art_dir.to_str().unwrap(), "clean"])
+        .output()
+        .unwrap();
+    assert!(clean_out.status.success());
+    let clean_val: Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert!(clean_val["removed_entries"].as_u64().unwrap() >= 3);
+    assert!(clean_val["reclaimed_bytes"].as_u64().unwrap() > 0);
+}

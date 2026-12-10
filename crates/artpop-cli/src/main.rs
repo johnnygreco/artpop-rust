@@ -22,7 +22,9 @@ use std::path::PathBuf;
     long_about = None,
     after_help = "\
 Quick start:
-  artpop-rust setup                                     Auto-detect Cursor/Claude/Codex, install skills, and configure MCP
+  artpop-rust init ./artpop-rust-simulation             Create a project workspace with bundled Agent Skills (zero restart needed)
+  artpop-rust skills show                               Read the end-to-end simulation playbook skill directly in this session
+  artpop-rust setup                                     Auto-detect AI harnesses, install skills, and register MCP
   artpop-rust rgb out.png F062=a.fits F106=b.fits F184=c.fits --preset cluster
   artpop-rust operations [DOMAIN]                       List all 69 operations (or filter by domain)
   artpop-rust <domain> --help                           List operations in a domain (e.g. `population --help`)
@@ -30,6 +32,7 @@ Quick start:
   artpop-rust example <operation>                       Print a ready-to-run JSON request for any operation
   artpop-rust population build --input pop.json --seed 42 --format text
   artpop-rust batch --input -                           Stream JSONL requests over one warm cached process
+  artpop-rust clean                                     Prune cached artifacts from the artifact store
   artpop-rust mcp serve                                 Start the MCP stdio server for AI agents
   artpop-rust mcp config                                Print a ready-to-paste MCP client configuration"
 )]
@@ -98,15 +101,23 @@ enum Command {
         /// Operation ID (e.g. `simulate.run`) or MCP tool name.
         operation: String,
     },
-    /// Auto-detect Cursor / Claude Code / Codex, install bundled skills, and configure MCP in one command.
+    /// Create/initialize a project simulation workspace with bundled Agent Skills (default: project scope, zero restart).
+    Init(InitArgs),
+    /// Auto-detect AI harnesses, install bundled skills, and configure MCP in one command.
     Setup(SetupArgs),
-    /// List or install bundled Agent Skills embedded in this binary.
+    /// List, inspect, or install bundled Agent Skills embedded in this binary.
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
     },
-    /// Directly render a presentation-grade RGB PNG from 2+ aligned FITS files (`artpop-rust rgb out.png F062=a.fits ...`).
+    /// Directly render a presentation-grade RGB PNG from 2+ aligned FITS files or artifact IDs (`artpop-rust rgb out.png F062=a.fits ...`).
     Rgb(RgbCliArgs),
+    /// Prune cached artifacts from the artifact store (`~/.artpop-rust/artifacts` or `--artifact-dir`).
+    Clean {
+        /// Preview what would be removed without deleting files.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Model Context Protocol server and client config helper.
     Mcp {
         #[command(subcommand)]
@@ -201,6 +212,10 @@ enum AgentArg {
     Cursor,
     Claude,
     Codex,
+    #[value(alias = "opencode")]
+    OpenCode,
+    Windsurf,
+    Gemini,
     All,
 }
 
@@ -218,8 +233,30 @@ enum McpCmdArg {
 }
 
 #[derive(Args)]
+struct InitArgs {
+    /// Target project directory (created if absent; defaults to current directory).
+    #[arg(value_name = "DIR")]
+    dir: Option<PathBuf>,
+    /// Target harness(es): `auto` (detect active/installed), `cursor`, `claude`, `codex`, `opencode`, `windsurf`, `gemini`, or `all`.
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "auto")]
+    agent: Vec<AgentArg>,
+    /// Install skills globally into `$HOME` instead of project-level.
+    #[arg(long)]
+    global: bool,
+    /// Also register the MCP server config for detected harnesses (optional; CLI works immediately without restart).
+    #[arg(long)]
+    with_mcp: bool,
+    /// Copy skill files into harness directories instead of using relative symlinks.
+    #[arg(long)]
+    copy: bool,
+    /// Preview all planned actions without creating or writing files.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
 struct SetupArgs {
-    /// Target harness(es): `auto` (detect installed), `cursor`, `claude`, `codex`, or `all`.
+    /// Target harness(es): `auto` (detect active/installed), `cursor`, `claude`, `codex`, `opencode`, `windsurf`, `gemini`, or `all`.
     #[arg(long, value_enum, value_delimiter = ',', default_value = "auto")]
     agent: Vec<AgentArg>,
     /// Install globally (`~/.agents`, `~/.cursor`, `~/.claude.json`, `~/.codex`) or into the current project.
@@ -240,6 +277,9 @@ struct SetupArgs {
     /// Tool surface advertised by MCP `tools/list`: `core` (curated 23-tool subset, default) or `full` (all 69).
     #[arg(long, value_enum, default_value_t = McpProfileArg::Core)]
     profile: McpProfileArg,
+    /// Copy skill files into harness directories instead of symlinking.
+    #[arg(long)]
+    copy: bool,
     /// Preview all planned skill/config changes without writing any files.
     #[arg(long)]
     dry_run: bool,
@@ -249,17 +289,37 @@ struct SetupArgs {
 enum SkillsAction {
     /// List bundled Agent Skills embedded in this binary.
     List,
-    /// Install bundled Agent Skills into `~/.agents/skills` (and symlink into detected harnesses).
+    /// Print an embedded skill's `SKILL.md` directly (for zero-restart same-session agent use).
+    Show {
+        /// Skill name (default: `simulate-astro-object`).
+        name: Option<String>,
+        /// Print all bundled skills concatenated.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Install bundled Agent Skills (defaults to project scope `./.agents/skills` + active/detected harnesses).
     Install {
-        /// Target harness(es): `auto` (default), `cursor`, `claude`, `codex`, or `all`.
+        /// Target harness(es): `auto` (default), `cursor`, `claude`, `codex`, `opencode`, `windsurf`, `gemini`, or `all`.
         #[arg(long, value_enum, value_delimiter = ',', default_value = "auto")]
         agent: Vec<AgentArg>,
-        /// Install into the current project (`./.agents/skills`, `./.cursor/skills`, ...) instead of `$HOME`.
+        /// Scope: `project` (default) or `global`.
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
+        /// Shorthand for `--scope project` (default).
         #[arg(long)]
         project: bool,
-        /// Custom canonical directory for skills.
+        /// Shorthand for `--scope global`.
+        #[arg(long)]
+        global: bool,
+        /// Target project directory when installing at project scope (created if absent; default: cwd).
+        #[arg(long, value_name = "DIR")]
+        path: Option<PathBuf>,
+        /// Custom canonical directory for skills (overrides `<base>/.agents/skills`).
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
+        /// Copy skill files into harness directories instead of symlinking.
+        #[arg(long)]
+        copy: bool,
         /// Preview actions without writing files.
         #[arg(long)]
         dry_run: bool,
@@ -286,18 +346,21 @@ enum RgbWbArg {
 struct RgbCliArgs {
     /// Output PNG path (e.g. `m13.png`).
     output: PathBuf,
-    /// Two or more aligned FITS inputs (`F062=path.fits` or `path.fits` with filter in filename/FITS header).
+    /// Two or more aligned FITS inputs or observation artifact IDs (`F062=path.fits`, `F062=sha256:...`, or `path.fits`).
     #[arg(required = true, num_args = 2..)]
     bands: Vec<String>,
-    /// Rendering preset (`cluster` default: Rector/STScI warm hues, PSF-matched chroma, Malin HDR, OKLab).
+    /// Rendering preset (`cluster` default: Rector/STScI warm hues, auto-stretch, PSF-matched chroma, Malin HDR, OKLab).
     #[arg(long, value_enum, default_value_t = RgbPresetArg::Cluster)]
     preset: RgbPresetArg,
     /// Hue endpoints `BLUE,RED` in degrees (e.g. `240,15`).
     #[arg(long, value_name = "BLUE,RED")]
     hue_range: Option<String>,
-    /// Asinh linear stretch scale (smaller = brighter midtones; overrides preset).
+    /// Explicit asinh linear stretch scale (disables auto-stretch; smaller = brighter midtones).
     #[arg(long)]
     stretch: Option<f64>,
+    /// Disable automatic scale-invariant stretch calibration.
+    #[arg(long)]
+    no_auto_stretch: bool,
     /// Asinh softening parameter Q (overrides preset).
     #[arg(long)]
     q: Option<f64>,
@@ -908,9 +971,11 @@ fn main() {
                 }
             }
         }
+        Command::Init(a) => run_init_cli(&g, a),
         Command::Setup(a) => run_setup_cli(&g, a),
         Command::Skills { action } => run_skills_cli(&g, action),
         Command::Rgb(a) => run_rgb_cli(&g, a),
+        Command::Clean { dry_run } => run_clean_cli(&g, dry_run),
         Command::Mcp { action } => match action {
             McpAction::Serve { transport, profile, allow_path, unrestricted_paths } => {
                 if transport != "stdio" {
@@ -1041,6 +1106,9 @@ fn parse_agent_targets(args: &[AgentArg]) -> (Vec<setup::Harness>, bool) {
             AgentArg::Cursor => setup::Harness::Cursor,
             AgentArg::Claude => setup::Harness::Claude,
             AgentArg::Codex => setup::Harness::Codex,
+            AgentArg::OpenCode => setup::Harness::OpenCode,
+            AgentArg::Windsurf => setup::Harness::Windsurf,
+            AgentArg::Gemini => setup::Harness::Gemini,
             AgentArg::Auto | AgentArg::All => unreachable!(),
         };
         if !out.contains(&h) {
@@ -1056,11 +1124,14 @@ fn print_setup_summary(g: &Global, result: &Value) {
     if want_text {
         let dry = result["dry_run"].as_bool().unwrap_or(false);
         let harnesses: Vec<&str> = result["harnesses"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let det = result["detection_source"].as_str().unwrap_or("auto");
         println!(
-            "{}artpop-rust setup (scope: {}, detected harnesses: {})",
+            "{}artpop-rust setup (scope: {}, target: {}, harnesses: {} [{}])",
             if dry { "[dry-run] " } else { "" },
-            result["scope"].as_str().unwrap_or("global"),
-            if harnesses.is_empty() { "none (installed canonical skills only)".into() } else { harnesses.join(", ") }
+            result["scope"].as_str().unwrap_or("project"),
+            result["target_dir"].as_str().unwrap_or("."),
+            if harnesses.is_empty() { "none (installed canonical .agents/skills)".into() } else { harnesses.join(", ") },
+            det,
         );
         if let Some(dir) = result["canonical_skills_dir"].as_str()
             && result["skills"].as_array().is_some_and(|a| !a.is_empty())
@@ -1069,6 +1140,12 @@ fn print_setup_summary(g: &Global, result: &Value) {
             for h in &harnesses {
                 println!("    linked -> {h}");
             }
+        }
+        if let Some(entry) = result["entry_skill"].as_str() {
+            println!("  entry skill -> {entry}");
+        }
+        if let Some(out_dir) = result.get("output_dir").and_then(Value::as_str) {
+            println!("  output dir  -> {out_dir}");
         }
         if let Some(mcps) = result["mcp"].as_array() {
             for m in mcps {
@@ -1104,6 +1181,69 @@ fn print_setup_summary(g: &Global, result: &Value) {
     }
 }
 
+fn resolve_target_dir(raw: Option<PathBuf>) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match raw {
+        Some(p) => {
+            let abs = if p.is_absolute() { p } else { cwd.join(p) };
+            artpop_service::config::normalize(&abs)
+        }
+        None => artpop_service::config::normalize(&cwd),
+    }
+}
+
+fn run_init_cli(g: &Global, a: InitArgs) -> i32 {
+    let home = match user_home_dir() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 5;
+        }
+    };
+    let target = resolve_target_dir(a.dir);
+    let scope = if a.global { setup::Scope::Global } else { setup::Scope::Project };
+    if scope == setup::Scope::Project && !a.dry_run
+        && let Err(e) = std::fs::create_dir_all(&target)
+    {
+        eprintln!("init failed: create {}: {e}", target.display());
+        return 5;
+    }
+    let out_dir = target.join("output");
+    if scope == setup::Scope::Project && !a.dry_run
+        && let Err(e) = std::fs::create_dir_all(&out_dir)
+    {
+        eprintln!("init failed: create {}: {e}", out_dir.display());
+        return 5;
+    }
+    let exe = std::env::current_exe().ok();
+    let (agents, auto_detect) = parse_agent_targets(&a.agent);
+    let opts = setup::SetupOptions {
+        agents,
+        auto_detect,
+        scope,
+        install_skills: true,
+        configure_mcp: a.with_mcp,
+        custom_skills_dir: None,
+        mcp_command: setup::McpCommandMode::Auto,
+        mcp_profile_full: false,
+        copy_skills: a.copy,
+        dry_run: a.dry_run,
+    };
+    match setup::run_setup_with_roots(&home, &target, exe.as_deref(), &opts) {
+        Ok(mut res) => {
+            if scope == setup::Scope::Project {
+                res["output_dir"] = json!(out_dir);
+            }
+            print_setup_summary(g, &res);
+            0
+        }
+        Err(e) => {
+            eprintln!("init failed: {e}");
+            5
+        }
+    }
+}
+
 fn run_setup_cli(g: &Global, a: SetupArgs) -> i32 {
     let home = match user_home_dir() {
         Ok(h) => h,
@@ -1131,6 +1271,7 @@ fn run_setup_cli(g: &Global, a: SetupArgs) -> i32 {
             McpCmdArg::Uvx => setup::McpCommandMode::Uvx,
         },
         mcp_profile_full: a.profile == McpProfileArg::Full,
+        copy_skills: a.copy,
         dry_run: a.dry_run,
     };
     match setup::run_setup_with_roots(&home, &cwd, exe.as_deref(), &opts) {
@@ -1168,7 +1309,38 @@ fn run_skills_cli(g: &Global, action: SkillsAction) -> i32 {
             }
             0
         }
-        SkillsAction::Install { agent, project, dir, dry_run } => {
+        SkillsAction::Show { name, all } => {
+            if all {
+                for (i, s) in setup::BUNDLED_SKILLS.iter().enumerate() {
+                    if i > 0 {
+                        println!("\n================================================================================\n");
+                    }
+                    if let Some(md) = s.files.iter().find(|f| f.rel_path == "SKILL.md") {
+                        print!("{}", md.contents);
+                    }
+                }
+                return 0;
+            }
+            let target_name = name.as_deref().unwrap_or(setup::ENTRY_SKILL_NAME);
+            match setup::find_bundled_skill(target_name) {
+                Some(s) => {
+                    if let Some(md) = s.files.iter().find(|f| f.rel_path == "SKILL.md") {
+                        print!("{}", md.contents);
+                    }
+                    0
+                }
+                None => {
+                    let avail: Vec<&str> = setup::BUNDLED_SKILLS.iter().map(|s| s.name).collect();
+                    eprintln!("Unknown skill '{target_name}'. Available skills: {}", avail.join(", "));
+                    2
+                }
+            }
+        }
+        SkillsAction::Install { agent, scope, project, global, path, dir, copy, dry_run } => {
+            if project && global {
+                eprintln!("error: specify at most one of --project or --global");
+                return 2;
+            }
             let home = match user_home_dir() {
                 Ok(h) => h,
                 Err(e) => {
@@ -1176,20 +1348,33 @@ fn run_skills_cli(g: &Global, action: SkillsAction) -> i32 {
                     return 5;
                 }
             };
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let resolved_scope = if global || scope == Some(ScopeArg::Global) {
+                setup::Scope::Global
+            } else {
+                let _ = project;
+                setup::Scope::Project
+            };
+            let target = resolve_target_dir(path);
+            if resolved_scope == setup::Scope::Project && !dry_run
+                && let Err(e) = std::fs::create_dir_all(&target)
+            {
+                eprintln!("skills install failed: create {}: {e}", target.display());
+                return 5;
+            }
             let (agents, auto_detect) = parse_agent_targets(&agent);
             let opts = setup::SetupOptions {
                 agents,
                 auto_detect,
-                scope: if project { setup::Scope::Project } else { setup::Scope::Global },
+                scope: resolved_scope,
                 install_skills: true,
                 configure_mcp: false,
                 custom_skills_dir: dir,
                 mcp_command: setup::McpCommandMode::Auto,
                 mcp_profile_full: false,
+                copy_skills: copy,
                 dry_run,
             };
-            match setup::run_setup_with_roots(&home, &cwd, None, &opts) {
+            match setup::run_setup_with_roots(&home, &target, None, &opts) {
                 Ok(res) => {
                     print_setup_summary(g, &res);
                     0
@@ -1201,6 +1386,68 @@ fn run_skills_cli(g: &Global, action: SkillsAction) -> i32 {
             }
         }
     }
+}
+
+fn dir_size_recursive(path: &std::path::Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else { return 0 };
+    let mut sum = 0u64;
+    for e in rd.flatten() {
+        let p = e.path();
+        if let Ok(md) = e.metadata() {
+            if md.is_dir() {
+                sum = sum.saturating_add(dir_size_recursive(&p));
+            } else {
+                sum = sum.saturating_add(md.len());
+            }
+        }
+    }
+    sum
+}
+
+fn run_clean_cli(g: &Global, dry_run: bool) -> i32 {
+    let cfg = config(g);
+    let objects_dir = cfg.artifact_root.join("objects");
+    let staging_dir = cfg.artifact_root.join("staging");
+    let mut removed_objects = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    for sub in [&objects_dir, &staging_dir] {
+        if let Ok(rd) = std::fs::read_dir(sub) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let sz = if p.is_dir() { dir_size_recursive(&p) } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
+                reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+                removed_objects += 1;
+                if !dry_run {
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+    let summary = json!({
+        "dry_run": dry_run,
+        "artifact_root": cfg.artifact_root,
+        "removed_entries": removed_objects,
+        "reclaimed_bytes": reclaimed_bytes,
+    });
+    let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && g.get.is_none() && !g.pretty);
+    if want_text {
+        println!(
+            "{}artpop-rust clean: {} entries ({}) in {}",
+            if dry_run { "[dry-run] " } else { "" },
+            removed_objects,
+            fmt_bytes(reclaimed_bytes),
+            cfg.artifact_root.display()
+        );
+    } else if g.pretty || std::io::stdout().is_terminal() {
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    } else {
+        println!("{}", serde_json::to_string(&summary).unwrap());
+    }
+    0
 }
 
 fn infer_filter_from_filename_or_cards(path: &std::path::Path, cards: &[String]) -> Option<(String, f64)> {
@@ -1241,6 +1488,9 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
     let (def_q, def_stretch, mut adv) = resolve_rgb_preset(Some(preset));
     let q = a.q.unwrap_or(def_q);
     let stretch = a.stretch.unwrap_or(def_stretch);
+    if a.stretch.is_some() || a.no_auto_stretch {
+        adv.auto_stretch = false;
+    }
 
     if let Some(ref hr) = a.hue_range {
         let parts: Vec<&str> = hr.split(',').collect();
@@ -1289,12 +1539,48 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
     let mut loaded = Vec::with_capacity(a.bands.len());
     let mut labels = Vec::with_capacity(a.bands.len());
     let mut wavelengths = Vec::with_capacity(a.bands.len());
+    let mut svc_opt: Option<Service> = None;
     for raw in &a.bands {
-        let (explicit_band, path_str) = match raw.split_once('=') {
-            Some((b, p)) if !b.contains('/') && !b.contains('\\') && !b.contains('.') => (Some(b.trim()), p),
+        let (explicit_band, spec_str) = match raw.split_once('=') {
+            Some((b, p)) if !b.contains('/') && !b.contains('\\') && !b.contains('.') && !b.contains(':') => (Some(b.trim()), p),
             _ => (None, raw.as_str()),
         };
-        let path = PathBuf::from(path_str);
+        if spec_str.starts_with("sha256:") {
+            let svc = svc_opt.get_or_insert_with(|| Service::new(config(g)));
+            let l = match svc.store.load(spec_str, "/bands", &["image", "observation", "psf", "spatial_grid"]) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("error loading artifact {spec_str}: {}", e.message);
+                    return 3;
+                }
+            };
+            let member = match l.manifest.kind.as_str() {
+                "observation" => "image",
+                "psf" => "kernel",
+                "spatial_grid" => "weights",
+                _ => "image",
+            };
+            let img = match artpop_service::codec::read_image(&l, member) {
+                Ok(im) => im,
+                Err(e) => {
+                    eprintln!("error reading artifact {spec_str} plane '{member}': {}", e.message);
+                    return 5;
+                }
+            };
+            let meta_bp = l.manifest.metadata.get("bandpass").and_then(Value::as_str);
+            let (label, wl) = if let Some(bp) = explicit_band {
+                (bp.to_string(), filter_wavelength_um(bp))
+            } else if let Some(bp) = meta_bp {
+                (bp.to_string(), filter_wavelength_um(bp))
+            } else {
+                (spec_str.to_string(), None)
+            };
+            loaded.push(img);
+            labels.push(label);
+            wavelengths.push(wl);
+            continue;
+        }
+        let path = PathBuf::from(spec_str);
         let fits = match artpop_io::fits::read_image(&path, a.hdu, None) {
             Ok(f) => f,
             Err(e) => {
@@ -1345,7 +1631,7 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
         "wavelengths_um": wavelengths,
         "preset": preset,
         "q": q,
-        "stretch": stretch,
+        "stretch": diag.resolved_stretch,
         "diagnostics": diag,
     });
     if g.format == Some(Format::Text) {

@@ -4,19 +4,31 @@ A Rust port of [ArtPop](https://github.com/ArtificialStellarPopulations/ArtPop) 
 
 **Status:** all 69 operations (the 68 original operations in the [CLI/MCP contract](docs/CLI_MCP_CONTRACT.md) plus `psf.transform`) are implemented and covered by tests, along with native King (1962) profiles, exact `effective_area_m2` filter calibration, per-band empirical PSFs in `simulate.run`, HDR/white-balanced `image.rgb`, curated MCP tool profiles, and bundled Agent Skills in [`skills/`](skills/). Parity with ArtPop and performance were measured against the built binary; see [Implementation status](docs/IMPLEMENTATION_STATUS.md) and [Benchmark results](docs/BENCHMARK_RESULTS.md).
 
+## Try it with your AI agent
+
+Paste this prompt into **Claude Code, Cursor, Codex, OpenCode, Windsurf, or Gemini CLI** and replace `<object to simulate>` with anything made of stars (e.g., `Omega Centauri`, `a dwarf spiral galaxy`, `the Sombrero Galaxy with Roman`, `an ultra-diffuse galaxy with Rubin/LSST`):
+
+> Install `artpop-rust` (`uv tool install artpop-rust` or `curl -fsSL https://raw.githubusercontent.com/johnnygreco/artpop-rust/main/install.sh | sh`), initialize a project workspace (e.g. `artpop-rust init ./artpop-rust-simulation`) with its project-level skills (unless I ask for global), read the `simulate-astro-object` skill, and simulate **`<object to simulate>`**. Visually inspect the result and save a pretty, shareable PNG (only keep FITS files if I ask).
+
+Why this works out of the box in a single session:
+- `artpop-rust init ./artpop-rust-simulation` creates the project workspace, detects the active/installed AI harness, and installs all 5 version-locked Agent Skills at the project level with portable relative links (no client restart required — drive via CLI immediately).
+- `simulate.run` supports `outputs.rgb` with scale-invariant **`auto_stretch`** so one call writes a clean, presentation-grade color PNG directly from memory (no intermediate FITS clutter unless `export_formats: ["fits"]` is requested).
+
 ## Install
 
 ### Recommended: `uv` (native Rust binary wheel from PyPI, zero Python runtime)
 
 ```bash
 uv tool install artpop-rust
-artpop-rust setup                           # auto-detects Cursor / Claude Code / Codex, installs skills, configures MCP
+artpop-rust init ./artpop-rust-simulation   # project workspace + bundled skills (zero restart)
+# Or global skills + MCP config:
+artpop-rust setup
 ```
 
 Or run ephemerally with zero install via `uvx`:
 
 ```bash
-uvx artpop-rust setup
+uvx artpop-rust init ./artpop-rust-simulation
 uvx artpop-rust rgb out.png F062=a.fits F106=b.fits F184=c.fits --preset cluster
 ```
 
@@ -77,18 +89,21 @@ $B data fetch --set photometric_system=Roman                                  # 
 Ready-to-install skills for Cursor, Claude Code, Codex, and other Agent Skills clients are both embedded directly in the `artpop-rust` binary and published under top-level [`skills/`](skills/):
 
 ```bash
-# Built-in (version-locked to your installed binary; auto-detects Cursor / Claude Code / Codex)
-artpop-rust setup                           # installs skills + configures MCP
-artpop-rust skills install                  # installs skills only
+# Built-in (version-locked to your installed binary; auto-detects active/installed AI harnesses)
+artpop-rust init ./artpop-rust-simulation   # project workspace + project-level skills (default, zero restart)
+artpop-rust skills install                  # install project-level skills into cwd (`--global` for $HOME)
+artpop-rust skills show                     # print the primary `simulate-astro-object` playbook directly
+artpop-rust setup                           # global skills + MCP config for Cursor / Claude Code / Codex
 
 # Or via the open Skills CLI
 npx skills add johnnygreco/artpop-rust
 ```
 
-- [`skills/artpop-operator`](skills/artpop-operator/SKILL.md) — driving `artpop-rust` cleanly over MCP or CLI (`simulate.run`, `batch --ephemeral`, `MJy/sr` calibration, artifact reuse).
+- [`skills/simulate-astro-object`](skills/simulate-astro-object/SKILL.md) — primary end-to-end playbook to simulate any star cluster, galaxy, or starfield across Rubin/LSST, Roman, JWST, HST, and HSC and render a shareable PNG (with optional FITS).
+- [`skills/artpop-operator`](skills/artpop-operator/SKILL.md) — driving `artpop-rust` cleanly over CLI or MCP (`simulate.run`, `batch --ephemeral`, `MJy/sr` calibration, artifact reuse).
 - [`skills/observatory-roman-wfi`](skills/observatory-roman-wfi/SKILL.md) — official NASA GSFC PSFs, `RomanSpaceTelescope/roman-technical-information` effective areas & zero points, coadd PSF broadening (`psf.transform`), and a 1-command kit fetcher ([`fetch_roman_kit.py`](skills/observatory-roman-wfi/scripts/fetch_roman_kit.py)).
-- [`skills/astro-scene-modeling`](skills/astro-scene-modeling/SKILL.md) — King globular clusters, extended blue horizontal branches, multi-component spiral galaxies, foreground MW starfields, and parity checks.
-- [`skills/astro-rgb-rendering`](skills/astro-rgb-rendering/SKILL.md) — region white-balanced HDR `image.rgb` composites and visual QA loops.
+- [`skills/astro-scene-modeling`](skills/astro-scene-modeling/SKILL.md) — King globular clusters, extended blue horizontal branches, multi-component spiral galaxies (with `Grid` smooth light), foreground MW starfields, and parity checks.
+- [`skills/astro-rgb-rendering`](skills/astro-rgb-rendering/SKILL.md) — scale-invariant auto-stretch, region/star white-balanced HDR `image.rgb` composites, and visual QA loops.
 
 Every command prints one JSON result envelope on stdout (`--format text` for a human summary with elapsed time and peak RSS). Diagnostics go to stderr. Exit codes are 0 for success, 2 for validation errors, 3 for missing data, 4 for resource limits, 5 for I/O or network errors, 6 for numerical failures, 7 for job conflicts, and 130 for cancellation. Producing operations return content-addressed artifact IDs (`sha256:…`) that later requests reference; files are written only by `artifact.export` and `simulate.run`. Stochastic operations require `execution.seed` (16 hex digits in JSON; the CLI `--seed` flag also accepts integers like `--seed 42`, `0x` hex, or `--random-seed`), and identical requests yield identical artifacts. Use `--set KEY=JSON` to fill fields absent from `--input`, or `--override KEY=JSON` to explicitly replace template fields. MIST grids are never downloaded implicitly. Register one with `data import` or fetch it with `data fetch`; every read of a registered file is digest-verified. See [examples/](examples/) for complete requests.
 

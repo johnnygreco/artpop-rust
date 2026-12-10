@@ -40,22 +40,26 @@ Presentation-grade astronomical composites follow **Rector et al. (2007, 2017)**
 
 ## 2. Preset Starting Points
 
-`image.rgb` ships four built-in presets (`"preset": "cluster" | "galaxy" | "wide_mosaic" | "lupton"`) — any explicit field overrides the preset — and the CLI provides a direct one-liner from aligned FITS files with zero import/export boilerplate:
+`image.rgb` ships four built-in presets (`"preset": "cluster" | "galaxy" | "wide_mosaic" | "lupton"`) — any explicit field overrides the preset. The `cluster`, `galaxy`, and `wide_mosaic` presets enable **scale-invariant `auto_stretch: true`** by default (calibrating `stretch` automatically from sky noise and signal percentiles across any zero point or flux unit), and the CLI provides a direct one-liner from aligned FITS files **or** `sha256:...` observation artifacts:
 
 ```bash
-artpop-rust rgb m13.png F062=a.fits F106=b.fits F184=c.fits --preset cluster --stretch 6 --max-size 1200
+artpop-rust rgb m13.png F062=a.fits F106=b.fits F184=c.fits --preset cluster --max-size 1400
+artpop-rust rgb galaxy.png LSST_g=sha256:... LSST_r=sha256:... LSST_i=sha256:... --preset galaxy
 ```
+
+You can also pass `"destination": "./out/image.png", "overwrite": true` directly to `image.rgb` (skipping a separate `artifact.export` step), or use `outputs.rgb` inside `simulate.run`.
 
 - **Minimal MCP / JSON call with preset (`cluster`, `galaxy`, or `wide_mosaic`):**
   ```json
   {
     "bands": [
-      { "image": { "artifact_id": "<f062>" }, "bandpass": "F062" },
-      { "image": { "artifact_id": "<f106>" }, "bandpass": "F106" },
-      { "image": { "artifact_id": "<f184>" }, "bandpass": "F184" }
+      { "image": "<f062>", "bandpass": "F062" },
+      { "image": "<f106>", "bandpass": "F106" },
+      { "image": "<f184>", "bandpass": "F184" }
     ],
     "preset": "cluster",
-    "stretch": 6.0
+    "destination": "./output/cluster.png",
+    "overwrite": true
   }
   ```
 
@@ -109,7 +113,7 @@ artpop-rust rgb m13.png F062=a.fits F106=b.fits F184=c.fits --preset cluster --s
 
 ## 3. Mandatory Visual QA Loop
 
-1. Call `image.rgb` (MCP returns an inline PNG automatically; CLI: export via `artifact.export` and inspect). Check `diagnostics` (`effective_scales`, `psf_sigmas_px`, `sky_levels`, `tamed_halo_count`) and any warnings (`WHITE_BALANCE_SKIPPED`, `PSF_MATCH_SKIPPED`).
+1. Call `image.rgb` (MCP returns an inline PNG automatically; CLI: pass `destination` or `outputs.rgb` in `simulate.run` and inspect the PNG). Check `diagnostics` (`resolved_stretch`, `auto_stretch_applied`, `luma_percentiles`, `black_fraction`, `saturated_fraction`, `effective_scales`, `psf_sigmas_px`, `sky_levels`, `tamed_halo_count`) and any warnings (`WHITE_BALANCE_SKIPPED`, `PSF_MATCH_SKIPPED`).
 2. Diagnose and fix five common failure modes immediately:
    - **Red/blue halos around stars:** Enable `psf_match_chroma: true` (or broaden narrower PSFs with `psf.transform`) and keep `chroma_sigma: 0.6–0.8`.
    - **Garish single-color halos around bright foreground stars:** Enable `tame_halos: {"threshold": 15.0, "radius": 60.0, "strength": 0.85}`.

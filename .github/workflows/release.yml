@@ -78,6 +78,8 @@ jobs:
             target: aarch64-apple-darwin
           - os: macos-15-intel
             target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
 
     steps:
       - uses: actions/checkout@v4
@@ -96,7 +98,7 @@ jobs:
           if ! command -v cmake >/dev/null 2>&1; then
             if [ "${{ runner.os }}" = "macOS" ]; then
               brew install cmake
-            else
+            elif [ "${{ runner.os }}" = "Linux" ]; then
               sudo apt-get update && sudo apt-get install -y cmake
             fi
           fi
@@ -113,7 +115,9 @@ jobs:
       - name: Smoke test binary
         shell: bash
         run: |
-          BIN="target/${{ matrix.target }}/release/artpop-rust"
+          EXT=""
+          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
+          BIN="target/${{ matrix.target }}/release/artpop-rust${EXT}"
           "$BIN" --version
           "$BIN" skills list
           TMP_OPS="$(mktemp)"
@@ -121,22 +125,29 @@ jobs:
           head -n 5 "$TMP_OPS"
           rm -f "$TMP_OPS"
 
-      - name: Package tarball and SHA-256 checksum
+      - name: Package archive and SHA-256 checksum
         shell: bash
         env:
           TAG: ${{ needs.validate.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
-          ARCHIVE="artpop-rust-${TAG}-${TARGET}.tar.gz"
+          EXT=""
+          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
           STAGE="dist/artpop-rust-${TAG}-${TARGET}"
           mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/artpop-rust" "$STAGE/artpop-rust"
-          chmod 0755 "$STAGE/artpop-rust"
+          cp "target/${TARGET}/release/artpop-rust${EXT}" "$STAGE/artpop-rust${EXT}"
+          chmod 0755 "$STAGE/artpop-rust${EXT}" || true
           cp LICENSE LICENSE-ArtPop README.md "$STAGE/"
           if [ -d skills ]; then
             cp -R skills "$STAGE/skills"
           fi
-          tar -C dist -czf "dist/${ARCHIVE}" "artpop-rust-${TAG}-${TARGET}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ARCHIVE="artpop-rust-${TAG}-${TARGET}.zip"
+            (cd dist && 7z a -tzip "${ARCHIVE}" "artpop-rust-${TAG}-${TARGET}")
+          else
+            ARCHIVE="artpop-rust-${TAG}-${TARGET}.tar.gz"
+            tar -C dist -czf "dist/${ARCHIVE}" "artpop-rust-${TAG}-${TARGET}"
+          fi
           (
             cd dist
             if command -v sha256sum >/dev/null 2>&1; then
@@ -153,6 +164,8 @@ jobs:
           path: |
             dist/artpop-rust-*.tar.gz
             dist/artpop-rust-*.tar.gz.sha256
+            dist/artpop-rust-*.zip
+            dist/artpop-rust-*.zip.sha256
 
   build-wheels:
     name: Build wheel (${{ matrix.target }})
@@ -174,14 +187,17 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             manylinux: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            manylinux: ""
 
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
-      - name: Install Rust toolchain (macOS)
-        if: runner.os == 'macOS'
+      - name: Install Rust toolchain (macOS/Windows)
+        if: runner.os == 'macOS' || runner.os == 'Windows'
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.0

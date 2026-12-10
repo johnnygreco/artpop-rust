@@ -98,7 +98,7 @@ fn render(
     let mut smooth = Vec::new();
     if let Some(units) = smooth_units {
         if selection.is_all() {
-            smooth = render_smooth(s, band, None, units, &mut img)?;
+            smooth = render_smooth(ctx.store(), s, band, None, units, &mut img)?;
         } else if !s.smooth.is_empty() {
             ctx.warn("SMOOTH_EXCLUDED", "Smooth (unresolved) light is excluded for star selections.");
         }
@@ -156,7 +156,7 @@ fn render_recipe(
     timings.lap("deposit");
     let mut smooth = Vec::new();
     if let Some(units) = smooth_units {
-        smooth = render_smooth_components(&rs.smooth, &rs.geometry, band, None, units, &mut img)?;
+        smooth = render_smooth_components(ctx.store(), &rs.smooth, &rs.geometry, band, None, units, &mut img)?;
     }
     timings.lap("smooth");
     let mut inputs = vec![source_id.to_string()];

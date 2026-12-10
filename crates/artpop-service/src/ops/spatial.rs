@@ -81,11 +81,15 @@ pub struct GridBuildRequest {
     pub sampler: CategoricalMethod,
 }
 
-pub fn load_grid(ctx: &Ctx, id: &str, pointer: &str) -> Result<(WeightGrid, Value)> {
-    let l = ctx.store().load(id, pointer, &["spatial_grid"])?;
+pub fn load_grid_from_store(store: &crate::store::Store, id: &str, pointer: &str) -> Result<(WeightGrid, Value)> {
+    let l = store.load(id, pointer, &["spatial_grid"])?;
     let img = read_image(&l, "weights")?;
     let g = WeightGrid::from_weights(img.width, img.height, img.data)?;
     Ok((g, l.manifest.metadata.clone()))
+}
+
+pub fn load_grid(ctx: &Ctx, id: &str, pointer: &str) -> Result<(WeightGrid, Value)> {
+    load_grid_from_store(ctx.store(), id, pointer)
 }
 
 pub fn grid_build(ctx: &Ctx, req: GridBuildRequest) -> Result<OpOutput> {

@@ -551,7 +551,13 @@ pub fn build_spatial_recipe(
                 offset: [dx, dy],
                 outside,
             };
-            (Some(rec), Some(wg), None, None, json!({ "kind": "grid", "grid_artifact_id": grid.artifact_id, "sampler": sampler, "grid": gmeta }))
+            (
+                Some(rec),
+                Some(wg),
+                Some(SmoothProfile::Grid { grid_artifact_id: grid.artifact_id.clone(), offset_pixels: [dx, dy] }),
+                Some(Model::Constant { amplitude: 1.0 }),
+                json!({ "kind": "grid", "grid_artifact_id": grid.artifact_id, "sampler": sampler, "grid": gmeta }),
+            )
         }
         SpatialModelSpec::Positions { .. } => (None, None, None, None, Value::Null),
     })
@@ -983,7 +989,12 @@ pub fn sample_spatial(
         SpatialModelSpec::Grid { grid, sampler } => {
             let (wg, gmeta) = load_grid(ctx, &grid.artifact_id, "/spatial_model/grid/artifact_id")?;
             let pos = if n > 0 { spatial::sample_grid(&wg, *sampler, n, (g.width, g.height), (dx, dy), coords, req_outside, draws.unwrap())? } else { Positions::default() };
-            (pos, None, None, json!({ "kind": "grid", "grid_artifact_id": grid.artifact_id, "sampler": sampler, "grid": gmeta }))
+            (
+                pos,
+                Some(SmoothProfile::Grid { grid_artifact_id: grid.artifact_id.clone(), offset_pixels: [dx, dy] }),
+                Some(Model::Constant { amplitude: 1.0 }),
+                json!({ "kind": "grid", "grid_artifact_id": grid.artifact_id, "sampler": sampler, "grid": gmeta }),
+            )
         }
         SpatialModelSpec::Positions { positions } => {
             let (pos, pg) = load_positions(ctx, &positions.artifact_id, "/spatial_model/positions/artifact_id")?;
@@ -1326,7 +1337,7 @@ pub fn smooth_amplitude(profile: &SmoothProfile, m_tot: f64, zpt: f64, ps: f64, 
             let area = spatial::king_effective_area(*core_radius_arcsec, *tidal_radius_arcsec, *ellip);
             (zpt - 2.5 * (flux / area).log10(), flux / area * ps * ps)
         }
-        SmoothProfile::Constant => {
+        SmoothProfile::Constant | SmoothProfile::Grid { .. } => {
             let amp = flux / frame_pixels;
             (zpt - 2.5 * (amp / (ps * ps)).log10(), amp)
         }
@@ -1390,6 +1401,7 @@ pub fn amplitude(ctx: &Ctx, req: AmplitudeRequest) -> Result<OpOutput> {
         SmoothProfile::Sersic { .. } => ("mu_e", "amplitude at r_eff"),
         SmoothProfile::Plummer { .. } | SmoothProfile::King { .. } => ("mu_0", "central amplitude"),
         SmoothProfile::Constant => ("mu", "constant amplitude"),
+        SmoothProfile::Grid { .. } => ("mu_mean", "mean amplitude across grid"),
     };
     Ok(OpOutput::new(json!({ "profile": profile, "total_mag": m_tot, "zpt": req.zpt, "surface_brightness_name": sb_name, "surface_brightness_mag_arcsec2": sb, "amplitude_flux_per_pixel": amp, "amplitude_parameter": param })))
 }

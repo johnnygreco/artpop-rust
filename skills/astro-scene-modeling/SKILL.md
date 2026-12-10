@@ -26,7 +26,8 @@ Use this skill when building physically faithful sky scenes (star clusters, near
 ## 2. Background Galaxies & Spiral Structure
 
 - **Multi-component galaxies:** Compose an older redder Sérsic bulge (`n ≈ 2–3`, small `r_eff`) with a younger bluer inclined exponential disk (`n ≈ 1`, larger `r_eff`) using `source.compose`.
-- **Spiral arms natively via `spatial.grid-build`:** To add 2-arm logarithmic spiral structure to a disk SSP, evaluate a 2D Sérsic surface-density grid modulated by a density-wave phase factor `1 + A cos(2[θ - k ln(1 + r / r_0)])`, import as an image or weights grid via `spatial.grid-build`, and sample disk stars from it.
+- **Massive galaxies (`M* > 2×10⁶ M☉`):** Always set `population.mag_limit` with `source.smooth_light: true` so bright giants are sampled stochastically while unresolved faint stars are rendered as analytic or grid-matched smooth light without hitting `max_stars`.
+- **Spiral arms natively via `spatial.grid-build`:** To add 2-arm logarithmic spiral structure to a disk SSP, evaluate a 2D Sérsic surface-density grid modulated by a density-wave phase factor `1 + A cos(2[θ - k ln(1 + r / r_0)])`, import as a weights grid via `spatial.grid-build`, and sample disk stars from it (`SpatialModelSpec::Grid` also renders unresolved `smooth_light` directly on the normalized grid!).
 
 ## 3. Foreground Milky Way Stars & Bright-Star Spikes
 

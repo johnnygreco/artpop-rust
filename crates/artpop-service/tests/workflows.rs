@@ -465,3 +465,161 @@ fn compact_recipe_bundles_and_derived_planes_round_trip_identically() {
     assert!(std::path::Path::new(&out_dir).join("LSST_g_image.fits").is_file());
     assert!(std::path::Path::new(&out_dir).join("LSST_i_preview.png").is_file());
 }
+
+#[test]
+fn simulate_run_rgb_only_optional_clean_fits_grid_smooth_light_and_stale_lock() {
+    let e = Env::new("rgb-grid-lock");
+    let iso = e.fixture_isochrone();
+
+    // 1. `simulate.run` with `outputs.rgb` and empty `export_formats`:
+    //    writes ONLY the shareable RGB PNG (no FITS clutter!) and zero persisted artifacts when `retain: []`.
+    let out_png_only = e.path("png-only");
+    let sim_png = e.ok(
+        "simulate.run",
+        json!({
+            "population": {
+                "isochrone": { "artifact_id": iso },
+                "normalization": { "kind": "current_mass", "value": 5e5, "unit": "Msun" },
+                "distance": { "value": 3, "unit": "Mpc" },
+                "mag_limit": { "magnitude": 26.0, "band": "LSST_i" }
+            },
+            "source": {
+                "spatial_model": { "kind": "sersic", "effective_radius": { "value": 150, "unit": "pc" }, "n": 1.0, "ellipticity": 0.3, "theta": { "value": 45, "unit": "deg" } },
+                "geometry": { "width": 121, "height": 121, "pixel_scale_arcsec": 0.2 }
+            },
+            "psf": { "kind": "moffat", "fwhm": { "value": 0.6, "unit": "arcsec" }, "width": 21, "height": 21 },
+            "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4.0 },
+            "observations": [
+                { "bandpass": "LSST_g", "exposure_s": 900, "sky_sb_mag_arcsec2": 22.0 },
+                { "bandpass": "LSST_r", "exposure_s": 900, "sky_sb_mag_arcsec2": 21.0 },
+                { "bandpass": "LSST_i", "exposure_s": 900, "sky_sb_mag_arcsec2": 20.5 }
+            ],
+            "render": { "kind": "artificial", "boundary": "fill", "output_zpt": 27.0 },
+            "outputs": {
+                "directory": out_png_only,
+                "retain": [],
+                "rgb": { "filename": "dwarf.png", "preset": "galaxy", "max_size": 256 }
+            },
+            "execution": seed("000000000000c101")
+        }),
+    );
+    let png_path = std::path::Path::new(&out_png_only).join("dwarf.png");
+    assert!(png_path.is_file(), "expected {}", png_path.display());
+    assert_eq!(&std::fs::read(&png_path).unwrap()[1..4], b"PNG");
+    assert!(!std::path::Path::new(&out_png_only).join("LSST_g_image.fits").exists(), "FITS must not be exported unless requested");
+    assert_eq!(sim_png["artifacts"].as_array().unwrap().len(), 0, "retain: [] with outputs.directory writes zero store artifacts");
+    let diag = &sim_png["result"]["stages"]["rgb"]["diagnostics"];
+    assert_eq!(diag["auto_stretch_applied"], true);
+    assert!(diag["luma_percentiles"][2].as_f64().unwrap() > 0.15, "diag={diag}");
+
+    // 2. Optional clean FITS via `fits_planes: ["image"]` alongside RGB PNG:
+    //    writes calibrated `*_image.fits` ONLY (no `*_source_counts.fits` or `*_raw_counts.fits`).
+    let out_with_fits = e.path("png-plus-fits");
+    let _sim_fits = e.ok(
+        "simulate.run",
+        json!({
+            "population": { "isochrone": { "artifact_id": iso }, "normalization": { "kind": "count", "value": 5000 }, "distance": { "value": 3, "unit": "Mpc" } },
+            "source": { "spatial_model": { "kind": "plummer", "scale_radius": { "value": 30, "unit": "pc" } }, "geometry": { "width": 65, "height": 65, "pixel_scale_arcsec": 0.2 } },
+            "psf": { "kind": "gaussian", "fwhm": { "value": 0.6, "unit": "arcsec" }, "width": 15, "height": 15 },
+            "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4.0 },
+            "observations": [
+                { "bandpass": "LSST_g", "exposure_s": 600, "sky_sb_mag_arcsec2": 22.0 },
+                { "bandpass": "LSST_i", "exposure_s": 600, "sky_sb_mag_arcsec2": 20.5 }
+            ],
+            "render": { "kind": "artificial" },
+            "outputs": {
+                "directory": out_with_fits,
+                "retain": ["observations"],
+                "export_formats": ["fits"],
+                "fits_planes": ["image"],
+                "rgb": { "filename": "cluster.png", "preset": "cluster" }
+            },
+            "execution": seed("000000000000c102")
+        }),
+    );
+    assert!(std::path::Path::new(&out_with_fits).join("cluster.png").is_file());
+    assert!(std::path::Path::new(&out_with_fits).join("LSST_g_image.fits").is_file());
+    assert!(std::path::Path::new(&out_with_fits).join("LSST_i_image.fits").is_file());
+    assert!(!std::path::Path::new(&out_with_fits).join("LSST_g_raw_counts.fits").exists());
+    assert!(!std::path::Path::new(&out_with_fits).join("LSST_g_source_counts.fits").exists());
+
+    // 3. `SpatialModelSpec::Grid` with `mag_limit` + `smooth_light: true` renders unresolved light on the grid!
+    let mut weights = vec![vec![0.0; 41]; 41];
+    for (y, row) in weights.iter_mut().enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            let dx = x as f64 - 20.0;
+            let dy = y as f64 - 20.0;
+            let r = dx.hypot(dy);
+            let th = dy.atan2(dx);
+            // 2-arm logarithmic spiral disk weights
+            *cell = (-r / 6.0).exp() * (1.0 + 0.6 * (2.0 * (th - 1.8 * (1.0 + r / 3.0).ln())).cos());
+        }
+    }
+    let grid = id(&e.ok("spatial.grid-build", json!({ "width": 41, "height": 41, "weights_yx": weights })), "spatial_grid_artifact_id");
+    let pop = id(
+        &e.ok(
+            "population.build",
+            json!({
+                "isochrone": { "artifact_id": iso },
+                "normalization": { "kind": "current_mass", "value": 1e7, "unit": "Msun" },
+                "distance": { "value": 10, "unit": "Mpc" },
+                "mag_limit": { "magnitude": 27.0, "band": "LSST_i" },
+                "execution": seed("000000000000c103")
+            }),
+        ),
+        "population_artifact_id",
+    );
+    let src_env = e.ok(
+        "source.build",
+        json!({
+            "population": { "artifact_id": pop },
+            "spatial_model": { "kind": "grid", "grid": { "artifact_id": grid } },
+            "geometry": { "width": 41, "height": 41, "pixel_scale_arcsec": 0.2 },
+            "smooth_light": true,
+            "execution": seed("000000000000c104")
+        }),
+    );
+    assert!(
+        !src_env["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "SMOOTH_LIGHT_SKIPPED"),
+        "Grid source should now render smooth light rather than skipping it: {:?}",
+        src_env["warnings"]
+    );
+    let src = id(&src_env, "source_artifact_id");
+    let obs_grid = e.ok("observe.ideal", json!({ "source": { "artifact_id": src }, "bandpass": "LSST_i", "output_zpt": 27.0 }));
+    let smooth_comp = &obs_grid["result"]["smooth_components"][0];
+    assert_eq!(smooth_comp["profile"], "grid");
+    let intrinsic = smooth_comp["intrinsic_total"].as_f64().unwrap();
+    let captured = smooth_comp["captured_in_frame"].as_f64().unwrap();
+    assert!(intrinsic > 0.0 && (captured / intrinsic - 1.0).abs() < 1e-10, "intrinsic={intrinsic} captured={captured}");
+
+    // 4. `image.rgb` direct `destination` export (no separate `artifact.export` needed).
+    let obs_g = id(&e.ok("observe.ideal", json!({ "source": { "artifact_id": src }, "bandpass": "LSST_g", "output_zpt": 27.0 })), "observation_artifact_id");
+    let obs_r = id(&e.ok("observe.ideal", json!({ "source": { "artifact_id": src }, "bandpass": "LSST_r", "output_zpt": 27.0 })), "observation_artifact_id");
+    let obs_i = id(&obs_grid, "observation_artifact_id");
+    let direct_png = e.path("direct-spiral.png");
+    let rgb_res = e.ok(
+        "image.rgb",
+        json!({
+            "bands": [
+                { "image": obs_g, "bandpass": "LSST_g" },
+                { "image": obs_r, "bandpass": "LSST_r" },
+                { "image": obs_i, "bandpass": "LSST_i" }
+            ],
+            "preset": "galaxy",
+            "destination": direct_png,
+            "overwrite": true
+        }),
+    );
+    assert!(std::path::Path::new(&direct_png).is_file());
+    assert_eq!(&std::fs::read(&direct_png).unwrap()[1..4], b"PNG");
+    assert_eq!(rgb_res["result"]["diagnostics"]["auto_stretch_applied"], true);
+
+    // 5. `LockFile::acquire` auto-reaps stale lockfiles from dead PIDs.
+    let lock_path = e.dir.join("stale.lock");
+    std::fs::write(&lock_path, r#"{"pid": 99999999, "created_unix_s": 1}"#).unwrap();
+    {
+        let _guard = artpop_service::ops::data::LockFile::acquire(&lock_path).expect("stale dead-PID lock must be auto-reaped");
+        assert!(lock_path.is_file());
+    }
+    assert!(!lock_path.exists());
+}
