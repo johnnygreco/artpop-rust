@@ -193,7 +193,7 @@ mv -f "${INSTALL_DIR}/artpop-rust.tmp" "${INSTALL_DIR}/artpop-rust"
 echo "Installed binary: ${INSTALL_DIR}/artpop-rust"
 
 if [ "$RUN_SETUP" -eq 1 ]; then
-    "${INSTALL_DIR}/artpop-rust" setup
+    "${INSTALL_DIR}/artpop-rust" --format text setup
 elif [ "$INSTALL_SKILLS" -eq 1 ] && [ -d "${EXTRACTED}/skills" ]; then
     mkdir -p "$SKILLS_DIR"
     for skill in "${EXTRACTED}/skills"/*; do
@@ -214,7 +214,9 @@ case ":${PATH}:" in
         ;;
 esac
 
-echo ""
-echo "Next: auto-configure Cursor / Claude Code / Codex skills & MCP in one command:"
-echo "  ${INSTALL_DIR}/artpop-rust setup"
-echo "  ${INSTALL_DIR}/artpop-rust --version"
+if [ "$RUN_SETUP" -eq 0 ]; then
+    echo ""
+    echo "Next: auto-configure Cursor / Claude Code / Codex skills & MCP in one command:"
+    echo "  ${INSTALL_DIR}/artpop-rust setup"
+    echo "  ${INSTALL_DIR}/artpop-rust --version"
+fi

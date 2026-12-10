@@ -384,4 +384,32 @@ fn king_psf_transform_effective_area_inline_stars_per_band_simulate_and_hdr_rgb(
         }),
     );
     assert_eq!(bad_nband_scales["code"], "INVALID_PARAMETER");
+
+    // - simulate.run with outputs.directory defaults export_formats to ["fits"] and preflights overwrite=false.
+    let out_dir = e.dir.join("sim_default_fits");
+    let sim_exp = e.ok(
+        "simulate.run",
+        json!({
+            "population": { "isochrone": { "artifact_id": iso }, "normalization": { "kind": "count", "value": 50 } },
+            "source": { "spatial_model": { "kind": "uniform" }, "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 } },
+            "observations": [{ "bandpass": "LSST_i" }],
+            "render": { "kind": "ideal" },
+            "outputs": { "directory": out_dir },
+            "execution": { "seed": 7 }
+        }),
+    );
+    assert!(out_dir.join("LSST_i_image.fits").is_file(), "{sim_exp}");
+    let dup = e.err(
+        "simulate.run",
+        json!({
+            "population": { "isochrone": { "artifact_id": iso }, "normalization": { "kind": "count", "value": 50 } },
+            "source": { "spatial_model": { "kind": "uniform" }, "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 } },
+            "observations": [{ "bandpass": "LSST_i" }],
+            "render": { "kind": "ideal" },
+            "outputs": { "directory": out_dir, "overwrite": false },
+            "execution": { "seed": 7 }
+        }),
+    );
+    assert_eq!(dup["code"], "IO_ERROR");
+    assert_eq!(dup["path"], "/outputs/overwrite");
 }

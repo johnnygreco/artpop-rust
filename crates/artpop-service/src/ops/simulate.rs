@@ -245,6 +245,9 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
     if req.outputs.directory.is_none() && !req.outputs.export_formats.is_empty() {
         ctx.warn("EXPORTS_SKIPPED", "outputs.export_formats was given without outputs.directory; only artifacts were produced.");
     }
+    if req.outputs.directory.is_some() && req.outputs.export_formats.is_empty() {
+        req.outputs.export_formats.push(ExportKind::Fits);
+    }
     req.source.geometry.validate("/source/geometry", ctx.config().limits.max_image_pixels)?;
     if req.source.offset_pixels.iter().any(|v| !v.is_finite()) {
         return Err(Error::nonfinite("/source/offset_pixels", "Offsets must be finite."));
@@ -255,6 +258,45 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
             if obs.exposure_s.is_none() {
                 return Err(Error::invalid(&format!("/observations/{i}/exposure_s"), "Artificial observations need exposure_s."));
             }
+        }
+    }
+    // Resolve output directory and preflight `overwrite: false` BEFORE running heavy simulation stages.
+    let out_dir_path: Option<(String, PathBuf)> = match &req.outputs.directory {
+        Some(raw) => Some((raw.clone(), ctx.read_path(raw, "/outputs/directory")?)),
+        None => None,
+    };
+    let want_fits = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Fits);
+    let want_png = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Png);
+    let want_csv = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Csv);
+    if let Some((_, ref dir_path)) = out_dir_path
+        && !req.outputs.overwrite
+    {
+        let mut planned: Vec<PathBuf> = Vec::new();
+        for obs in &req.observations {
+            if want_fits {
+                planned.push(dir_path.join(format!("{}_image.fits", obs.bandpass)));
+                if req.render.kind == RenderKind::Artificial {
+                    planned.push(dir_path.join(format!("{}_source_counts.fits", obs.bandpass)));
+                    planned.push(dir_path.join(format!("{}_raw_counts.fits", obs.bandpass)));
+                    if req.outputs.include_variance {
+                        planned.push(dir_path.join(format!("{}_expected_variance_counts.fits", obs.bandpass)));
+                        planned.push(dir_path.join(format!("{}_expected_variance_calibrated.fits", obs.bandpass)));
+                    }
+                }
+            }
+            if want_png {
+                planned.push(dir_path.join(format!("{}_preview.png", obs.bandpass)));
+            }
+        }
+        if want_csv {
+            planned.push(dir_path.join("population.csv"));
+        }
+        if let Some(existing) = planned.into_iter().find(|p| p.exists()) {
+            return Err(Error::new(
+                artpop_core::ErrorCode::IoError,
+                format!("Output file {} already exists; set outputs.overwrite = true to replace it.", existing.display()),
+            )
+            .at("/outputs/overwrite"));
         }
     }
 
@@ -354,13 +396,6 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         per_band_psfs.push(band_psf);
     }
 
-    // Resolve output directory path once if exports were requested.
-    let out_dir_path: Option<(String, PathBuf)> = match &req.outputs.directory {
-        Some(raw) => Some((raw.clone(), ctx.read_path(raw, "/outputs/directory")?)),
-        None => None,
-    };
-    let want_fits = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Fits);
-    let want_png = out_dir_path.is_some() && req.outputs.export_formats.contains(&ExportKind::Png);
     let retain_obs = retains(RetainKind::Observations);
 
     // 4. Fused multi-band deposition (draws positions, masses, and isochrone

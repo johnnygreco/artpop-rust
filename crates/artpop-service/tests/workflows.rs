@@ -176,13 +176,41 @@ fn bounded_catalog_preview_and_strict_validation() {
 
 #[test]
 fn every_operation_has_a_strict_object_schema() {
+    fn check_refs(node: &Value, defs: &serde_json::Map<String, Value>, op_id: &str) {
+        match node {
+            Value::Object(m) => {
+                if let Some(r) = m.get("$ref").and_then(Value::as_str)
+                    && let Some(name) = r.strip_prefix("#/$defs/")
+                {
+                    assert!(defs.contains_key(name), "{op_id}: dangling $ref {r}");
+                }
+                for v in m.values() {
+                    check_refs(v, defs, op_id);
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    check_refs(v, defs, op_id);
+                }
+            }
+            _ => {}
+        }
+    }
     for d in artpop_service::registry::all() {
         let s = d.input_schema();
         assert_eq!(s["type"], "object", "{} schema", d.id);
         assert_eq!(s["additionalProperties"], false, "{}", d.id);
         assert_eq!(s["required"][0], "schema_version", "{}", d.id);
+        let defs = s["$defs"].as_object().expect("$defs object");
+        check_refs(&s, defs, d.id);
     }
     assert_eq!(artpop_service::registry::all().len(), 69);
+    // `filters.import` example must be non-empty and valid under `system.validate` even without nested schema_version.
+    let e = Env::new("schema-validate");
+    let mut ex = artpop_service::ops::system::example("filters.import");
+    ex.as_object_mut().unwrap().remove("schema_version");
+    let v = e.ok("system.validate", json!({ "operation": "filters.import", "request": ex }));
+    assert_eq!(v["result"]["valid"], true);
 }
 
 #[test]

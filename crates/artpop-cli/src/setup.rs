@@ -182,12 +182,43 @@ pub fn resolve_mcp_command(mode: McpCommandMode, current_exe: Option<&Path>, pro
         McpCommandMode::Auto => {
             if let Some(exe) = current_exe {
                 let s = exe.to_string_lossy();
-                if s.contains("/uv/archive-v") || s.contains("/cache/uv/") || s.contains("\\uv\\archive-v") || s.contains("\\cache\\uv\\") {
+                if s.contains("/archive-v")
+                    || s.contains("\\archive-v")
+                    || s.contains("/cache/uv/")
+                    || s.contains("\\cache\\uv\\")
+                    || s.contains("/uv-cache/")
+                {
                     return uvx_cmd();
                 }
             }
             bin_cmd()
         }
+    }
+}
+
+fn skill_dir_matches(dest_skill_dir: &Path, skill: &EmbeddedSkill) -> bool {
+    if !dest_skill_dir.is_dir() || dest_skill_dir.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return false;
+    }
+    for f in skill.files {
+        let target = dest_skill_dir.join(f.rel_path);
+        match fs::read(&target) {
+            Ok(bytes) if bytes == f.contents.as_bytes() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn symlink_matches(canonical_skill_dir: &Path, link_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        fs::read_link(link_path).is_ok_and(|target| target == canonical_skill_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (canonical_skill_dir, link_path);
+        false
     }
 }
 
@@ -274,6 +305,9 @@ fn upsert_json_mcp_config(path: &Path, command: &str, args: &[String], dry_run: 
         .ok_or_else(|| format!("{} field `mcpServers` is not a JSON object", path.display()))?;
     let entry = json!({ "command": command, "args": args });
     let existed = servers_obj.contains_key("artpop-rust");
+    if servers_obj.get("artpop-rust") == Some(&entry) {
+        return Ok("unchanged");
+    }
     servers_obj.insert("artpop-rust".into(), entry);
     if !dry_run {
         let mut pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
@@ -335,6 +369,9 @@ fn upsert_codex_toml_config(path: &Path, command: &str, args: &[String], dry_run
         }
         out.push_str(&block);
     }
+    if replaced && out == existing {
+        return Ok("unchanged");
+    }
     if !dry_run {
         write_atomic(path, out.as_bytes())?;
     }
@@ -361,14 +398,20 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
     if opts.install_skills {
         for skill in BUNDLED_SKILLS {
             let dest = canonical_skills_dir.join(skill.name);
-            if !opts.dry_run {
+            let up_to_date = skill_dir_matches(&dest, skill);
+            let action = if up_to_date {
+                "unchanged"
+            } else if opts.dry_run {
+                "would_install"
+            } else {
                 write_skill_dir(&dest, skill)?;
-            }
+                "installed"
+            };
             skill_actions.push(json!({
                 "skill": skill.name,
                 "target": "canonical",
                 "path": dest,
-                "action": if opts.dry_run { "would_install" } else { "installed" },
+                "action": action,
             }));
             for &h in &harnesses {
                 let h_dir = match h {
@@ -380,7 +423,9 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
                     continue;
                 }
                 let link_path = h_dir.join(skill.name);
-                let act = if opts.dry_run {
+                let act = if symlink_matches(&dest, &link_path) {
+                    "unchanged"
+                } else if opts.dry_run {
                     "would_link"
                 } else {
                     link_or_copy_skill(&dest, &link_path, skill)?
@@ -419,7 +464,9 @@ pub fn run_setup_with_roots(home: &Path, cwd: &Path, current_exe: Option<&Path>,
                     (p, s)
                 }
             };
-            let action = if opts.dry_run {
+            let action = if status == "unchanged" {
+                "unchanged"
+            } else if opts.dry_run {
                 if status == "updated" { "would_update" } else { "would_add" }
             } else {
                 status
@@ -522,9 +569,18 @@ mod tests {
         assert!(codex_cfg.contains("[mcp_servers.other]"));
         assert!(codex_cfg.contains("[mcp_servers.artpop-rust]"));
 
-        // Second run updates cleanly without duplicating TOML blocks.
+        // Also verify custom UV_CACHE_DIR (`.../uv-cache/archive-v0/...`) resolves to `uvx`.
+        let (uvx_cmd, _) = resolve_mcp_command(
+            McpCommandMode::Auto,
+            Some(Path::new("/tmp/custom-uv-cache/archive-v0/EbSeVx5ga/bin/artpop-rust")),
+            false,
+        );
+        assert_eq!(uvx_cmd, "uvx");
+
+        // Second run reports `unchanged` for both skills and MCP configs without duplicating TOML blocks.
         let res2 = run_setup_with_roots(&home, &cwd, Some(Path::new("/Users/me/.local/bin/artpop-rust")), &opts_real).unwrap();
-        assert_eq!(res2["mcp"][2]["action"], "updated");
+        assert!(res2["skills"].as_array().unwrap().iter().all(|s| s["action"] == "unchanged"), "{}", res2["skills"]);
+        assert!(res2["mcp"].as_array().unwrap().iter().all(|m| m["action"] == "unchanged"), "{}", res2["mcp"]);
         let codex_cfg2 = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert_eq!(codex_cfg2.matches("[mcp_servers.artpop-rust]").count(), 1);
 

@@ -509,24 +509,45 @@ fn error_envelope(operation: &str, code: &str, message: &str, path: &str) -> Val
     })
 }
 
-fn emit(g: &Global, v: &Value) {
+/// Emit response envelope (or `--get` projection). Returns `false` if `--get` could not
+/// resolve the requested JSON pointer on a successful response.
+fn emit(g: &Global, v: &Value) -> bool {
     let pretty = g.pretty || std::io::stdout().is_terminal();
     let mut out = std::io::stdout().lock();
     if let Some(ptr) = &g.get {
         if v["status"] == "error" {
-            let _ = writeln!(out, "{}", serde_json::to_string(v).unwrap());
-            return;
+            // If the caller explicitly projected an error field (e.g. `--get /error/code`),
+            // print that field; otherwise print the full error envelope so scripts see why it failed.
+            if ptr.starts_with("/error")
+                && let Some(val) = v.pointer(ptr)
+            {
+                match val {
+                    Value::String(s) => {
+                        let _ = writeln!(out, "{s}");
+                    }
+                    other => {
+                        let _ = writeln!(out, "{other}");
+                    }
+                }
+            } else {
+                let _ = writeln!(out, "{}", serde_json::to_string(v).unwrap());
+            }
+            return true;
         }
         match v.pointer(ptr) {
             Some(Value::String(s)) => {
                 let _ = writeln!(out, "{s}");
+                return true;
             }
             Some(other) => {
                 let _ = writeln!(out, "{other}");
+                return true;
             }
-            None => eprintln!("--get: no value at {ptr}"),
+            None => {
+                eprintln!("--get: no value at {ptr}");
+                return false;
+            }
         }
-        return;
     }
     if g.format == Format::Text {
         let _ = writeln!(out, "{}", text_summary(v));
@@ -535,6 +556,7 @@ fn emit(g: &Global, v: &Value) {
     } else {
         let _ = writeln!(out, "{}", serde_json::to_string(v).unwrap());
     }
+    true
 }
 
 fn fmt_bytes(b: u64) -> String {
@@ -664,11 +686,12 @@ fn run_operation(g: &Global, svc: &Service, operation: &str, args: &RequestArgs)
     match build_request(args) {
         Ok(req) => {
             let env: Envelope = svc.execute(operation, req);
-            emit(g, &serde_json::to_value(&env).unwrap());
-            env.exit_code()
+            let ok = emit(g, &serde_json::to_value(&env).unwrap());
+            let code = env.exit_code();
+            if code == 0 && !ok { 2 } else { code }
         }
         Err((msg, path)) => {
-            emit(g, &error_envelope(operation, "INVALID_PARAMETER", &msg, &path));
+            let _ = emit(g, &error_envelope(operation, "INVALID_PARAMETER", &msg, &path));
             2
         }
     }
@@ -909,12 +932,8 @@ fn main() {
                 }
             }
             McpAction::Config { profile, style, allow_path } => {
-                let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "artpop-rust".into());
-                let mut args = vec!["mcp".to_string(), "serve".to_string()];
-                if profile == McpProfileArg::Full {
-                    args.push("--profile".into());
-                    args.push("full".into());
-                }
+                let exe_path = std::env::current_exe().ok();
+                let (exe, mut args) = setup::resolve_mcp_command(setup::McpCommandMode::Auto, exe_path.as_deref(), profile == McpProfileArg::Full);
                 if let Some(ref d) = g.artifact_dir {
                     let abs = if d.is_absolute() { d.clone() } else { std::env::current_dir().map(|cwd| cwd.join(d)).unwrap_or_else(|_| d.clone()) };
                     args.push("--artifact-dir".into());
@@ -944,7 +963,7 @@ fn main() {
                     McpConfigStyle::Json => {
                         let snippet = json!({
                             "mcpServers": {
-                                "artpop": {
+                                "artpop-rust": {
                                     "command": exe,
                                     "args": args
                                 }
@@ -954,7 +973,7 @@ fn main() {
                     }
                     McpConfigStyle::Toml => {
                         let quoted_args: Vec<String> = args.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
-                        println!("[mcp_servers.artpop]");
+                        println!("[mcp_servers.artpop-rust]");
                         println!("command = {}", serde_json::to_string(&exe).unwrap());
                         println!("args = [{}]", quoted_args.join(", "));
                     }

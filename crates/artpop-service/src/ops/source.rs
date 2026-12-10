@@ -127,7 +127,7 @@ pub struct BuildRequest {
     /// Positions and apparent magnitudes from a CSV table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogInput>,
-    /// Small inline star list (`[{x, y, mags: {...}}]`), ideal for injecting bright foreground stars without a CSV file.
+    /// Small inline star list (`{"stars": [{"x": 100.0, "y": 100.0, "mags": {"F062": 12.0}}]}`), ideal for injecting bright foreground stars without a CSV file (combine with another source via `source.compose`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_stars: Option<InlineStarsInput>,
     /// A population to place with `spatial_model`.

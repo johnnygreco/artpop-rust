@@ -59,7 +59,22 @@ impl OperationDef {
         if let Value::Object(m) = &mut s {
             let defs = m.entry("$defs").or_insert_with(|| json!({}));
             if let (Value::Object(d), Value::Object(e)) = (defs, &exec) {
-                d.insert("ExecutionSpec".into(), Value::Object(e.iter().filter(|(k, _)| k.as_str() != "$schema" && k.as_str() != "title").map(|(k, v)| (k.clone(), v.clone())).collect()));
+                // Hoist nested `$defs` from ExecutionSpec (e.g. `SeedInput`) to root `$defs`
+                // so `#/$defs/SeedInput` resolves cleanly in strict JSON Schema / MCP validators.
+                if let Some(Value::Object(sub_defs)) = e.get("$defs") {
+                    for (k, v) in sub_defs {
+                        d.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                d.insert(
+                    "ExecutionSpec".into(),
+                    Value::Object(
+                        e.iter()
+                            .filter(|(k, _)| !matches!(k.as_str(), "$schema" | "title" | "$defs"))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                );
             }
             let props = m.entry("properties").or_insert_with(|| json!({}));
             if let Value::Object(p) = props {
