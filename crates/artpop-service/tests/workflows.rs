@@ -684,8 +684,53 @@ fn spiral_model_inline_pop_inline_psf_fits_wcs_numeric_version_and_zero_artifact
     e.ok("artifact.export", json!({ "artifact_id": obs_ids[2], "destination": fits_path, "format": "fits", "plane": "image", "overwrite": true }));
     let fits_read = artpop_io::fits::read_image(std::path::Path::new(&fits_path), None, None).unwrap();
     assert!(fits_read.cards.iter().any(|c| c.starts_with("PIXSCALE")), "missing PIXSCALE in {:?}", fits_read.cards);
+    assert!(fits_read.cards.iter().any(|c| c.starts_with("FILTER")), "missing FILTER in {:?}", fits_read.cards);
+    assert!(fits_read.cards.iter().any(|c| c.starts_with("RADESYS") && c.contains("ICRS")), "missing RADESYS in {:?}", fits_read.cards);
     assert!(fits_read.cards.iter().any(|c| c.starts_with("CTYPE1") && c.contains("RA---TAN")), "missing TAN WCS in {:?}", fits_read.cards);
     assert!(fits_read.cards.iter().any(|c| c.starts_with("CDELT1")), "missing CDELT1 in {:?}", fits_read.cards);
+
+    // `source.compose` must succeed when composing a fully-unresolved smooth-only bulge (`num_stars == 0`) with the spiral disk.
+    let unres_bulge = id(
+        &e.ok(
+            "source.build",
+            json!({
+                "population": {
+                    "isochrone": { "artifact_id": iso },
+                    "normalization": { "kind": "current_mass", "value": 1e8, "unit": "Msun" },
+                    "distance": { "value": 20, "unit": "Mpc" },
+                    "mag_limit": { "magnitude": 20.0, "band": "LSST_i" }
+                },
+                "spatial_model": { "kind": "sersic", "effective_radius": { "value": 300, "unit": "pc" }, "n": 2.5 },
+                "geometry": { "width": 101, "height": 101, "pixel_scale_arcsec": 0.2 },
+                "smooth_light": true,
+                "execution": seed("000000000000d250")
+            }),
+        ),
+        "source_artifact_id",
+    );
+    let composed_unres = e.ok("source.compose", json!({ "sources": [{ "artifact_id": src }, { "artifact_id": unres_bulge }] }));
+    assert_eq!(composed_unres["result"]["smooth_components"].as_array().unwrap().len(), 2);
+
+    // Verify `Model::Spiral` smooth light vanishes cleanly outside `outer_radius` (matching discrete truncation with zero square seam).
+    let spiral_check = artpop_core::spatial::Model::Spiral {
+        x0: 50.0,
+        y0: 50.0,
+        amplitude: 1.0,
+        scale_radius: 10.0,
+        arms: 2,
+        pitch_deg: 18.0,
+        arm_contrast: 0.8,
+        ellip: 0.0,
+        theta: 0.0,
+        inner_taper: 0.15,
+        clumpiness: 0.5,
+        outer_radius: 4.0,
+    }
+    .prepare()
+    .unwrap();
+    assert!(spiral_check.eval(60.0, 50.0) > 0.0);
+    assert_eq!(spiral_check.eval(90.0, 50.0), 0.0, "must vanish smoothly at r == outer_radius");
+    assert_eq!(spiral_check.eval(95.0, 95.0), 0.0, "corners outside circular outer_radius must be 0");
 
     // N-band `image.rgb` accepts 3-element `scales` when `bands.len() == 3`.
     let rgb_path = e.path("spiral_scales.png");
@@ -749,7 +794,7 @@ fn spiral_model_inline_pop_inline_psf_fits_wcs_numeric_version_and_zero_artifact
     );
     let after_count = std::fs::read_dir(e_zero.dir.join("artifacts/objects")).unwrap().count();
     assert_eq!(before_count, after_count, "retain: [] must write zero new artifacts to disk");
-    assert_eq!(sim_z["result"]["stages"]["rgb"]["diagnostics"]["white_balance_applied"], true);
+    assert_eq!(sim_z["result"]["stages"]["rgb"]["diagnostics"]["white_balance_applied"], false);
     assert!(std::path::Path::new(&out_z).join("zero_art.png").is_file());
 
     // 3. `population.sample-fraction` reports `brightest_apparent_mag` & `frac_num_brighter_than_limit`

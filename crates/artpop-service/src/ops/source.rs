@@ -646,6 +646,7 @@ pub fn build_spatial_recipe(
                 theta: theta_rad,
                 inner_taper: *inner_taper,
                 clumpiness: *clumpiness,
+                outer_radius: *num_scale_radii,
             };
             grid_model.validate("/spatial_model", 0)?;
             let wg = spatial::WeightGrid::from_model(&grid_model, side, side, ctx.exec.max_grid_pixels)?;
@@ -662,6 +663,7 @@ pub fn build_spatial_recipe(
                 theta: theta_rad,
                 inner_taper: *inner_taper,
                 clumpiness: *clumpiness,
+                outer_radius: *num_scale_radii,
             };
             let rec = crate::recipe::PositionsRecipe::Grid {
                 seed_hex,
@@ -1166,6 +1168,7 @@ pub fn sample_spatial(
                 theta: theta_rad,
                 inner_taper: *inner_taper,
                 clumpiness: *clumpiness,
+                outer_radius: *num_scale_radii,
             };
             grid_model.validate("/spatial_model", 0)?;
             let wg = spatial::WeightGrid::from_model(&grid_model, side, side, ctx.exec.max_grid_pixels)?;
@@ -1183,6 +1186,7 @@ pub fn sample_spatial(
                 theta: theta_rad,
                 inner_taper: *inner_taper,
                 clumpiness: *clumpiness,
+                outer_radius: *num_scale_radii,
             };
             (
                 pos,

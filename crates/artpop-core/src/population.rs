@@ -680,6 +680,9 @@ impl SspRecipe {
     /// and handed to `sink` in deterministic block order with O(1) memory.
     pub fn stream_masses_ordered(&self, iso: &Isochrone, mut sink: impl FnMut(&[f64]) -> Result<()>) -> Result<()> {
         use rayon::prelude::*;
+        if self.total_draws() == 0 {
+            return Ok(());
+        }
         let seed = Seed::parse(&self.seed_hex, "/recipe/seed")?;
         let sampler = self.sampler()?;
         let filter_prep = self.faint_filter.as_ref().map(|ff| {
@@ -733,7 +736,7 @@ impl SspRecipe {
     /// For unfiltered populations, jumps directly to the overlapping RNG blocks
     /// in O(limit) time and O(limit) memory even for 50M stars.
     pub fn slice_masses(&self, iso: &Isochrone, start: usize, limit: usize) -> Result<Vec<f64>> {
-        if limit == 0 {
+        if limit == 0 || self.total_draws() == 0 {
             return Ok(Vec::new());
         }
         let seed = Seed::parse(&self.seed_hex, "/recipe/seed")?;

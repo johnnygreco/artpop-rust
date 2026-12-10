@@ -287,6 +287,7 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
             ];
             if let Some(b) = meta.get("bandpass").and_then(Value::as_str) {
                 keys.push(("BANDPASS", Key::Str(fits_key_str(b)), "filter"));
+                keys.push(("FILTER", Key::Str(fits_key_str(b)), "filter bandpass"));
             }
             for (k, field, c) in [("ZPT", "zpt", "magnitude zero point"), ("EXPTIME", "exposure_s", "exposure [s]"), ("SKYCNTS", "sky_counts", "sky counts per pixel"), ("CALIB", "calibration", "flux per count"), ("RDNOISE", "read_noise", "read noise [e-]")] {
                 if let Some(v) = meta.get(field).and_then(Value::as_f64) {
@@ -306,6 +307,7 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
                 if !has_wcs {
                     let deg = ps / 3600.0;
                     keys.push(("WCSAXES", Key::I64(2), "synthetic tangent-plane WCS"));
+                    keys.push(("RADESYS", Key::Str("ICRS".into()), "synthetic coordinate reference frame"));
                     keys.push(("CTYPE1", Key::Str("RA---TAN".into()), "tangent-plane RA"));
                     keys.push(("CTYPE2", Key::Str("DEC--TAN".into()), "tangent-plane Dec"));
                     keys.push(("CUNIT1", Key::Str("deg".into()), "axis 1 unit"));
@@ -586,6 +588,7 @@ pub fn export_fits_slice_in_memory(
     keys.push(("ALGPROF", Key::Str(artpop_core::ALGORITHM_PROFILE.into()), "algorithm profile"));
     if let Some(b) = meta.get("bandpass").and_then(Value::as_str) {
         keys.push(("BANDPASS", Key::Str(fits_key_str(b)), "filter"));
+        keys.push(("FILTER", Key::Str(fits_key_str(b)), "filter bandpass"));
     }
     for (k, field, c) in [
         ("ZPT", "zpt", "magnitude zero point"),
@@ -611,6 +614,7 @@ pub fn export_fits_slice_in_memory(
         if !has_wcs {
             let deg = ps / 3600.0;
             keys.push(("WCSAXES", Key::I64(2), "synthetic tangent-plane WCS"));
+            keys.push(("RADESYS", Key::Str("ICRS".into()), "synthetic coordinate reference frame"));
             keys.push(("CTYPE1", Key::Str("RA---TAN".into()), "tangent-plane RA"));
             keys.push(("CTYPE2", Key::Str("DEC--TAN".into()), "tangent-plane Dec"));
             keys.push(("CUNIT1", Key::Str("deg".into()), "axis 1 unit"));

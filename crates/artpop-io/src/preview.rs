@@ -1167,7 +1167,7 @@ pub fn render_multiband_rgb(
     let inv_q = 1.0 / q;
 
     if simple_mode {
-        let mut wb_applied = true;
+        let mut wb_applied = adv.white_balance.is_some();
         if let Some(ref wb) = adv.white_balance {
             let mut meds = [0.0f64; 3];
             match *wb {
@@ -1407,7 +1407,7 @@ pub fn render_multiband_rgb(
 
     // White balancing measured on (optionally PSF-matched) raw sky-subtracted bands,
     // multiplying into caller-supplied `eff_scales` so artistic tints in `scales` are preserved.
-    let mut wb_applied = true;
+    let mut wb_applied = adv.white_balance.is_some();
     if let Some(ref wb) = adv.white_balance {
         let ratios: Option<Vec<f64>> = match *wb {
             WhiteBalance::Region { x, y, radius, median_size } => {

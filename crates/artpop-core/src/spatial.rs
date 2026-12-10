@@ -88,6 +88,9 @@ pub enum Model {
         inner_taper: f64,
         #[serde(default)]
         clumpiness: f64,
+        /// Optional smooth circular truncation radius in units of `scale_radius` (`0` = untapered).
+        #[serde(default)]
+        outer_radius: f64,
     },
     /// Sum of terms (bounded expression tree, no executable code).
     Sum { terms: Vec<Model> },
@@ -157,6 +160,7 @@ enum PreparedKind {
         arm_contrast: f64,
         inv_taper2: f64,
         clumpiness: f64,
+        outer_radius: f64,
         c_r: f64,
         s_r: f64,
         neg_s_b: f64,
@@ -219,7 +223,7 @@ impl Model {
                 finite(&[("x0", *x0), ("y0", *y0), ("amplitude", *amplitude)])?;
                 crate::error::require_positive(*sigma, &format!("{path}/sigma"), "Gaussian sigma")?;
             }
-            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness } => {
+            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness, outer_radius } => {
                 finite(&[
                     ("x0", *x0),
                     ("y0", *y0),
@@ -231,6 +235,7 @@ impl Model {
                     ("theta", *theta),
                     ("inner_taper", *inner_taper),
                     ("clumpiness", *clumpiness),
+                    ("outer_radius", *outer_radius),
                 ])?;
                 crate::error::require_positive(*scale_radius, &format!("{path}/scale_radius"), "Spiral scale_radius")?;
                 if *arms == 0 || *arms > 12 {
@@ -250,6 +255,9 @@ impl Model {
                 }
                 if *clumpiness < 0.0 {
                     return Err(Error::invalid(&format!("{path}/clumpiness"), "Spiral clumpiness must be nonnegative."));
+                }
+                if *outer_radius < 0.0 {
+                    return Err(Error::invalid(&format!("{path}/outer_radius"), "Spiral outer_radius must be nonnegative."));
                 }
             }
             Model::Sum { terms } => {
@@ -317,7 +325,7 @@ impl Model {
             Model::Gaussian { x0, y0, amplitude, sigma } => {
                 (PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2: -0.5 / (sigma * sigma) }, Vec::new())
             }
-            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness } => {
+            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness, outer_radius } => {
                 let (s, c) = theta.sin_cos();
                 let inv_r = 1.0 / scale_radius;
                 let inv_b = 1.0 / ((1.0 - ellip) * scale_radius);
@@ -333,6 +341,7 @@ impl Model {
                         arm_contrast,
                         inv_taper2,
                         clumpiness,
+                        outer_radius,
                         c_r: c * inv_r,
                         s_r: s * inv_r,
                         neg_s_b: -s * inv_b,
@@ -372,9 +381,12 @@ impl Model {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn eval_spiral_uv(u: f64, v: f64, amplitude: f64, arms: f64, winding: f64, arm_contrast: f64, inv_taper2: f64, clumpiness: f64) -> f64 {
+fn eval_spiral_uv(u: f64, v: f64, amplitude: f64, arms: f64, winding: f64, arm_contrast: f64, inv_taper2: f64, clumpiness: f64, outer_radius: f64) -> f64 {
     let r2 = u.mul_add(u, v * v);
     let r = r2.sqrt();
+    if outer_radius > 0.0 && r >= outer_radius {
+        return 0.0;
+    }
     let phi = v.atan2(u);
     let psi = arms * (phi - winding * (1.0 + 4.0 * r).ln());
     let c1 = psi.cos();
@@ -384,9 +396,20 @@ fn eval_spiral_uv(u: f64, v: f64, amplitude: f64, arms: f64, winding: f64, arm_c
     if inv_taper2 > 0.0 {
         rad *= 1.0 - 0.75 * fastmath::exp_f64(-r2 * inv_taper2);
     }
+    if outer_radius > 0.0 {
+        // Smooth C2 rolloff to zero at `r == outer_radius` so discrete and smooth profiles match identically with zero box edge.
+        let t = r / outer_radius;
+        let fade = 1.0 - t * t;
+        rad *= fade * fade;
+    }
     let clump = if clumpiness > 0.0 {
         let ridge = c1.max(0.0);
-        let knot = 0.5 * (1.0 + (7.0 * phi + 2.3 * r).sin() * (13.0 * phi - 1.7 * r).cos());
+        // Organic non-periodic multi-frequency superposition along the spiral ridge.
+        let w = (3.0 * phi + 1.9 * r + 0.3).cos()
+            + 0.75 * (5.0 * phi - 3.1 * r + 1.1).sin()
+            + 0.55 * (9.0 * phi + 4.7 * r - 0.7).cos()
+            + 0.40 * (14.0 * phi - 2.3 * r + 2.4).sin();
+        let knot = (0.5 + 0.28 * w).clamp(0.0, 1.5);
         1.0 + clumpiness * ridge * ridge * knot
     } else {
         1.0
@@ -448,12 +471,12 @@ impl PreparedModel<'_> {
                 let dy = y - y0;
                 amplitude * fastmath::exp_f64((dx * dx + dy * dy) * neg_inv_2s2)
             }
-            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, c_r, s_r, neg_s_b, c_b } => {
+            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, c_r, s_r, neg_s_b, c_b } => {
                 let dx = x - x0;
                 let dy = y - y0;
                 let u = dx.mul_add(c_r, dy * s_r);
                 let v = dx.mul_add(neg_s_b, dy * c_b);
-                eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness)
+                eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius)
             }
             PreparedKind::Sum => self.children.iter().map(|c| c.eval(x, y)).sum(),
         }
@@ -560,7 +583,7 @@ impl PreparedModel<'_> {
                     *dst = amplitude * fastmath::exp_f64(dx.mul_add(dx * neg_inv_2s2, y_term));
                 }
             }
-            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, c_r, s_r, neg_s_b, c_b } => {
+            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, c_r, s_r, neg_s_b, c_b } => {
                 let dy = y - y0;
                 let u0 = dy * s_r - x0 * c_r;
                 let v0 = dy * c_b - x0 * neg_s_b;
@@ -568,7 +591,7 @@ impl PreparedModel<'_> {
                     let xf = x as f64;
                     let u = xf.mul_add(c_r, u0);
                     let v = xf.mul_add(neg_s_b, v0);
-                    *dst = eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness);
+                    *dst = eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius);
                 }
             }
             PreparedKind::Sum => {
