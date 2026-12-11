@@ -306,7 +306,12 @@ pub fn rewrite_skill_cli_commands(body: &str, cli_cmd: &str) -> String {
 }
 
 pub fn shell_quote_arg(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '\\')) {
+    let is_safe = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '.' | '-' | '_' | ':')
+            || (cfg!(windows) && c == '\\')
+    };
+    if !s.is_empty() && s.chars().all(is_safe) {
         s.to_string()
     } else if cfg!(windows) {
         format!("\"{}\"", s.replace('"', "\\\""))

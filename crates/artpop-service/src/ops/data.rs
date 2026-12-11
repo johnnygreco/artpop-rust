@@ -99,12 +99,43 @@ fn manifest_path(dir: &Path, id: &str) -> PathBuf {
     dir.join("manifests").join(format!("{id}.json"))
 }
 
+fn v2_5_missing_feh(files: &[FileEntry], rotations: &[f64], afes: &[f64]) -> Vec<f64> {
+    let feh_grid = mist::feh_grid_for(MistVersion::V2_5);
+    let mut missing = Vec::new();
+    for &feh in &feh_grid {
+        let ok = rotations.iter().all(|&rot| {
+            afes.iter().all(|&afe| {
+                !mist::has_grid_point(MistVersion::V2_5, feh, afe)
+                    || files.iter().any(|e| (e.feh - feh).abs() < 1e-6 && (e.afe - afe).abs() < 1e-6 && (e.rotation - rot).abs() < 1e-6)
+            })
+        });
+        if !ok {
+            missing.push(feh);
+        }
+    }
+    missing
+}
+
+/// Recompute MIST v2.5 completeness against the current `[Fe/H]` grid so manifests
+/// written under older releases (which expected nonexistent `-2.75`/`-2.25` points)
+/// upgrade cleanly on read without triggering a 1 GB re-download.
+fn manifest_completeness(m: &DatasetManifest) -> (bool, Vec<f64>) {
+    if m.version == "2.5" && !m.files.is_empty() {
+        let rots = if m.rotations.is_empty() { vec![m.rotation] } else { m.rotations.clone() };
+        let afes = if m.alpha_enhancements.is_empty() { vec![m.alpha_enhancement] } else { m.alpha_enhancements.clone() };
+        let missing = v2_5_missing_feh(&m.files, &rots, &afes);
+        return (missing.is_empty(), missing);
+    }
+    (m.complete, m.missing_artpop_grid_feh.clone())
+}
+
 pub fn registered(ctx: &Ctx) -> Result<Vec<Value>> {
     let Some(dir) = ctx.config().data_dir.clone() else { return Ok(vec![]) };
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir.join("manifests")) {
         for e in rd.flatten() {
             if let Ok(m) = std::fs::read(e.path()).map_err(|_| ()).and_then(|b| serde_json::from_slice::<DatasetManifest>(&b).map_err(|_| ())) {
+                let (complete, _) = manifest_completeness(&m);
                 out.push(json!({
                     "dataset_id": m.dataset_id,
                     "version": m.version,
@@ -112,7 +143,7 @@ pub fn registered(ctx: &Ctx) -> Result<Vec<Value>> {
                     "rotation": m.rotation,
                     "rotations": if m.rotations.is_empty() { vec![m.rotation] } else { m.rotations },
                     "alpha_enhancements": if m.alpha_enhancements.is_empty() { vec![m.alpha_enhancement] } else { m.alpha_enhancements },
-                    "complete": m.complete,
+                    "complete": complete,
                     "files": m.files.len(),
                     "root": m.root,
                     "manifest_id": m.manifest_id,
@@ -244,19 +275,7 @@ fn build_v2_5_manifest(root: &Path, system: String, mut files: Vec<FileEntry>, r
     rotations.sort_by(f64::total_cmp);
     afes.sort_by(f64::total_cmp);
 
-    let feh_grid = mist::feh_grid_for(MistVersion::V2_5);
-    let mut missing_feh = Vec::new();
-    for &feh in &feh_grid {
-        let ok = rotations.iter().all(|&rot| {
-            afes.iter().all(|&afe| {
-                !mist::has_grid_point(MistVersion::V2_5, feh, afe)
-                    || files.iter().any(|e| (e.feh - feh).abs() < 1e-6 && (e.afe - afe).abs() < 1e-6 && (e.rotation - rot).abs() < 1e-6)
-            })
-        });
-        if !ok {
-            missing_feh.push(feh);
-        }
-    }
+    let missing_feh = v2_5_missing_feh(&files, &rotations, &afes);
     let id = dataset_id_for(MistVersion::V2_5, rotations[0], &system);
     let mut m = DatasetManifest {
         schema_version: "1".into(),
@@ -413,6 +432,7 @@ fn write_manifest(dir: &Path, m: &DatasetManifest) -> Result<PathBuf> {
 }
 
 fn summary(m: &DatasetManifest) -> Value {
+    let (complete, missing_feh) = manifest_completeness(m);
     json!({
         "dataset_id": m.dataset_id,
         "manifest_id": m.manifest_id,
@@ -424,8 +444,8 @@ fn summary(m: &DatasetManifest) -> Value {
         "root": m.root,
         "files": m.files.len(),
         "bytes": m.files.iter().map(|f| f.bytes).sum::<u64>(),
-        "complete": m.complete,
-        "missing_artpop_grid_feh": m.missing_artpop_grid_feh,
+        "complete": complete,
+        "missing_artpop_grid_feh": missing_feh,
     })
 }
 
@@ -601,7 +621,7 @@ fn manifest_covers_request(m: &DatasetManifest, ver: MistVersion, rot_filter: Op
             let have_afes = if m.alpha_enhancements.is_empty() { vec![m.alpha_enhancement] } else { m.alpha_enhancements.clone() };
             let rots_ok = need_rots.iter().all(|&r| have_rots.iter().any(|&hr| (hr - r).abs() < 1e-6));
             let afes_ok = need_afes.iter().all(|&a| have_afes.iter().any(|&ha| (ha - a).abs() < 1e-6));
-            rots_ok && afes_ok && m.complete
+            rots_ok && afes_ok && manifest_completeness(m).0
         }
     };
     if !slice_ok {

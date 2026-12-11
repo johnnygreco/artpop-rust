@@ -189,6 +189,19 @@ fn mist_v2_5_roman_alpha_enhanced_and_2d_interpolation() {
     // Warm `data.fetch` against that registered manifest must hit cache immediately (no network!).
     let warm = e.ok("data.fetch", json!({ "version": "2.5", "photometric_system": "LSST", "rotation": 0.4, "alpha_enhancements": [0.0, 0.4] }));
     assert_eq!(warm["result"]["already_registered"], true);
+    // Legacy v2.5 manifests saved with `complete: false` (phantom -2.75/-2.25) also upgrade cleanly on read.
+    let mpath = std::path::PathBuf::from(full_imp["result"]["manifest_path"].as_str().unwrap());
+    let mut mjson: Value = serde_json::from_slice(&std::fs::read(&mpath).unwrap()).unwrap();
+    mjson["complete"] = json!(false);
+    mjson["missing_artpop_grid_feh"] = json!([-2.75, -2.25]);
+    std::fs::write(&mpath, serde_json::to_vec_pretty(&mjson).unwrap()).unwrap();
+    let dl = e.ok("data.list", json!({ "photometric_system": "LSST" }));
+    let reg = dl["result"]["registered"].as_array().unwrap().iter().find(|r| r["dataset_id"] == "mist-v2.5-LSST").unwrap();
+    assert_eq!(reg["complete"], true);
+    let warm_legacy = e.ok("data.fetch", json!({ "version": "2.5", "photometric_system": "LSST", "rotation": 0.4, "alpha_enhancements": [0.0, 0.4] }));
+    assert_eq!(warm_legacy["result"]["already_registered"], true);
+    assert_eq!(warm_legacy["result"]["complete"], true);
+    assert_eq!(warm_legacy["result"]["missing_artpop_grid_feh"], json!([]));
     // Interpolation at [Fe/H] = -2.3 brackets cleanly between -2.5 and -2.0 (never asks for nonexistent -2.25).
     let low_z = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -2.3, "alpha_enhancement": 0.4, "photometric_systems": ["LSST"], "magnitude_system": "AB" }));
     assert_eq!(low_z["status"], "completed");

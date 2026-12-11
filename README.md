@@ -10,7 +10,7 @@ All eight scenes above (from a ~1,700-galaxy Hubble Ultra Deep Field and Virgo g
 
 Paste this into your **coding agent** (no install needed — `uvx` runs everything directly), replacing `<object to simulate>` with whatever you want to render:
 
-> Run `uvx artpop-rust generate '<object to simulate>'`
+> Make a realistic telescope image using `uvx artpop-rust generate '<object to simulate>'`.
 
 *(Add `--fits` or mention FITS if you also want calibrated FITS files, or pass `--output ./scene.png` to pin the output path.)*
 
