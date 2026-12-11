@@ -377,7 +377,7 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
         ctx.note_data(manifest.manifest_id.clone());
 
         // For partially fetched v2.5 subsets, fail upfront with an actionable merging `data.fetch` hint
-        // instead of dumping dozens of filenames.
+        // covering the exact missing rotation / [a/Fe] / [Fe/H] corners instead of dumping filenames.
         if ver == mist::MistVersion::V2_5 {
             let have_rot = if manifest.rotations.is_empty() {
                 (manifest.rotation - req.rotation).abs() < 1e-6
@@ -389,26 +389,49 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
             } else {
                 vec![afe_bracket.0, afe_bracket.1]
             };
+            let needed_fehs: Vec<f64> = if (feh_bracket.0 - feh_bracket.1).abs() < 1e-9 {
+                vec![feh_bracket.0]
+            } else {
+                vec![feh_bracket.0, feh_bracket.1]
+            };
             let missing_afes: Vec<f64> = needed_afes
                 .iter()
                 .copied()
                 .filter(|&a| !manifest.alpha_enhancements.iter().any(|&have| (have - a).abs() < 1e-6))
                 .collect();
-            if !have_rot || !missing_afes.is_empty() {
+            let mut missing_fehs: Vec<f64> = Vec::new();
+            let mut missing_corners: Vec<(f64, f64)> = Vec::new();
+            for &f in &needed_fehs {
+                for &a in &needed_afes {
+                    let present = manifest
+                        .files
+                        .iter()
+                        .any(|e| (e.feh - f).abs() < 1e-6 && (e.afe - a).abs() < 1e-6 && (e.rotation - req.rotation).abs() < 1e-6);
+                    if !present {
+                        missing_corners.push((f, a));
+                        if !missing_fehs.iter().any(|&mf| (mf - f).abs() < 1e-6) {
+                            missing_fehs.push(f);
+                        }
+                    }
+                }
+            }
+            if !have_rot || !missing_afes.is_empty() || !missing_corners.is_empty() {
                 let mut fetch_req = json!({
                     "schema_version": "1",
                     "version": "2.5",
                     "photometric_system": system,
                     "rotation": req.rotation,
                 });
-                if !missing_afes.is_empty() {
-                    fetch_req["alpha_enhancements"] = json!(missing_afes);
+                let fetch_afes: Vec<f64> = if !missing_afes.is_empty() { missing_afes.clone() } else { needed_afes.clone() };
+                fetch_req["alpha_enhancements"] = json!(fetch_afes);
+                if have_rot && missing_afes.is_empty() && !missing_fehs.is_empty() {
+                    fetch_req["feh_values"] = json!(missing_fehs);
                 }
                 return Err(Error::new(
                     ErrorCode::DataMissing,
                     format!(
-                        "Dataset {} is missing required MIST v2.5 slice (rotation={}, missing [a/Fe]={:?}). Re-run data.fetch to merge the missing files into the existing dataset.",
-                        manifest.dataset_id, req.rotation, missing_afes
+                        "Dataset {} is missing required MIST v2.5 slice (rotation={}, missing [a/Fe]={:?}, missing [Fe/H]={:?}). Re-run data.fetch to merge the missing files into the existing dataset.",
+                        manifest.dataset_id, req.rotation, missing_afes, missing_fehs
                     ),
                 )
                 .at(&p)
@@ -417,6 +440,7 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
                     "available_rotations": manifest.rotations,
                     "available_alpha_enhancements": manifest.alpha_enhancements,
                     "missing_alpha_enhancements": missing_afes,
+                    "missing_feh_values": missing_fehs,
                     "fetch_request": { "operation": "data.fetch", "request": fetch_req },
                 })));
             }

@@ -108,7 +108,7 @@ pub fn example(id: &str) -> Value {
         "system.citations" => json!({ "schema_version": "1", "artifact_ids": [] }),
         "data.list" => json!({ "schema_version": "1" }),
         "data.import" => json!({ "schema_version": "1", "path": "/path/to/MIST_v2.5_Roman" }),
-        "data.fetch" => json!({ "schema_version": "1", "version": "2.5", "photometric_system": "Roman" }),
+        "data.fetch" => json!({ "schema_version": "1", "version": "2.5", "photometric_system": "Roman", "rotation": 0.4, "alpha_enhancements": [0.0, 0.4] }),
         "data.verify" => json!({ "schema_version": "1", "dataset_id": "mist-v2.5-Roman" }),
         "filters.list" => json!({ "schema_version": "1", "systems": ["LSST"] }),
         "filters.inspect" => json!({ "schema_version": "1", "filters": ["LSST_g", "LSST_r", "LSST_i"] }),

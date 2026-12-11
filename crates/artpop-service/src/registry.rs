@@ -134,7 +134,7 @@ fn build() -> Vec<OperationDef> {
         op!("data.list", data::ListRequest, data::list, QUERY, false, "light", "List registered model datasets (MIST) in the data directory and their verification state."),
         op!("data.import", data::ImportRequest, data::import, DATA, false, "moderate", "Register an existing local MIST grid directory: validate members, hash files, write a manifest."),
         op!("data.verify", data::VerifyRequest, data::verify, QUERY, false, "moderate", "Re-hash a registered dataset and report missing or corrupt members."),
-        op!("data.fetch", data::FetchRequest, data::fetch, NETWORK, false, "heavy", "Explicitly download a MIST v2.5 (default, 0.8-2.6 GB compressed / 4-24 GB extracted; use CLI or job.submit) or v1.2 (~75 MB) grid archive, verify it, extract it safely, and register it."),
+        op!("data.fetch", data::FetchRequest, data::fetch, NETWORK, false, "heavy", "Explicitly download MIST v2.5 (default; uses fast per-composition Zstd mirror for LSST/Roman/HST_ACS_WFC/JWST/HSC/UBVRIplus with optional feh_values targeting and automatic mist.science fallback) or v1.2 (~75 MB) isochrones, verify digests, extract safely, and register them."),
         // Filters and IMF.
         op!("filters.list", filters::ListRequest, filters::list, QUERY, false, "light", "List photometric systems and filters with native magnitude systems and available conversions."),
         op!("filters.inspect", filters::InspectRequest, filters::inspect, QUERY, false, "light", "Filter properties (width, effective/pivot wavelength, throughput) from bundled metadata or curves."),

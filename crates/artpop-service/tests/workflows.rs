@@ -1236,3 +1236,290 @@ fn issue7_disk_model_subframe_grid_spiral_rgb_and_warning_dedup() {
     assert!(!second["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "EXTRAPOLATED_TAIL"), "should deduplicate per bracket in the same Service");
     assert!(!second["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "EEP_MISALIGNED"), "should deduplicate per bracket in the same Service");
 }
+
+#[test]
+fn mist_v2_5_fast_mirror_targeted_fetch_merge_and_fallback() {
+    use sha2::Digest as _;
+    use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let synth_roman = |feh: f64, afe: f64, rot: f64| -> Vec<u8> {
+        let mut s = format!(
+            "# MIST version number  = 2.5\n\
+             # MESA revision number =    11701\n\
+             # photometric system   = Roman (AB)\n\
+             # ----\n\
+             #  Yinit        Zinit   [Fe/H]   [a/Fe]  v/vcrit\n\
+             # 0.2582  7.07035E-03  {feh:7.2}  {afe:7.2}  {rot:6.2}\n\
+             # ----\n\
+             # number of isochrones = 1\n\
+             # extinction:   Av, Rv =  0.000 0.000\n\
+             # ----\n\
+             # number of EEPs, cols = 3 16\n\
+             # 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n\
+             # EEP log10_isochrone_age_yr initial_mass star_mass log_Teff log_R log_g log_L [Fe/H]_init [Fe/H] Roman_F062 Roman_F106 Roman_F158 Roman_F184 Roman_F213 phase\n"
+        );
+        for (i, m) in [0.5, 0.8, 1.0].iter().enumerate() {
+            let base = 10.0 + feh * 2.0 + afe * 5.0 - *m;
+            s.push_str(&format!(
+                "{} 10.0 {m} {m} 3.7 0.0 4.5 0.0 {feh} {feh} {} {} {} {} {} 0\n",
+                200 + i,
+                base + 0.5,
+                base + 0.2,
+                base,
+                base - 0.1,
+                base - 0.2
+            ));
+        }
+        s.into_bytes()
+    };
+    let sha_hex = |b: &[u8]| -> String { sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect() };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_http = format!("http://{addr}");
+
+    // Build zstd assets for rot=0.4, afe=0.4 at feh=-1.5 and -1.75, plus one tampered asset at afe=0.0, feh=-1.5.
+    let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut index_files = Vec::new();
+    for &(feh, afe, tamper) in &[(-1.5, 0.4, false), (-1.75, 0.4, false), (-1.5, 0.0, true)] {
+        let name = artpop_core::mist::file_name_for(artpop_core::mist::MistVersion::V2_5, feh, afe, 0.4, "Roman");
+        let asset = format!("{name}.zst");
+        let raw = synth_roman(feh, afe, 0.4);
+        let zst = ruzstd::encoding::compress_to_vec(raw.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+        let mut served = zst.clone();
+        if tamper {
+            let last = served.len() - 1;
+            served[last] ^= 0xFF;
+        }
+        routes.insert(format!("/assets/{asset}"), served);
+        index_files.push(json!({
+            "name": name,
+            "asset": asset,
+            "feh": feh,
+            "afe": afe,
+            "rotation": 0.4,
+            "compressed_bytes": zst.len(),
+            "compressed_sha256": sha_hex(&zst),
+            "bytes": raw.len(),
+            "sha256": sha_hex(&raw),
+        }));
+    }
+    let index_json = serde_json::to_vec(&json!({
+        "schema_version": "1",
+        "mist_version": "2.5",
+        "asset_base_url": format!("{base_http}/assets"),
+        "systems": { "Roman": { "files": index_files } },
+    }))
+    .unwrap();
+    routes.insert("/mist-v2.5-index.json".into(), index_json);
+
+    // Build an upstream fallback Roman.txz containing rot=0.0, afe=0.4, feh=-1.5.
+    let mut tar_buf = Vec::new();
+    {
+        let mut tb = tar::Builder::new(&mut tar_buf);
+        let name = artpop_core::mist::file_name_for(artpop_core::mist::MistVersion::V2_5, -1.5, 0.4, 0.0, "Roman");
+        let raw = synth_roman(-1.5, 0.4, 0.0);
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(raw.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        tb.append_data(&mut hdr, &name, raw.as_slice()).unwrap();
+        tb.finish().unwrap();
+    }
+    let mut xz_enc = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+    xz_enc.write_all(&tar_buf).unwrap();
+    let txz_bytes = xz_enc.finish().unwrap();
+    let txz_sha = sha_hex(&txz_bytes);
+    routes.insert("/upstream/Roman.txz".into(), txz_bytes);
+
+    let routes = Arc::new(routes);
+    let hits: Arc<Mutex<BTreeMap<String, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    listener.set_nonblocking(true).unwrap();
+    let srv_routes = Arc::clone(&routes);
+    let srv_hits = Arc::clone(&hits);
+    let srv_stop = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !srv_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let routes = Arc::clone(&srv_routes);
+                    let hits = Arc::clone(&srv_hits);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req_buf = [0u8; 4096];
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        let req_line = std::str::from_utf8(&req_buf[..n]).unwrap_or("").lines().next().unwrap_or("");
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                        *hits.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+                        if let Some(body) = routes.get(&path) {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found");
+                        }
+                        let _ = stream.flush();
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let offline = Env::new("mist-v25-mirror-offline");
+    let mirror_url = format!("{base_http}/mist-v2.5-index.json");
+    let upstream_base = format!("{base_http}/upstream");
+    assert_eq!(
+        offline.err(
+            "data.fetch",
+            json!({ "photometric_system": "Roman", "rotation": 0.4, "alpha_enhancements": [0.4], "feh_values": [-1.5], "mirror_index_url": mirror_url })
+        )["code"],
+        "NETWORK_ERROR"
+    );
+
+    let e = Env::new_with_network("mist-v25-mirror");
+
+    // 1. Targeted 1-file mirror fetch (`feh_values: [-1.5]`) succeeds with zero UNPINNED_CHECKSUM warnings.
+    let f1 = e.ok(
+        "data.fetch",
+        json!({
+            "photometric_system": "Roman",
+            "rotation": 0.4,
+            "alpha_enhancements": [0.4],
+            "feh_values": [-1.5],
+            "mirror_index_url": mirror_url,
+        }),
+    );
+    assert_eq!(f1["result"]["fetch_source"], "mirror");
+    assert_eq!(f1["result"]["files_downloaded"], 1);
+    assert_eq!(f1["result"]["files"], 1);
+    assert!(!f1["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "UNPINNED_CHECKSUM"));
+
+    // On-grid `isochrone.mist` works immediately; off-grid reports exact missing [Fe/H] corner hint.
+    let iso_on = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.4, "photometric_systems": ["Roman"], "magnitude_system": "AB" }));
+    assert_eq!(iso_on["status"], "completed");
+    let miss_feh = e.err("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.625, "alpha_enhancement": 0.4, "photometric_systems": ["Roman"], "magnitude_system": "AB" }));
+    assert_eq!(miss_feh["code"], "DATA_MISSING");
+    assert_eq!(miss_feh["details"]["missing_feh_values"], json!([-1.75]));
+    assert_eq!(miss_feh["details"]["fetch_request"]["request"]["feh_values"], json!([-1.75]));
+
+    // 2. Incremental merge skips already-verified `-1.5` and downloads only `-1.75`.
+    let f2 = e.ok(
+        "data.fetch",
+        json!({
+            "photometric_system": "Roman",
+            "rotation": 0.4,
+            "alpha_enhancements": [0.4],
+            "feh_values": [-1.75, -1.5],
+            "mirror_index_url": mirror_url,
+        }),
+    );
+    assert_eq!(f2["result"]["fetch_source"], "mirror");
+    assert_eq!(f2["result"]["files_downloaded"], 1);
+    assert_eq!(f2["result"]["files"], 2);
+    let m150_asset = format!("/assets/{}.zst", artpop_core::mist::file_name_for(artpop_core::mist::MistVersion::V2_5, -1.5, 0.4, 0.4, "Roman"));
+    assert_eq!(hits.lock().unwrap().get(&m150_asset).copied().unwrap_or(0), 1, "-1.5 asset must not be re-downloaded");
+
+    // Off-grid interpolation at -1.625 now succeeds, and re-fetching is an instant cache hit.
+    let iso_interp = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.625, "alpha_enhancement": 0.4, "photometric_systems": ["Roman"], "magnitude_system": "AB" }));
+    assert_eq!(iso_interp["status"], "completed");
+    let hits_before_warm: usize = hits.lock().unwrap().values().sum();
+    let warm = e.ok(
+        "data.fetch",
+        json!({
+            "photometric_system": "Roman",
+            "rotation": 0.4,
+            "alpha_enhancements": [0.4],
+            "feh_values": [-1.75, -1.5],
+            "mirror_index_url": mirror_url,
+        }),
+    );
+    assert_eq!(warm["result"]["already_registered"], true);
+    assert_eq!(hits.lock().unwrap().values().sum::<usize>(), hits_before_warm);
+
+    // 3. Corrupted mirror asset fails with DATA_CORRUPT without disturbing existing files.
+    let bad = e.err(
+        "data.fetch",
+        json!({
+            "photometric_system": "Roman",
+            "rotation": 0.4,
+            "alpha_enhancements": [0.0],
+            "feh_values": [-1.5],
+            "mirror_index_url": mirror_url,
+        }),
+    );
+    assert_eq!(bad["code"], "DATA_CORRUPT");
+    let still_ok = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.625, "alpha_enhancement": 0.4, "photometric_systems": ["Roman"], "magnitude_system": "AB" }));
+    assert_eq!(still_ok["status"], "completed");
+
+    // 4. Strict `source: "mirror"` rejects unmirrored `rotation: 0.0`.
+    let strict_miss = e.err(
+        "data.fetch",
+        json!({
+            "photometric_system": "Roman",
+            "rotation": 0.0,
+            "alpha_enhancements": [0.4],
+            "feh_values": [-1.5],
+            "source": "mirror",
+            "mirror_index_url": mirror_url,
+        }),
+    );
+    assert_eq!(strict_miss["code"], "DATA_MISSING");
+
+    // 5. `source: "auto"` falls back to pipelined streaming upstream `.txz` when mirror lacks `rotation: 0.0`,
+    //    merges cleanly with existing `rot=0.4` files, and rejects bad `expected_sha256`.
+    let bad_txz_sha = e.err(
+        "data.fetch",
+        json!({
+            "photometric_system": "Roman",
+            "rotation": 0.0,
+            "alpha_enhancements": [0.4],
+            "feh_values": [-1.5],
+            "source": "upstream",
+            "base_url": upstream_base,
+            "expected_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        }),
+    );
+    assert_eq!(bad_txz_sha["code"], "DATA_CORRUPT");
+
+    let fb = e.ok(
+        "data.fetch",
+        json!({
+            "photometric_system": "Roman",
+            "rotation": 0.0,
+            "alpha_enhancements": [0.4],
+            "feh_values": [-1.5],
+            "source": "auto",
+            "mirror_index_url": mirror_url,
+            "base_url": upstream_base,
+        }),
+    );
+    assert_eq!(fb["result"]["fetch_source"], "upstream");
+    assert_eq!(fb["result"]["archive_sha256"], txz_sha);
+    assert_eq!(fb["result"]["files"], 3);
+    assert_eq!(fb["result"]["rotations"], json!([0.0, 0.4]));
+    let rot0 = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "rotation": 0.0, "alpha_enhancement": 0.4, "photometric_systems": ["Roman"], "magnitude_system": "AB" }));
+    assert_eq!(rot0["status"], "completed");
+
+    // 6. `data.list` exposes `fast_mirror_systems` and validation rejects invalid `feh_values` / `source`.
+    let dl = e.ok("data.list", json!({ "photometric_system": "Roman" }));
+    assert!(dl["result"]["fast_mirror_systems"].as_array().unwrap().contains(&json!("Roman")));
+    assert_eq!(dl["result"]["available_remote"][0]["fast_mirror"], true);
+    assert_eq!(e.err("data.fetch", json!({ "version": "1.2", "photometric_system": "LSST", "feh_values": [-1.0] }))["code"], "INVALID_PARAMETER");
+    assert_eq!(e.err("data.fetch", json!({ "version": "1.2", "photometric_system": "LSST", "source": "mirror" }))["code"], "INVALID_PARAMETER");
+    assert_eq!(e.err("data.fetch", json!({ "photometric_system": "Roman", "feh_values": [-2.25] }))["code"], "INVALID_PARAMETER");
+    assert_eq!(e.err("data.fetch", json!({ "photometric_system": "Roman", "alpha_enhancements": [0.6], "feh_values": [0.5] }))["code"], "OUT_OF_DOMAIN");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+}
