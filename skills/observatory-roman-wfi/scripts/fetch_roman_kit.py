@@ -10,6 +10,8 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
+import time
 import urllib.request
 import zipfile
 
@@ -26,8 +28,39 @@ def download(url: str, dest: str) -> None:
         return
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     tmp = dest + ".part"
-    urllib.request.urlretrieve(url, tmp)
+    name = os.path.basename(dest)
+    print(f"[fetch_roman_kit] downloading {name} ...", file=sys.stderr, flush=True)
+    t0 = time.monotonic()
+    last_log = t0
+    done = 0
+    with urllib.request.urlopen(url) as resp, open(tmp, "wb") as out_f:
+        total = int(resp.headers.get("Content-Length") or 0)
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            out_f.write(chunk)
+            done += len(chunk)
+            now = time.monotonic()
+            if total >= 5 * 1024 * 1024 and now - last_log >= 2.0:
+                mib = done / (1024 * 1024)
+                tot_mib = total / (1024 * 1024)
+                pct = 100.0 * done / total
+                rate = mib / max(now - t0, 1e-3)
+                print(
+                    f"[fetch_roman_kit] {name}: {mib:.1f} / {tot_mib:.1f} MiB ({pct:.0f}%, {rate:.1f} MiB/s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_log = now
     os.replace(tmp, dest)
+    if done >= 1024 * 1024:
+        elapsed = max(time.monotonic() - t0, 1e-3)
+        print(
+            f"[fetch_roman_kit] downloaded {name} ({done / (1024 * 1024):.1f} MiB in {elapsed:.1f}s)",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def resolve_artpop_cmd(bin_spec: str) -> list[str]:
@@ -42,12 +75,21 @@ def resolve_artpop_cmd(bin_spec: str) -> list[str]:
     return parts
 
 
-def run_artpop(bin_spec: str | list[str], artifact_dir: str, args: list[str]) -> dict:
+def run_artpop(
+    bin_spec: str | list[str],
+    artifact_dir: str,
+    args: list[str],
+    *,
+    stream_stderr: bool = False,
+) -> dict:
     prefix = bin_spec if isinstance(bin_spec, list) else resolve_artpop_cmd(bin_spec)
     cmd = prefix + ["--artifact-dir", artifact_dir] + args
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    if stream_stderr:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=None, text=True)
+    else:
+        res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        raise RuntimeError(f"artpop-rust failed ({res.returncode}): {res.stdout}\n{res.stderr}")
+        raise RuntimeError(f"artpop-rust failed ({res.returncode}): {res.stdout}\n{res.stderr or ''}")
     return json.loads(res.stdout)
 
 
@@ -168,7 +210,23 @@ def main() -> None:
 
         if args.fetch_mist:
             os.makedirs(data_dir, exist_ok=True)
-            mist_res = run_artpop(artpop_cmd, art_dir, ["--data-dir", data_dir, "data", "fetch", "--set", "photometric_system=Roman", "--set", "rotation=0.4"])["result"]
+            mist_res = run_artpop(
+                artpop_cmd,
+                art_dir,
+                [
+                    "--data-dir",
+                    data_dir,
+                    "data",
+                    "fetch",
+                    "--set",
+                    "photometric_system=Roman",
+                    "--set",
+                    "rotation=0.4",
+                    "--set",
+                    "alpha_enhancements=[0.0,0.4]",
+                ],
+                stream_stderr=True,
+            )["result"]
             summary["mist_dataset_id"] = mist_res["dataset_id"]
             summary["data_dir"] = data_dir
 

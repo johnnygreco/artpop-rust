@@ -715,7 +715,7 @@ where
     if mcp_modified {
         next_steps.push("For MCP tools in future sessions, restart or reload your AI client (CLI works right away).".into());
     }
-    next_steps.push(format!("Fast MIST optical grid (~85 MB, ~15 s): {cli_prefix} data fetch --set photometric_system=LSST --set version=1.2"));
+    next_steps.push(format!("MIST v2.5 optical grid (cached once): {cli_prefix} data fetch --set photometric_system=LSST --set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'"));
     next_steps.push(format!("One-shot RGB PNG (no FITS clutter): pass `outputs.rgb` in `simulate.run` or run `{cli_prefix} rgb out.png ...`"));
 
     Ok(json!({

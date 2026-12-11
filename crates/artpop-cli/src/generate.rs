@@ -90,12 +90,68 @@ fn has_word(lower: &str, word: &str) -> bool {
     false
 }
 
+/// Infer the primary MIST v2.5 photometric system from the prompt when an observatory is named.
+pub fn detect_observatory(prompt: &str) -> Option<&'static str> {
+    let lower = prompt.to_ascii_lowercase();
+    let roman_words = ["roman", "wfi", "wfirst", "f062", "f087", "f106", "f129", "f146", "f158", "f184", "f213"];
+    if roman_words.iter().any(|w| has_word(&lower, w)) {
+        return Some("Roman");
+    }
+    if ["jwst", "nircam", "webb"].iter().any(|w| has_word(&lower, w)) {
+        return Some("JWST");
+    }
+    if ["hubble", "hst", "acs", "hudf"].iter().any(|w| has_word(&lower, w)) {
+        return Some("HST_ACS_WFC");
+    }
+    if ["subaru", "hsc"].iter().any(|w| has_word(&lower, w)) {
+        return Some("HSC");
+    }
+    if ["lsst", "rubin"].iter().any(|w| has_word(&lower, w)) {
+        return Some("LSST");
+    }
+    None
+}
+
+/// Detect obvious out-of-scope targets (planets, gas nebulae, black holes) so the
+/// brief flags them up front per Section 1.
+pub fn detect_out_of_scope(prompt: &str) -> Option<&'static str> {
+    let lower = prompt.to_ascii_lowercase();
+    let solar_system = [
+        "jupiter", "saturn", "mars", "venus", "mercury", "neptune", "uranus", "pluto", "exoplanet", "solar system",
+        "comet", "asteroid", "lunar",
+    ];
+    if solar_system.iter().any(|w| has_word(&lower, w)) {
+        return Some(
+            "Solar System objects and planets are out of scope for artpop-rust (which simulates stellar populations). Explain this concisely and offer the closest stellar scene instead (e.g. a rich Milky Way starfield or open cluster).",
+        );
+    }
+    let gas_or_bh = [
+        "black hole", "accretion disk", "emission nebula", "planetary nebula", "orion nebula", "carina nebula",
+        "pillars of creation", "supernova remnant",
+    ];
+    if gas_or_bh.iter().any(|w| has_word(&lower, w)) {
+        return Some(
+            "Emission/gas nebulae and black-hole accretion disks are out of scope for artpop-rust (which models resolved/unresolved stellar populations). Explain this concisely and offer the closest physically faithful stellar scene (e.g. the young Trapezium star cluster or a nuclear star cluster).",
+        );
+    }
+    None
+}
+
+fn default_rgb_preset(prompt: &str) -> &'static str {
+    let lower = prompt.to_ascii_lowercase();
+    let cluster_words = ["cluster", "globular", "m13", "47 tuc", "omega cen", "persei", "pleiades", "r136"];
+    if cluster_words.iter().any(|w| has_word(&lower, w)) {
+        "cluster"
+    } else {
+        "galaxy"
+    }
+}
+
 /// Recommend companion bundled skills relevant to the user's description.
 pub fn recommend_skills(prompt: &str) -> Vec<&'static str> {
     let lower = prompt.to_ascii_lowercase();
     let mut rec = Vec::new();
-    let roman_words = ["roman", "wfi", "wfirst", "f062", "f087", "f106", "f129", "f146", "f158", "f184", "f213"];
-    if roman_words.iter().any(|w| has_word(&lower, w)) {
+    if detect_observatory(prompt) == Some("Roman") {
         rec.push("observatory-roman-wfi");
     }
     let scene_words = [
@@ -216,6 +272,10 @@ fn is_png_path(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
+fn mist_fetch_cmd(cli_cmd: &str, system: &str) -> String {
+    format!("{cli_cmd} data fetch --set photometric_system={system} --set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'")
+}
+
 /// Render both the human/agent Markdown simulation brief and its structured JSON representation.
 pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
     let wants_fits = opts.fits || prompt_mentions_fits(&opts.prompt);
@@ -233,6 +293,9 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
         .unwrap_or_else(|| if cwd_initialized { ".".to_string() } else { "./artpop-rust-simulation".to_string() });
 
     let recommended = recommend_skills(&opts.prompt);
+    let detected_obs = detect_observatory(&opts.prompt);
+    let out_of_scope_hint = detect_out_of_scope(&opts.prompt);
+    let preset = default_rgb_preset(&opts.prompt);
     let cmd = &opts.cli_cmd;
     let resolved_output = opts.output.as_ref().map(|p| resolve_rel(&opts.cwd, p));
     let default_action = if resolved_output.is_some() && opts.workspace.is_none() {
@@ -247,6 +310,37 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
         Some(p) => p.clone(),
         None => target_workspace.join("output"),
     };
+    let output_dir_for_snippet = match &resolved_output {
+        Some(p) if is_png_path(p) => p.parent().map(|d| d.display().to_string()).unwrap_or_else(|| ".".to_string()),
+        Some(p) => p.display().to_string(),
+        None if workspace_initialized => target_workspace.join("output").display().to_string(),
+        None => format!("{workspace_display}/output"),
+    };
+    let output_filename_for_snippet = match &resolved_output {
+        Some(p) if is_png_path(p) => p.file_name().and_then(|s| s.to_str()).unwrap_or("composite.png").to_string(),
+        _ => "composite.png".to_string(),
+    };
+    let mut outputs_snippet = json!({
+        "directory": output_dir_for_snippet,
+        "retain": [],
+        "overwrite": true,
+        "rgb": {
+            "filename": output_filename_for_snippet,
+            "preset": preset,
+            "max_size": 1200
+        }
+    });
+    if wants_fits {
+        outputs_snippet["export_formats"] = json!(["fits"]);
+        outputs_snippet["fits_planes"] = json!(["image"]);
+    }
+
+    let obs_sys = detected_obs.unwrap_or("<SYS>");
+    let obs_already_installed = detected_obs.is_some_and(|sys| {
+        opts.installed_datasets
+            .iter()
+            .any(|d| d.complete && d.version == "2.5" && d.photometric_system.eq_ignore_ascii_case(sys))
+    });
 
     let mut md = String::with_capacity(24 * 1024);
     md.push_str("# artpop-rust One-Shot Simulation Brief\n\n");
@@ -263,11 +357,14 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
     }
 
     md.push_str("## Target Simulation\n\n");
+    if let Some(hint) = out_of_scope_hint {
+        md.push_str(&format!("> **Scope check:** {hint}\n\n"));
+    }
     md.push_str(&format!("- **Object / scene:** {}\n", opts.prompt));
     if wants_fits {
         md.push_str(
             "- **Deliverables:** A visually inspected, auto-stretched RGB PNG **plus** calibrated FITS science images \
-             (`<band>_image.fits` with `PIXSCALE` and WCS headers: set `\"export_formats\": [\"fits\"], \"fits_planes\": [\"image\"]` in `simulate.run` or export via `artifact export`).\n",
+             (`<band>_image.fits` with `PIXSCALE` and WCS headers — keep `export_formats` and `fits_planes` nested **inside** `outputs`).\n",
         );
     } else {
         md.push_str(
@@ -296,11 +393,26 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
             "- **Output directory:** `{workspace_display}/output/` (default — created by `{cmd} init {workspace_display}`).\n"
         ));
     }
+    md.push_str("- **Ready-to-use `outputs` block for `simulate.run`** *(keep `source.geometry.width` and `height` `<= max_size`, e.g. `1000` or `1200`, so `image.rgb` does not 2×2 downscale)*:\n");
+    md.push_str("  ```json\n");
+    let wrapped_outputs = serde_json::to_string_pretty(&json!({ "outputs": outputs_snippet })).unwrap();
+    for line in wrapped_outputs.lines() {
+        md.push_str("  ");
+        md.push_str(line);
+        md.push('\n');
+    }
+    md.push_str("  ```\n");
+    if detected_obs == Some("Roman") {
+        md.push_str("- **Roman WFI plug-and-play blocks** *(native MIST v2.5 `Roman` filters `F062`/`F106`/`F184`, `0.11\"/px`, coadd PSF FWHMs `0.26\"` / `0.23\"` / `0.19\"`)*:\n");
+        md.push_str(
+            "  ```json\n  \"instrument\": {\n    \"kind\": \"instrumental\",\n    \"zero_points\": { \"F062\": 26.607, \"F106\": 26.352, \"F184\": 25.913 },\n    \"read_noise_electrons\": 5.6\n  }\n  ```\n",
+        );
+    }
 
     md.push_str("\n## Runtime Environment (Auto-Detected)\n\n");
     if opts.is_uvx {
         md.push_str(&format!(
-            "- **CLI command:** `{cmd}` *(invoked via `uvx` — zero install required; warm cache starts in ~30 ms, and all artifacts/MIST grids persist in `~/.artpop-rust`. Use `{cmd}` for every command below and in any companion skill.)*\n"
+            "- **CLI command:** `{cmd}` *(invoked via `uvx` — zero install required; warm cache starts in ~30 ms, and artifacts/MIST grids persist in the directories below. Use `{cmd}` for every command below and in any companion skill.)*\n"
         ));
     } else {
         md.push_str(&format!("- **CLI command:** `{cmd}` *(use this exact command prefix for all CLI calls below.)*\n"));
@@ -311,7 +423,7 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
             let out_disp = resolved_output.as_ref().unwrap().display();
             if workspace_initialized {
                 md.push_str(&format!(
-                    "- **Workspace:** **Default:** write directly to `{out_disp}` (existing workspace at `{}` is also available if you need bundled helper scripts).\n",
+                    "- **Workspace:** **Default:** write directly to `{out_disp}` (existing workspace at `{}` already has all bundled skills & helper scripts — do not re-run `init`).\n",
                     target_workspace.display()
                 ));
             } else {
@@ -339,7 +451,8 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
     }
     if opts.installed_datasets.is_empty() {
         md.push_str(&format!(
-            "  - **Installed MIST grids:** none yet — fetch the fast MIST v1.2 grid on demand via `{cmd} data fetch --set photometric_system=<SYS> --set version=1.2` (~15 s).\n"
+            "  - **Installed MIST grids:** none yet — fetch MIST v2.5 on demand via `{}` (~0.8–1.6 GB once per telescope, ~1–3 min with live progress on `stderr`; give the shell call a ~3–5 min timeout).\n",
+            mist_fetch_cmd(cmd, obs_sys)
         ));
     } else {
         md.push_str(&format!(
@@ -375,9 +488,16 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
     match default_action {
         "use_output_path" => {
             let out_disp = resolved_output.as_ref().unwrap().display();
-            md.push_str(&format!(
-                "1. **Output target:** Write directly to `{out_disp}` (only run `{cmd} init {workspace_display}` if you need bundled helper scripts such as `fetch_roman_kit.py`).\n"
-            ));
+            if workspace_initialized {
+                md.push_str(&format!(
+                    "1. **Output target:** Write directly to `{out_disp}` (existing workspace at `{}` already has bundled skills & helper scripts if needed — do not re-run `init`).\n",
+                    target_workspace.display()
+                ));
+            } else {
+                md.push_str(&format!(
+                    "1. **Output target:** Write directly to `{out_disp}` (only run `{cmd} init {workspace_display}` if you need bundled helper scripts such as `fetch_roman_kit.py`).\n"
+                ));
+            }
         }
         "use_existing" => {
             md.push_str(&format!(
@@ -393,9 +513,16 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
         }
     }
     md.push_str("2. Verify scope (Section 1 below) and choose the observatory, filters, and framing math (Sections 3–4).\n");
-    md.push_str(&format!(
-        "3. Reuse an already-installed MIST grid listed above if it matches, or fetch the fast MIST v1.2 grid (`{cmd} data fetch --set photometric_system=<SYS> --set version=1.2`).\n"
-    ));
+    if obs_already_installed {
+        md.push_str(&format!(
+            "3. Reuse the already-installed MIST v2.5 `{obs_sys}` grid listed above (no download needed).\n"
+        ));
+    } else {
+        md.push_str(&format!(
+            "3. Reuse an already-installed MIST grid listed above if it matches, or fetch MIST v2.5 via `{}` (allow a ~3–5 min shell timeout for the first download per telescope).\n",
+            mist_fetch_cmd(cmd, obs_sys)
+        ));
+    }
     md.push_str(&format!(
         "4. Run the simulation (`{cmd} simulate run` for single populations, or `{cmd} batch --jobs 8` + `source compose` + `observe artificial` + `image rgb` for multi-component scenes).\n"
     ));
@@ -412,7 +539,10 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
         .and_then(|s| s.files.iter().find(|f| f.rel_path == "SKILL.md"))
         .map(|f| strip_frontmatter(f.contents))
         .unwrap_or("");
-    let adapted_skill = rewrite_skill_cli_commands(entry_skill_md, cmd);
+    let mut adapted_skill = rewrite_skill_cli_commands(entry_skill_md, cmd);
+    if opts.workspace.is_some() {
+        adapted_skill = adapted_skill.replace("./artpop-rust-simulation", &workspace_display);
+    }
     md.push_str(&adapted_skill);
     if !md.ends_with('\n') {
         md.push('\n');
@@ -424,7 +554,10 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
         "cli_command": opts.cli_cmd,
         "is_uvx": opts.is_uvx,
         "fits": wants_fits,
+        "detected_observatory": detected_obs,
+        "out_of_scope_hint": out_of_scope_hint,
         "output": resolved_output,
+        "outputs_snippet": outputs_snippet,
         "workspace": {
             "cwd": opts.cwd,
             "target": target_workspace,
@@ -455,6 +588,20 @@ mod tests {
         assert!(!prompt_mentions_fits("an ancient globular cluster, no FITS files"));
         assert!(!prompt_mentions_fits("a dwarf galaxy without fits"));
         assert!(!prompt_mentions_fits("an ancient globular cluster, do not keep FITS"));
+        assert!(!prompt_mentions_fits("an ancient globular cluster, don't keep the FITS"));
+    }
+
+    #[test]
+    fn detect_observatory_and_out_of_scope_work_reliably() {
+        assert_eq!(detect_observatory("an ancient globular cluster observed with the Roman Space Telescope"), Some("Roman"));
+        assert_eq!(detect_observatory("a nearby dwarf spheroidal galaxy with Rubin/LSST"), Some("LSST"));
+        assert_eq!(detect_observatory("a Hubble Ultra Deep Field"), Some("HST_ACS_WFC"));
+        assert_eq!(detect_observatory("a spiral galaxy with JWST NIRCam"), Some("JWST"));
+        assert_eq!(detect_observatory("an ancient globular cluster"), None);
+
+        assert!(detect_out_of_scope("Jupiter and its moons").is_some());
+        assert!(detect_out_of_scope("the Orion Nebula").is_some());
+        assert!(detect_out_of_scope("an ancient globular cluster observed with Roman").is_none());
     }
 
     #[test]
@@ -474,7 +621,7 @@ mod tests {
         let sample = concat!(
             "`artpop-rust` simulates populations.\n",
             "  artpop-rust init ./artpop-rust-simulation\n",
-            "  artpop-rust data fetch --set photometric_system=WFIRST --set version=1.2\n",
+            "  artpop-rust data fetch --set photometric_system=Roman --set rotation=0.4\n",
             "Run `artpop-rust skill observatory-roman-wfi` or `uvx artpop-rust clean`.\n",
             "Check `~/.artpop-rust/data` and `artpop-rust <domain> <action> --input req.json`.\n",
         );
@@ -482,7 +629,7 @@ mod tests {
         let rewritten = rewrite_skill_cli_commands(sample, "uvx artpop-rust");
         assert!(rewritten.contains("`artpop-rust` simulates populations."), "{rewritten}");
         assert!(rewritten.contains("  uvx artpop-rust init ./artpop-rust-simulation"), "{rewritten}");
-        assert!(rewritten.contains("  uvx artpop-rust data fetch --set photometric_system=WFIRST"), "{rewritten}");
+        assert!(rewritten.contains("  uvx artpop-rust data fetch --set photometric_system=Roman"), "{rewritten}");
         assert!(rewritten.contains("`uvx artpop-rust skill observatory-roman-wfi`"), "{rewritten}");
         assert!(rewritten.contains("`uvx artpop-rust clean`"), "{rewritten}");
         assert!(!rewritten.contains("uvx uvx artpop-rust"), "{rewritten}");
@@ -491,37 +638,43 @@ mod tests {
     }
 
     #[test]
-    fn render_brief_for_uvx_includes_environment_datasets_and_adapted_playbook() {
+    fn render_brief_for_uvx_includes_v25_defaults_outputs_snippet_and_custom_workspace() {
         let opts = GenerateOptions {
             prompt: "an ancient globular cluster observed with the Roman Space Telescope".into(),
             output: None,
-            fits: false,
-            workspace: None,
+            fits: true,
+            workspace: Some(PathBuf::from("./custom-sim")),
             cwd: PathBuf::from("/tmp/nonexistent-artpop-cwd"),
             cli_cmd: "uvx artpop-rust".into(),
             is_uvx: true,
-            data_dir: Some(PathBuf::from("/tmp/artpop-data")),
-            artifact_dir: PathBuf::from("/tmp/artpop-artifacts"),
+            data_dir: Some(PathBuf::from("/tmp/custom-artpop/data")),
+            artifact_dir: PathBuf::from("/tmp/custom-artpop/artifacts"),
             installed_datasets: vec![InstalledDataset {
-                dataset_id: "mist-v1.2-vvcrit0.4-WFIRST".into(),
-                version: "1.2".into(),
-                photometric_system: "WFIRST".into(),
-                files: 12,
+                dataset_id: "mist-v2.5-Roman".into(),
+                version: "2.5".into(),
+                photometric_system: "Roman".into(),
+                files: 34,
                 complete: true,
             }],
         };
         let (md, val) = render_brief(&opts);
         assert!(md.contains("an ancient globular cluster observed with the Roman Space Telescope"), "{md}");
         assert!(md.contains("Do **not** run `uv tool install artpop-rust`"), "{md}");
-        assert!(md.contains("mist-v1.2-vvcrit0.4-WFIRST"), "{md}");
-        assert!(md.contains("uvx artpop-rust data fetch"), "{md}");
-        assert!(md.contains("uvx artpop-rust init ./artpop-rust-simulation"), "{md}");
+        assert!(md.contains("mist-v2.5-Roman"), "{md}");
+        assert!(md.contains("uvx artpop-rust init ./custom-sim"), "{md}");
+        assert!(!md.contains("init ./artpop-rust-simulation"), "custom workspace must replace default path in playbook");
+        assert!(!md.contains("persist in `~/.artpop-rust`"), "must not hardcode ~/.artpop-rust in uvx blurb");
+        assert!(md.contains("\"export_formats\""), "FITS snippet should appear nested in outputs");
+        assert!(md.contains("\"zero_points\""), "Roman brief should include ready-to-use instrumental JSON");
         assert!(!md.contains("name: simulate-astro-object"), "YAML frontmatter should be stripped");
         assert!(!md.contains("uvx uvx artpop-rust"), "must never double-prefix uvx");
         assert_eq!(val["is_uvx"], true);
         assert_eq!(val["cli_command"], "uvx artpop-rust");
-        assert_eq!(val["fits"], false);
+        assert_eq!(val["fits"], true);
+        assert_eq!(val["detected_observatory"], "Roman");
         assert_eq!(val["workspace"]["default_action"], "init");
-        assert!(md.contains("**Workspace (default):** Run `uvx artpop-rust init ./artpop-rust-simulation`"), "{md}");
+        assert_eq!(val["outputs_snippet"]["export_formats"], json!(["fits"]));
+        assert_eq!(val["outputs_snippet"]["rgb"]["preset"], "cluster");
+        assert!(md.contains("**Workspace (default):** Run `uvx artpop-rust init ./custom-sim`"), "{md}");
     }
 }

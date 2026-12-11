@@ -956,6 +956,20 @@ fn generate_cli_emits_self_contained_brief_and_json() {
     assert_eq!(val["installed_datasets"].as_array().unwrap().len(), 1);
     assert_eq!(val["workspace"]["initialized"], false);
     assert_eq!(val["workspace"]["default_action"], "use_output_path");
+    assert_eq!(val["outputs_snippet"]["rgb"]["filename"], "dwarf.png");
+    assert_eq!(val["outputs_snippet"]["export_formats"], json!(["fits"]));
+    assert_eq!(val["outputs_snippet"]["fits_planes"], json!(["image"]));
+
+    // 2b. Out-of-scope requests emit an explicit scope warning up front.
+    let oos = Command::new(BIN)
+        .current_dir(&work)
+        .args(["--format", "json", "generate", "Jupiter and its moons"])
+        .output()
+        .unwrap();
+    assert!(oos.status.success());
+    let oos_val: Value = serde_json::from_slice(&oos.stdout).unwrap();
+    assert!(oos_val["out_of_scope_hint"].as_str().is_some());
+    assert!(oos_val["instructions"].as_str().unwrap().contains("Scope check:"));
 
     // 3. `--get` projects structured fields cleanly and exits 2 on missing pointers.
     let get_ok = Command::new(BIN)
@@ -994,4 +1008,15 @@ fn generate_cli_emits_self_contained_brief_and_json() {
     let in_ws_val: Value = serde_json::from_slice(&in_ws.stdout).unwrap();
     assert_eq!(in_ws_val["workspace"]["initialized"], true);
     assert_eq!(in_ws_val["workspace"]["default_action"], "use_existing");
+
+    // 6. `-o` inside an already-initialized workspace tells the agent not to re-run `init`.
+    let in_ws_out = Command::new(BIN)
+        .current_dir(&work)
+        .args(["generate", "M13 globular cluster", "-o", "./m13.png"])
+        .output()
+        .unwrap();
+    assert!(in_ws_out.status.success());
+    let in_ws_out_md = String::from_utf8(in_ws_out.stdout).unwrap();
+    assert!(in_ws_out_md.contains("do not re-run `init`"), "{in_ws_out_md}");
+    assert!(!in_ws_out_md.contains("only run"), "{in_ws_out_md}");
 }

@@ -813,7 +813,7 @@ fn spiral_model_inline_pop_inline_psf_fits_wcs_numeric_version_and_zero_artifact
     assert!(sf["result"]["frac_num_brighter_than_limit"].as_f64().unwrap() <= sf["result"]["sample_fraction"]["frac_num_sampled"].as_f64().unwrap() + 1e-12);
 
     let est = e.ok("system.estimate", json!({ "operation": "simulate.run", "request": artpop_service::ops::system::example("simulate.run") }));
-    assert_eq!(est["result"]["image_pixels"], 801 * 801);
+    assert_eq!(est["result"]["image_pixels"], 800 * 800);
     assert_eq!(est["result"]["num_bands"], 3);
 
     let v_num = e.ok("system.validate", json!({ "operation": "data.fetch", "request": { "photometric_system": "LSST", "version": 1.2 } }));

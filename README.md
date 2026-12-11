@@ -28,7 +28,7 @@ Paste this into your **coding agent** (no install needed — `uvx` runs everythi
 
 ### What happens automatically
 1. **Zero-install agent brief & workspace:** `uvx artpop-rust generate` checks which MIST grids are already cached and emits a complete simulation playbook configured for `uvx artpop-rust` — no global install and no agent restart required. By default, the agent initializes `./artpop-rust-simulation` (or reuses an existing workspace or explicit `--output` path) with all 5 bundled skills and helper scripts.
-2. **On-demand stellar models:** Downloads and caches verified MIST stellar evolution grids the first time you use a telescope system (~15 seconds for MIST v1.2 optical/NIR grids, persisted in `~/.artpop-rust/data`).
+2. **On-demand stellar models:** Downloads and caches verified MIST v2.5 α-enhanced stellar evolution grids the first time you use a telescope system (~0.8–1.6 GB once per telescope, persisted in `~/.artpop-rust/data`).
 3. **Clean PNG output (FITS optional):** Renders an auto-stretched, color-balanced PNG directly from memory with no leftover intermediate files. Ask for FITS files if you also want calibrated science images with WCS headers.
 4. **Visual inspection:** Every render reports brightness and clipping stats alongside the PNG, so your coding agent can inspect the image and refine framing, stretch, and color before finishing.
 
@@ -97,13 +97,13 @@ artpop-rust setup                             # global skills + MCP server setup
 ### 2. Download MIST stellar evolution grids (once per telescope)
 
 ```bash
-# Fast MIST v1.2 grids (~80–110 MB, ~15 s; already-downloaded grids are skipped)
-artpop-rust data fetch --set photometric_system=LSST --set version=1.2
-artpop-rust data fetch --set photometric_system=WFIRST --set version=1.2
-artpop-rust data fetch --set photometric_system=HST_ACSWF --set version=1.2
+# Default MIST v2.5 alpha-enhanced grids (25 systems, including native Roman F062–F213)
+artpop-rust data fetch --set photometric_system=Roman --set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'
+artpop-rust data fetch --set photometric_system=LSST --set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'
+artpop-rust data fetch --set photometric_system=HST_ACS_WFC --set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'
 
-# Or full MIST v2.5 alpha-enhanced grids (25 systems, including native Roman F062–F213)
-artpop-rust data fetch --set photometric_system=Roman --set rotation=0.4
+# Optional compact MIST v1.2 fallback (~85 MB, solar-scaled, ArtPop 0.1.2 parity)
+artpop-rust data fetch --set photometric_system=LSST --set version=1.2
 
 artpop-rust data list --format text
 ```

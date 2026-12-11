@@ -23,56 +23,67 @@ Use this skill as the **primary end-to-end playbook** whenever a user asks to si
 - **Run immediately via the CLI in the current session — do NOT ask the user to restart their agent** to load MCP or newly installed skills. Every operation works identically via `artpop-rust <domain> <action> --input req.json`.
 - **No global install required:** Every command in this skill works identically whether invoked as `artpop-rust` (installed) or `uvx artpop-rust` (zero-install).
 
-## 3. Observatory & Fast MIST Isochrone Selection
+## 3. Observatory & MIST v2.5 Isochrone Selection
 
 1. **Check already-installed data first:**
    ```bash
    artpop-rust data list --format text
    ```
    Reuse any registered grid that fits the requested telescope/bands.
-2. **Choose MIST version for speed vs. features:**
-   - **Fast path (recommended default for interactive simulations):** MIST **v1.2** (`version: "1.2"`, ~75–85 MB compressed, downloads & extracts in ~10–20 s with live progress on `stderr`).
-   - **Full α-enhanced path:** MIST **v2.5** (`version: "2.5"`, 0.8–2.6 GB compressed / 4–24 GB extracted). Use only when the user explicitly requests MIST v2.5, `[a/Fe] != 0`, or v2.5-only bands (e.g. `Roman_F213`, `PanSTARRS`, `VISTA`). Pass `--set rotation=0.4` and `--set alpha_enhancements=[0.0,0.4]` to cut extracted disk size.
-   - `data.fetch` is idempotent (skips re-downloading if already registered) and recovers automatically from stale locks. If a fetch fails with a DNS/network error inside a sandboxed shell, retry with network access enabled.
+2. **Use MIST v2.5 by default (`version: "2.5"`):**
+   - MIST **v2.5** is the engine default (25 photometric systems, native AB **Roman** `F062..F213`, and self-consistent α-enhanced models `alpha_enhancement: -0.2..+0.6` — e.g. `+0.4` for ancient globular clusters & dwarfs, `0.0` for solar-scaled populations).
+   - **Recommended fetch slice:** always pass `--set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'` to cut extracted disk usage ~5× (~1–2 GB instead of 8–24 GB; additional slices merge cleanly if ever needed).
+   - First download per telescope is ~0.8–1.6 GB (~1–3 min depending on network; progress streams live to `stderr` and caches permanently in your data dir — give the shell call a generous ~3–5 min timeout). `data.fetch` is idempotent and recovers automatically from stale locks; if a fetch fails with a DNS/network error inside a sandboxed shell, retry with network access enabled.
+   - *(Low-bandwidth / ArtPop 0.1.2 parity fallback only: pass `--set version=1.2` with legacy system names like `WFIRST` or `HST_ACSWF` for ~85 MB solar-scaled grids.)*
    ```bash
-   # Fast default optical grid (~85 MB, ~15 s)
-   artpop-rust data fetch --set photometric_system=LSST --set version=1.2
+   # MIST v2.5 Rubin/LSST optical grid (cached once)
+   artpop-rust data fetch --set photometric_system=LSST --set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'
 
-   # Fast Roman WFI grid (~86 MB, ~18 s; MIST v1.2 WFIRST 7-band set)
-   artpop-rust data fetch --set photometric_system=WFIRST --set version=1.2
+   # MIST v2.5 native Roman WFI grid (all 8 bands F062..F213, cached once)
+   artpop-rust data fetch --set photometric_system=Roman --set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'
    ```
 3. **Pass MIST isochrones inline** inside `population.isochrone` (no separate `isochrone.mist` step needed):
    ```json
    "isochrone": {
      "kind": "mist",
-     "version": "1.2",
+     "version": "2.5",
      "rotation": 0.4,
-     "log_age_yr": 10.0,
-     "feh": -1.2,
-     "photometric_systems": ["LSST"],
+     "alpha_enhancement": 0.4,
+     "log_age_yr": 10.1,
+     "feh": -1.5,
+     "photometric_systems": ["Roman"],
      "magnitude_system": "AB"
    }
    ```
-   *(For Roman WFI v1.2 `WFIRST`, `F062`/`F106`/`F184` work transparently as aliases for the MIST v1.2 column names `R062`/`Y106`/`F184`; when composing custom `inline_stars` with a `WFIRST` population, use consistent names across all components — e.g. `R062`, `Y106`, `F184`.)*
+   *(Short Roman filter names `F062`/`F106`/`F184` resolve transparently to MIST v2.5 `Roman_F062`/`Roman_F106`/`Roman_F184`. Note that `EEP_MISALIGNED` or `EXTRAPOLATED_TAIL` warnings are expected and harmless when interpolating off-grid `[Fe/H]` or `[a/Fe]` values.)*
 
 ### Observatory Quick-Reference (Plug-and-Play Parameters)
 
-| Observatory | MIST System (v1.2 / v2.5) | 3-Band RGB (`B, G, R`) | Aperture | Pixel Scale | Read Noise | Typical PSF FWHM | Sky SB (`B / G / R`, mag/arcsec²) | Good Exp (s) |
+| Observatory | MIST v2.5 System | 3-Band RGB (`B, G, R`) | Aperture | Pixel Scale | Read Noise | Typical PSF FWHM | Sky SB (`B / G / R`, mag/arcsec²) | Good Exp (s) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| **Rubin / LSST** *(best optical default)* | `LSST` / `LSST` | `LSST_g`, `LSST_r`, `LSST_i` | `6.4 m` | `0.20″` | `5.0 e-` | `0.65″` Moffat | `22.2 / 21.2 / 20.4` | `900–1800` *(LSB/UDG)*; `120–300` *(bright groups)* |
-| **Roman WFI** *(wide space NIR/opt)* | `WFIRST` / `Roman` | `F062`, `F106`, `F184` *(v1.2: `R062`, `Y106`, `F184`)* | `2.36 m` | `0.11″` | `5.6 e-` | `0.26″ / 0.23″ / 0.19″` coadd* | `22.8 / 22.5 / 22.2` | `600–2400` |
-| **JWST NIRCam** *(deep space IR)* | `JWST` / `JWST` | `F090W`, `F150W`, `F200W` | `6.5 m` | `0.031″` | `6.0 e-` | `0.05″ / 0.06″ / 0.07″` | `23.5 / 23.8 / 24.0` | `600–1800` |
-| **Hubble ACS/WFC** *(sharp optical)* | `HST_ACSWF` / `HST_ACS_WFC` | `ACS_WFC_F475W`, `ACS_WFC_F606W`, `ACS_WFC_F814W` | `2.4 m` | `0.05″` | `4.0 e-` | `0.10″` | `22.5 / 22.2 / 22.0` | `900–2400` |
-| **Subaru HSC** *(deep ground opt)* | `HSC` / `HSC` | `hsc_g`, `hsc_r`, `hsc_i` | `8.2 m` | `0.168″` | `4.5 e-` | `0.60″` Moffat | `22.1 / 21.1 / 20.3` | `900–1800` |
+| **Rubin / LSST** *(best optical default)* | `LSST` | `LSST_g`, `LSST_r`, `LSST_i` | `6.4 m` | `0.20″` | `5.0 e-` | `0.65″` Moffat | `22.2 / 21.2 / 20.4` | `900–1800` *(LSB/UDG)*; `120–300` *(bright groups)* |
+| **Roman WFI** *(wide space NIR/opt)* | `Roman` | `F062`, `F106`, `F184` | `2.36 m` | `0.11″` | `5.6 e-` | `0.26″ / 0.23″ / 0.19″` coadd* | `22.8 / 22.5 / 22.2` | `600–2400` |
+| **JWST NIRCam** *(deep space IR)* | `JWST` | `F090W`, `F150W`, `F200W` | `6.5 m` | `0.031″` | `6.0 e-` | `0.05″ / 0.06″ / 0.07″` | `23.5 / 23.8 / 24.0` | `600–1800` |
+| **Hubble ACS/WFC** *(sharp optical)* | `HST_ACS_WFC` | `ACS_WFC_F475W`, `ACS_WFC_F606W`, `ACS_WFC_F814W` | `2.4 m` | `0.05″` | `4.0 e-` | `0.10″` | `22.5 / 22.2 / 22.0` | `900–2400` |
+| **Subaru HSC** *(deep ground opt)* | `HSC` | `hsc_g`, `hsc_r`, `hsc_i` | `8.2 m` | `0.168″` | `4.5 e-` | `0.60″` Moffat | `22.1 / 21.1 / 20.3` | `900–1800` |
 
-*\*For Roman WFI, use `InstrumentSpec::Instrumental` with the exact AB zero points (`F062: 26.607, F106: 26.352, F184: 25.913`) — run `artpop-rust skill observatory-roman-wfi` for official NASA GSFC PSFs, effective-area curves, and the full reference table (`observatory-roman-wfi/reference/roman_wfi_parameters.json` when installed).*
+*\*For Roman WFI, use `"kind": "instrumental"` with exact AB zero points (avoid `"kind": "physical"` with a single scalar efficiency):*
+```json
+"instrument": {
+  "kind": "instrumental",
+  "zero_points": { "F062": 26.607, "F106": 26.352, "F184": 25.913 },
+  "read_noise_electrons": 5.6
+}
+```
+*Run `artpop-rust skill observatory-roman-wfi` for official NASA GSFC PSFs (12-spoke diffraction spikes), effective-area curves, and the full 8-band reference table (`observatory-roman-wfi/reference/roman_wfi_parameters.json` when installed).*
 
 ## 4. Object-to-Parameters Recipes & Framing Math
 
 1. **Frame the object deliberately (never a tiny dot, never clipped):**
-   - Angular scale: \(r_{\text{eff}}'' = 206265 \times (r_{\text{eff}} / d)\).
-   - Pick canvas size (`800`–`1400 px`, matching or an integer multiple of `max_size` since `image.rgb` uses integer block-binning) so the primary object spans **40–65% of the frame** (`width ≈ 6–10 × r_eff_px` for Sérsic galaxies).
-   - **Nearby giant clusters (`r_h > 1′`, e.g., 47 Tuc, Omega Cen):** Either frame the dense core + inner halo at native pixel scale (`1000–1400 px`) or use a coarser wide-field pixel scale (`0.4–1.0″/px`).
+   - Angular scale: \(r'' = 206265 \times (r / d)\).
+   - Pick canvas size (`800`–`1200 px`) with **`width` and `height` `<= max_size`** (e.g. `1000` or `1200` with `max_size: 1200` — avoid `1201` with `max_size: 1200`, which triggers `block_factor: 2` integer binning and silently halves the PNG to `601×601`) so the primary object spans **40–65% of the frame**:
+     - **Sérsic galaxies:** `width ≈ 6–10 × r_eff_px`.
+     - **King globular clusters:** tidal radius is \(r_t = 10^c \times r_c\) (for `c ≈ 1.5`, `r_t ≈ 32 × r_c`); target `width ≈ 10–18 × r_c_px` (so `2–3 × r_c` spans ~20–35% of the frame) for a resolved core-and-inner-halo hero view, or pick a larger distance / wider pixel scale (`0.4–1.0″/px`) to show the full tidal halo.
 2. **Massive-object & background-galaxy rules (`M* > 2×10⁶ M☉`):**
    - Always set `population.mag_limit` with `source.smooth_light: true` across `sersic`, `plummer`, `king`, `disk`, `spiral`, `uniform`, and `grid` models so unresolved faint stars render smoothly without hitting `max_stars`.
    - **Pre-flight massive populations before building:** Pass your full `population.build` spec (including `normalization` and `mag_limit`) to `population.sample-fraction` or `system.estimate` to check `expected_draws`, `expected_kept_stars`, and `exceeds_max_stars`. For giant galaxies (`M* >= 10^{10} M☉` with `mag_limit` 1–2 mag below the RGB tip), standard ArtPop sampling (`mode: "artpop_012"`) wastes ~89–95% of draws on faint evolved tracks (HB/RC, lower AGB, and post-AGB/WD) and can hit the `5×10^7` `max_stars` cap; set **`"sampling": {"mode": "bright_intervals"}`** to draw strictly from the bright initial-mass intervals (10–20× fewer draws, exact complementary unresolved light!) — or split mass into sub-components if even kept stars exceed `max_stars`.
@@ -114,10 +125,18 @@ Pass `outputs.rgb` with `retain: []` and omit `export_formats` to write **only**
 ```
 *(All `image.rgb` QA controls — `stretch`, `q`, `saturation`, `scales`, `white_balance`, `disable_white_balance`, `hue_range`, `hdr_diffuse_strength`, `neutral_shadows`, `desaturate_cores`, `psf_match_chroma`, `auto_sky`, `tame_halos` — are supported directly inside `outputs.rgb`.)*
 
-- **If the user asks to keep FITS files**, add:
+- **If the user asks to keep FITS files**, nest `export_formats` and `fits_planes` **inside `outputs`** (not at top level):
   ```json
-  "export_formats": ["fits"],
-  "fits_planes": ["image"]
+  {
+    "outputs": {
+      "directory": "./output",
+      "retain": [],
+      "overwrite": true,
+      "export_formats": ["fits"],
+      "fits_planes": ["image"],
+      "rgb": { "filename": "object.png", "preset": "galaxy", "max_size": 1200 }
+    }
+  }
   ```
   (Writes clean calibrated `<band>_image.fits` files with `PIXSCALE` and synthetic TAN WCS alongside the PNG.)
 
@@ -136,6 +155,6 @@ Pass `outputs.rgb` with `retain: []` and omit `export_formats` to write **only**
 1. **Check `diagnostics` returned by `simulate.run` (`stages.rgb.diagnostics`) or `image.rgb`:**
    - `auto_stretch_applied` and `resolved_stretch` calibrated properly (`sky_levels ≈ 0` on open-sky fields).
    - `luma_percentiles` (`[p50, p90, p99, p99.9]`): sky median (`p50`) should be dark charcoal (`0.02–0.07`, or higher if a dense globular cluster fills the whole frame), `p99` should show crisp structure (`0.40–0.85`), and `saturated_fraction` should be low (`< 0.03`).
-   - On deep galaxy fields/groups, check `zero_fraction < 0.03` (strictly `[0,0,0]` pixels; note `black_fraction` counts near-black `<= 2/255`), `display_sky_rms_dn ≈ 2.5–3.2`, and `p99.9 ≈ 0.92–0.98` (`~235–250 DN`) so authentic `ArtImager` sky noise and glowing galaxy cores both read naturally.
+   - **Sky clipping (`zero_fraction`) depends on scene type:** on deep galaxy fields/groups (`black_sigma: 0.0`), target `zero_fraction < 0.03`, `display_sky_rms_dn ≈ 2.5–3.2`, and `p99.9 ≈ 0.92–0.98` (`~235–250 DN`) so authentic sky noise and glowing galaxy cores both read naturally. On crowded star clusters with `preset: "cluster"` (`black_sigma: 0.5`), dark inter-star sky legitimately yields `zero_fraction ≈ 0.10–0.30` (lower `black_sigma` to `0.0` only if you specifically want faint sky grain visible).
 2. **Visually inspect the PNG** with your image viewer tool (and check a 1:1 crop when tuning fine sky noise or SBF texture). Verify framing, stellar/galaxy color realism (no neon-cyan background galaxies or overly electric saturation), sky neutrality, and natural telescope noise grain. Iterate once if needed before sharing.
 3. Deliver the final PNG path clearly with a concise astrophysical summary (object parameters, telescope/bands, star/galaxy count, and FITS paths if requested).

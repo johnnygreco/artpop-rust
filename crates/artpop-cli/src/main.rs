@@ -62,8 +62,8 @@ struct Global {
     /// Disable network access (data.fetch fails with NETWORK_ERROR).
     #[arg(long, global = true)]
     offline: bool,
-    /// Print only this JSON pointer of the envelope (strings unquoted), e.g.
-    /// `--get /result/population_artifact_id`; the exit code still reflects the status.
+    /// Print only this JSON pointer (strings unquoted), e.g. `--get /result/population_artifact_id`
+    /// for operations or `/workspace/target` for `generate`/`setup`; exit code reflects status.
     #[arg(long, global = true, value_name = "POINTER")]
     get: Option<String>,
     /// In-process artifact cache budget in MiB for `batch`, `simulate.run`, and `mcp serve` (0 disables).
