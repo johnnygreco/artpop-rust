@@ -15,6 +15,11 @@ on:
         required: false
         default: true
         type: boolean
+      dry_run:
+        description: 'Build and verify all wheels and archives without publishing to GitHub Releases or PyPI'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -29,6 +34,7 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.value }}
       publish_pypi: ${{ steps.tag.outputs.publish_pypi }}
+      dry_run: ${{ steps.tag.outputs.dry_run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,13 +47,16 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_PYPI: ${{ inputs.publish_pypi }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="$INPUT_TAG"
             PYPI="${INPUT_PYPI:-true}"
+            DRY="${INPUT_DRY_RUN:-false}"
           else
             TAG="$REF_NAME"
             PYPI="true"
+            DRY="false"
           fi
           if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
             echo "error: release tag '$TAG' must match vMAJOR.MINOR.PATCH (e.g. v0.2.0)" >&2
@@ -61,148 +70,63 @@ jobs:
           fi
           echo "value=${TAG}" >> "$GITHUB_OUTPUT"
           echo "publish_pypi=${PYPI}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY}" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build tarball (${{ matrix.target }})
+    name: Build wheel & archive (${{ matrix.name }})
     needs: validate
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - name: linux-x86_64
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-22.04-arm
+            maturin_target: x86_64
+            manylinux: 2_28
+            rust_targets: ""
+            extra_target: ""
+          - name: linux-aarch64
+            os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-15
+            maturin_target: aarch64
+            manylinux: 2_28
+            rust_targets: ""
+            extra_target: ""
+          - name: macos
+            os: macos-15
             target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: windows-latest
+            maturin_target: ""
+            manylinux: ""
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            extra_target: x86_64-apple-darwin
+          - name: windows-x86_64
+            os: windows-latest
             target: x86_64-pc-windows-msvc
+            maturin_target: ""
+            manylinux: ""
+            rust_targets: x86_64-pc-windows-msvc
+            extra_target: ""
 
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - name: Checkout release packaging script from workflow ref
+        uses: actions/checkout@v4
         with:
-          toolchain: 1.99.0
-          targets: ${{ matrix.target }}
-
-      - name: Ensure CMake is available (for vendored CFITSIO on Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            if [ "${{ runner.os }}" = "macOS" ]; then
-              brew install cmake
-            elif [ "${{ runner.os }}" = "Linux" ]; then
-              sudo apt-get update && sudo apt-get install -y cmake
-            fi
-          fi
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Build release binary
-        shell: bash
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin artpop-rust
-
-      - name: Smoke test binary
-        shell: bash
-        run: |
-          EXT=""
-          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
-          BIN="target/${{ matrix.target }}/release/artpop-rust${EXT}"
-          "$BIN" --version
-          "$BIN" skills list
-          TMP_OPS="$(mktemp)"
-          "$BIN" operations > "$TMP_OPS"
-          head -n 5 "$TMP_OPS"
-          rm -f "$TMP_OPS"
-
-      - name: Package archive and SHA-256 checksum
-        shell: bash
-        env:
-          TAG: ${{ needs.validate.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          EXT=""
-          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
-          STAGE="dist/artpop-rust-${TAG}-${TARGET}"
-          mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/artpop-rust${EXT}" "$STAGE/artpop-rust${EXT}"
-          chmod 0755 "$STAGE/artpop-rust${EXT}" || true
-          cp LICENSE LICENSE-ArtPop README.md "$STAGE/"
-          if [ -d skills ]; then
-            cp -R skills "$STAGE/skills"
-          fi
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            ARCHIVE="artpop-rust-${TAG}-${TARGET}.zip"
-            (cd dist && 7z a -tzip "${ARCHIVE}" "artpop-rust-${TAG}-${TARGET}")
-          else
-            ARCHIVE="artpop-rust-${TAG}-${TARGET}.tar.gz"
-            tar -C dist -czf "dist/${ARCHIVE}" "artpop-rust-${TAG}-${TARGET}"
-          fi
-          (
-            cd dist
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-            else
-              shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
-            fi
-          )
-
-      - name: Upload target archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.target }}
-          path: |
-            dist/artpop-rust-*.tar.gz
-            dist/artpop-rust-*.tar.gz.sha256
-            dist/artpop-rust-*.zip
-            dist/artpop-rust-*.zip.sha256
-
-  build-wheels:
-    name: Build wheel (${{ matrix.target }})
-    needs: validate
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            target: x86_64
-            manylinux: 2_28
-          - os: ubuntu-22.04-arm
-            target: aarch64
-            manylinux: 2_28
-          - os: macos-15
-            target: aarch64-apple-darwin
-            manylinux: ""
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            manylinux: ""
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            manylinux: ""
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: tools
 
       - name: Install Rust toolchain (macOS/Windows)
-        if: runner.os == 'macOS' || runner.os == 'Windows'
+        if: runner.os != 'Linux'
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.0
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Ensure CMake is available (macOS)
         if: runner.os == 'macOS'
@@ -211,22 +135,71 @@ jobs:
             brew install cmake
           fi
 
-      - name: Build wheel with maturin
+      - name: Restore Cargo cache from main CI (macOS/Windows)
+        if: runner.os != 'Linux'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-release
+          save-if: "false"
+
+      - name: Build wheel (${{ matrix.target }})
         uses: PyO3/maturin-action@v1
         with:
-          target: ${{ matrix.target }}
-          args: --release --locked --out dist
+          target: ${{ matrix.maturin_target }}
+          args: --release --locked --out dist-wheels
           manylinux: ${{ matrix.manylinux }}
           before-script-linux: |
             if ! command -v cmake >/dev/null 2>&1; then
               (dnf install -y cmake || yum install -y cmake)
             fi
 
-      - name: Upload wheel
+      - name: Build wheel (${{ matrix.extra_target }})
+        if: matrix.extra_target != ''
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "10.12"
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.extra_target }}
+          args: --release --locked --out dist-wheels
+
+      - name: Smoke test and package standalone release archive(s)
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          EXTRA_TARGET: ${{ matrix.extra_target }}
+        run: |
+          PY="python3"
+          if [ "${{ runner.os }}" = "Windows" ]; then PY="python"; fi
+          "$PY" .release-tools/tools/package_release_archive.py \
+            --tag "$TAG" \
+            --target "$TARGET" \
+            --wheels-dir dist-wheels \
+            --out-dir dist-archives
+          if [ -n "$EXTRA_TARGET" ]; then
+            "$PY" .release-tools/tools/package_release_archive.py \
+              --tag "$TAG" \
+              --target "$EXTRA_TARGET" \
+              --wheels-dir dist-wheels \
+              --out-dir dist-archives \
+              --cross
+          fi
+
+      - name: Upload wheel(s)
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.target }}
-          path: dist/*.whl
+          name: wheels-${{ matrix.name }}
+          path: dist-wheels/*.whl
+
+      - name: Upload release archive(s)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: |
+            dist-archives/artpop-rust-*.tar.gz
+            dist-archives/artpop-rust-*.tar.gz.sha256
+            dist-archives/artpop-rust-*.zip
+            dist-archives/artpop-rust-*.zip.sha256
 
   build-sdist:
     name: Build source distribution
@@ -251,7 +224,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [validate, build, build-wheels, build-sdist]
+    needs: [validate, build, build-sdist]
+    if: needs.validate.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -294,16 +268,18 @@ jobs:
 
           ### Via \`uv\` (recommended — native binary wheel from PyPI, zero Python runtime)
 
+          Run directly with zero install (e.g. from your coding agent):
+
+          \`\`\`sh
+          uvx artpop-rust generate 'an ancient globular cluster observed with the Roman Space Telescope'
+          uvx artpop-rust rgb out.png F062=a.fits F106=b.fits F184=c.fits --preset cluster
+          \`\`\`
+
+          Or install globally:
+
           \`\`\`sh
           uv tool install artpop-rust
           artpop-rust setup          # auto-detect Cursor / Claude Code / Codex, install skills, configure MCP
-          \`\`\`
-
-          Or run ephemerally with zero install:
-
-          \`\`\`sh
-          uvx artpop-rust setup
-          uvx artpop-rust rgb out.png F062=a.fits F106=b.fits F184=c.fits --preset cluster
           \`\`\`
 
           ### Via \`curl | sh\` (standalone binary tarball with SHA-256 verification)
@@ -335,8 +311,8 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [validate, build-wheels, build-sdist]
-    if: needs.validate.outputs.publish_pypi == 'true'
+    needs: [validate, build, build-sdist]
+    if: needs.validate.outputs.dry_run != 'true' && needs.validate.outputs.publish_pypi == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
