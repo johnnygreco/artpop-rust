@@ -58,6 +58,17 @@ impl Coordinates {
     }
 }
 
+/// Vertical density profile for 3D axisymmetric [`Model::Disk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VerticalProfile {
+    /// Isothermal vertical disk `sech^2(z / scale_height)` (van der Kruit & Searle 1981).
+    #[default]
+    Sech2,
+    /// Exponential vertical disk `exp(-|z| / scale_height)`.
+    Exponential,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Model {
@@ -67,6 +78,20 @@ pub enum Model {
     Plummer { x0: f64, y0: f64, amplitude: f64, scale_radius: f64 },
     /// Empirical King (1962) profile normalized to `amplitude` at `r = 0`, zero for `r >= tidal_radius`.
     King { x0: f64, y0: f64, amplitude: f64, core_radius: f64, tidal_radius: f64, ellip: f64, theta: f64 },
+    /// 3D axisymmetric exponential-radial × vertical thick disk projected at `inclination_deg`
+    /// (`0` = face-on, `90` = edge-on; `theta` is major-axis PA counterclockwise from +x in radians).
+    /// `amplitude` is the face-on central surface brightness (total flux `2 * pi * scale_radius^2 * amplitude` at every inclination).
+    Disk {
+        x0: f64,
+        y0: f64,
+        amplitude: f64,
+        scale_radius: f64,
+        scale_height: f64,
+        inclination_deg: f64,
+        theta: f64,
+        #[serde(default)]
+        vertical_profile: VerticalProfile,
+    },
     /// Constant surface brightness.
     Constant { amplitude: f64 },
     /// Astropy `Ring2D`: amplitude for `r_in <= r <= r_in + width`.
@@ -91,6 +116,12 @@ pub enum Model {
         /// Optional smooth circular truncation radius in units of `scale_radius` (`0` = untapered).
         #[serde(default)]
         outer_radius: f64,
+        /// Optional radius (in units of `scale_radius`) inside which spiral arm modulation smoothly fades to zero (`0` = disabled).
+        #[serde(default)]
+        arm_start_radius: f64,
+        /// Optional arm flocculence / secondary spur branching in `[0, 1]` (`0` = smooth logarithmic arms).
+        #[serde(default)]
+        flocculence: f64,
     },
     /// Sum of terms (bounded expression tree, no executable code).
     Sum { terms: Vec<Model> },
@@ -101,8 +132,17 @@ enum SersicPower {
     Half,         // n = 0.5 -> z^(1/n) = z^2
     One,          // n = 1.0 -> z^(1/n) = sqrt(z^2)
     Two,          // n = 2.0 -> z^(1/n) = sqrt(sqrt(z^2))
+    Three,        // n = 3.0 -> z^(1/n) = cbrt(sqrt(z^2))
     Four,         // n = 4.0 -> z^(1/n) = sqrt(sqrt(sqrt(z^2)))
     General(f64), // 0.5 / n -> (z^2)^(0.5 / n)
+}
+
+#[derive(Clone, Copy)]
+enum DiskProjection {
+    FaceOn,
+    EdgeOn,
+    InclinedLow { inv_cos: f64, shift: f64, norm: f64 },
+    InclinedHigh { inv_sin: f64, z_slope: f64, norm: f64 },
 }
 
 #[derive(Clone, Copy)]
@@ -117,11 +157,14 @@ enum PreparedKind {
         neg_s_b: f64,
         c_b: f64,
         pow: SersicPower,
+        half_x: f64,
+        half_y: f64,
     },
     Plummer {
         x0: f64,
         y0: f64,
         amplitude: f64,
+        scale_radius: f64,
         inv_a2: f64,
     },
     King {
@@ -134,6 +177,22 @@ enum PreparedKind {
         s_r: f64,
         neg_s_b: f64,
         c_b: f64,
+        half_x: f64,
+        half_y: f64,
+    },
+    Disk {
+        x0: f64,
+        y0: f64,
+        amplitude: f64,
+        scale_radius: f64,
+        inv_hr: f64,
+        inv_hz: f64,
+        cos_t: f64,
+        sin_t: f64,
+        vertical_profile: VerticalProfile,
+        proj: DiskProjection,
+        half_x: f64,
+        half_y: f64,
     },
     Constant {
         amplitude: f64,
@@ -144,11 +203,13 @@ enum PreparedKind {
         amplitude: f64,
         r_in2: f64,
         r_out2: f64,
+        r_out: f64,
     },
     Gaussian {
         x0: f64,
         y0: f64,
         amplitude: f64,
+        sigma: f64,
         neg_inv_2s2: f64,
     },
     Spiral {
@@ -161,10 +222,14 @@ enum PreparedKind {
         inv_taper2: f64,
         clumpiness: f64,
         outer_radius: f64,
+        inv_arm_start2: f64,
+        flocculence: f64,
         c_r: f64,
         s_r: f64,
         neg_s_b: f64,
         c_b: f64,
+        half_x: f64,
+        half_y: f64,
     },
     Sum,
 }
@@ -213,6 +278,22 @@ impl Model {
                     return Err(Error::invalid(&format!("{path}/ellip"), "Ellipticity must satisfy 0 <= ellip < 1."));
                 }
             }
+            Model::Disk { x0, y0, amplitude, scale_radius, scale_height, inclination_deg, theta, .. } => {
+                finite(&[
+                    ("x0", *x0),
+                    ("y0", *y0),
+                    ("amplitude", *amplitude),
+                    ("scale_radius", *scale_radius),
+                    ("scale_height", *scale_height),
+                    ("inclination_deg", *inclination_deg),
+                    ("theta", *theta),
+                ])?;
+                crate::error::require_positive(*scale_radius, &format!("{path}/scale_radius"), "Disk scale_radius")?;
+                crate::error::require_positive(*scale_height, &format!("{path}/scale_height"), "Disk scale_height")?;
+                if !(0.0..=90.0).contains(inclination_deg) {
+                    return Err(Error::invalid(&format!("{path}/inclination_deg"), "Disk inclination_deg must lie in [0, 90]."));
+                }
+            }
             Model::Constant { amplitude } => finite(&[("amplitude", *amplitude)])?,
             Model::Ring { x0, y0, amplitude, r_in, width } => {
                 finite(&[("x0", *x0), ("y0", *y0), ("amplitude", *amplitude)])?;
@@ -223,7 +304,7 @@ impl Model {
                 finite(&[("x0", *x0), ("y0", *y0), ("amplitude", *amplitude)])?;
                 crate::error::require_positive(*sigma, &format!("{path}/sigma"), "Gaussian sigma")?;
             }
-            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness, outer_radius } => {
+            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness, outer_radius, arm_start_radius, flocculence } => {
                 finite(&[
                     ("x0", *x0),
                     ("y0", *y0),
@@ -236,6 +317,8 @@ impl Model {
                     ("inner_taper", *inner_taper),
                     ("clumpiness", *clumpiness),
                     ("outer_radius", *outer_radius),
+                    ("arm_start_radius", *arm_start_radius),
+                    ("flocculence", *flocculence),
                 ])?;
                 crate::error::require_positive(*scale_radius, &format!("{path}/scale_radius"), "Spiral scale_radius")?;
                 if *arms == 0 || *arms > 12 {
@@ -258,6 +341,12 @@ impl Model {
                 }
                 if *outer_radius < 0.0 {
                     return Err(Error::invalid(&format!("{path}/outer_radius"), "Spiral outer_radius must be nonnegative."));
+                }
+                if *arm_start_radius < 0.0 {
+                    return Err(Error::invalid(&format!("{path}/arm_start_radius"), "Spiral arm_start_radius must be nonnegative."));
+                }
+                if !(0.0..=1.0).contains(flocculence) {
+                    return Err(Error::invalid(&format!("{path}/flocculence"), "Spiral flocculence must lie in [0, 1]."));
                 }
             }
             Model::Sum { terms } => {
@@ -283,54 +372,116 @@ impl Model {
                 let bn = crate::special::sersic_bn(n)?;
                 let (s, c) = theta.sin_cos();
                 let inv_r = 1.0 / r_eff;
-                let inv_b = 1.0 / ((1.0 - ellip) * r_eff);
+                let q = 1.0 - ellip;
+                let inv_b = 1.0 / (q * r_eff);
                 let pow = if n == 1.0 {
                     SersicPower::One
                 } else if n == 0.5 {
                     SersicPower::Half
                 } else if n == 2.0 {
                     SersicPower::Two
+                } else if n == 3.0 {
+                    SersicPower::Three
                 } else if n == 4.0 {
                     SersicPower::Four
                 } else {
                     SersicPower::General(0.5 / n)
                 };
+                // Tight elliptical support containing >= 1 - 1e-8 of total Sérsic flux
+                // (boundary surface brightness < 1e-10 of central peak).
+                let x_cut = crate::special::gamma_p_inv(2.0 * n, 1.0 - 1e-8).unwrap_or(f64::INFINITY);
+                let z_max = if x_cut.is_finite() { (x_cut / bn).powf(n) } else { f64::INFINITY };
+                let (half_x, half_y) = if z_max.is_finite() {
+                    let rx = z_max * r_eff;
+                    (rx * (c * c + q * q * s * s).sqrt(), rx * (s * s + q * q * c * c).sqrt())
+                } else {
+                    (f64::INFINITY, f64::INFINITY)
+                };
                 (
-                    PreparedKind::Sersic { x0, y0, amplitude, neg_bn: -bn, c_r: c * inv_r, s_r: s * inv_r, neg_s_b: -s * inv_b, c_b: c * inv_b, pow },
+                    PreparedKind::Sersic { x0, y0, amplitude, neg_bn: -bn, c_r: c * inv_r, s_r: s * inv_r, neg_s_b: -s * inv_b, c_b: c * inv_b, pow, half_x, half_y },
                     Vec::new(),
                 )
             }
             Model::Plummer { x0, y0, amplitude, scale_radius } => {
-                (PreparedKind::Plummer { x0, y0, amplitude, inv_a2: 1.0 / (scale_radius * scale_radius) }, Vec::new())
+                (PreparedKind::Plummer { x0, y0, amplitude, scale_radius, inv_a2: 1.0 / (scale_radius * scale_radius) }, Vec::new())
             }
             Model::King { x0, y0, amplitude, core_radius, tidal_radius, ellip, theta } => {
                 let (s, c) = theta.sin_cos();
+                let q = 1.0 - ellip;
                 let inv_r = 1.0 / core_radius;
-                let inv_b = 1.0 / ((1.0 - ellip) * core_radius);
+                let inv_b = 1.0 / (q * core_radius);
                 let ratio = tidal_radius / core_radius;
                 let xt = ratio * ratio;
                 let inv_sqrt_1_xt = 1.0 / (1.0 + xt).sqrt();
                 let norm0 = 1.0 - inv_sqrt_1_xt;
                 let scale = amplitude / (norm0 * norm0);
+                let half_x = tidal_radius * (c * c + q * q * s * s).sqrt();
+                let half_y = tidal_radius * (s * s + q * q * c * c).sqrt();
                 (
-                    PreparedKind::King { x0, y0, scale, inv_sqrt_1_xt, xt, c_r: c * inv_r, s_r: s * inv_r, neg_s_b: -s * inv_b, c_b: c * inv_b },
+                    PreparedKind::King { x0, y0, scale, inv_sqrt_1_xt, xt, c_r: c * inv_r, s_r: s * inv_r, neg_s_b: -s * inv_b, c_b: c * inv_b, half_x, half_y },
+                    Vec::new(),
+                )
+            }
+            Model::Disk { x0, y0, amplitude, scale_radius, scale_height, inclination_deg, theta, vertical_profile } => {
+                let (sin_t, cos_t) = theta.sin_cos();
+                let (sin_i, cos_i) = inclination_deg.to_radians().sin_cos();
+                let proj = if sin_i < 1e-6 {
+                    DiskProjection::FaceOn
+                } else if cos_i < 1e-6 {
+                    DiskProjection::EdgeOn
+                } else {
+                    let tan_i = sin_i / cos_i;
+                    if scale_height * tan_i <= 1.5 * scale_radius {
+                        DiskProjection::InclinedLow { inv_cos: 1.0 / cos_i, shift: scale_height * tan_i, norm: amplitude / (2.0 * cos_i) }
+                    } else {
+                        DiskProjection::InclinedHigh { inv_sin: 1.0 / sin_i, z_slope: scale_radius / (scale_height * tan_i), norm: amplitude * scale_radius / (2.0 * scale_height * sin_i) }
+                    }
+                };
+                let z_max = match vertical_profile {
+                    VerticalProfile::Sech2 => 14.0,
+                    VerticalProfile::Exponential => 24.0,
+                };
+                let half_maj = 24.0 * scale_radius;
+                let half_min = 24.0 * scale_radius * cos_i + z_max * scale_height * sin_i;
+                let half_x = half_maj * cos_t.abs() + half_min * sin_t.abs();
+                let half_y = half_maj * sin_t.abs() + half_min * cos_t.abs();
+                (
+                    PreparedKind::Disk {
+                        x0,
+                        y0,
+                        amplitude,
+                        scale_radius,
+                        inv_hr: 1.0 / scale_radius,
+                        inv_hz: 1.0 / scale_height,
+                        cos_t,
+                        sin_t,
+                        vertical_profile,
+                        proj,
+                        half_x,
+                        half_y,
+                    },
                     Vec::new(),
                 )
             }
             Model::Constant { amplitude } => (PreparedKind::Constant { amplitude }, Vec::new()),
             Model::Ring { x0, y0, amplitude, r_in, width } => {
                 let r_out = r_in + width;
-                (PreparedKind::Ring { x0, y0, amplitude, r_in2: r_in * r_in, r_out2: r_out * r_out }, Vec::new())
+                (PreparedKind::Ring { x0, y0, amplitude, r_in2: r_in * r_in, r_out2: r_out * r_out, r_out }, Vec::new())
             }
             Model::Gaussian { x0, y0, amplitude, sigma } => {
-                (PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2: -0.5 / (sigma * sigma) }, Vec::new())
+                (PreparedKind::Gaussian { x0, y0, amplitude, sigma, neg_inv_2s2: -0.5 / (sigma * sigma) }, Vec::new())
             }
-            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness, outer_radius } => {
+            Model::Spiral { x0, y0, amplitude, scale_radius, arms, pitch_deg, arm_contrast, ellip, theta, inner_taper, clumpiness, outer_radius, arm_start_radius, flocculence } => {
                 let (s, c) = theta.sin_cos();
+                let q = 1.0 - ellip;
                 let inv_r = 1.0 / scale_radius;
-                let inv_b = 1.0 / ((1.0 - ellip) * scale_radius);
+                let inv_b = 1.0 / (q * scale_radius);
                 let winding = 1.0 / pitch_deg.to_radians().tan();
                 let inv_taper2 = if inner_taper > 0.0 { 1.0 / (inner_taper * inner_taper) } else { 0.0 };
+                let inv_arm_start2 = if arm_start_radius > 0.0 { 1.0 / (arm_start_radius * arm_start_radius) } else { 0.0 };
+                let r_bound = if outer_radius > 0.0 { outer_radius * scale_radius } else { 24.0 * scale_radius };
+                let half_x = r_bound * (c * c + q * q * s * s).sqrt();
+                let half_y = r_bound * (s * s + q * q * c * c).sqrt();
                 (
                     PreparedKind::Spiral {
                         x0,
@@ -342,10 +493,14 @@ impl Model {
                         inv_taper2,
                         clumpiness,
                         outer_radius,
+                        inv_arm_start2,
+                        flocculence,
                         c_r: c * inv_r,
                         s_r: s * inv_r,
                         neg_s_b: -s * inv_b,
                         c_b: c * inv_b,
+                        half_x,
+                        half_y,
                     },
                     Vec::new(),
                 )
@@ -365,6 +520,7 @@ impl Model {
             Model::Sersic { amplitude, .. }
             | Model::Plummer { amplitude, .. }
             | Model::King { amplitude, .. }
+            | Model::Disk { amplitude, .. }
             | Model::Constant { amplitude }
             | Model::Ring { amplitude, .. }
             | Model::Gaussian { amplitude, .. }
@@ -379,19 +535,170 @@ impl Model {
     }
 }
 
+#[allow(clippy::excessive_precision)]
+const GL16_X: [f64; 8] = [
+    0.095012509837637440185,
+    0.281603550779258913230,
+    0.458016777657227386342,
+    0.617876244402643748447,
+    0.755404408355003033895,
+    0.865631202387831743880,
+    0.944575023073232576078,
+    0.989400934991649932596,
+];
+#[allow(clippy::excessive_precision)]
+const GL16_W: [f64; 8] = [
+    0.189450610455068496285,
+    0.182603415044923588867,
+    0.169156519395002538189,
+    0.149595988816576732081,
+    0.124628971255533872052,
+    0.095158511682492784810,
+    0.062253523938647892863,
+    0.027152459411754094852,
+];
+
+#[inline(always)]
+fn eval_vertical_profile(u: f64, vp: VerticalProfile) -> f64 {
+    let a = u.abs();
+    match vp {
+        VerticalProfile::Sech2 => {
+            if a > 350.0 {
+                0.0
+            } else {
+                let e = fastmath::exp_f64(-2.0 * a);
+                let d = 1.0 + e;
+                4.0 * e / (d * d)
+            }
+        }
+        VerticalProfile::Exponential => fastmath::exp_f64(-a),
+    }
+}
+
+#[inline]
+fn gl16_integrate(a: f64, b: f64, f: &impl Fn(f64) -> f64) -> f64 {
+    let mid = 0.5 * (a + b);
+    let half = 0.5 * (b - a);
+    let mut sum = 0.0;
+    for k in 0..8 {
+        let dx = half * GL16_X[k];
+        sum += GL16_W[k] * (f(mid - dx) + f(mid + dx));
+    }
+    sum * half
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_disk_local(
+    xm: f64,
+    ym: f64,
+    amplitude: f64,
+    scale_radius: f64,
+    inv_hr: f64,
+    inv_hz: f64,
+    vp: VerticalProfile,
+    proj: DiskProjection,
+) -> f64 {
+    match proj {
+        DiskProjection::FaceOn => amplitude * fastmath::exp_f64(-xm.hypot(ym) * inv_hr),
+        DiskProjection::EdgeOn => {
+            let xr = xm.abs() * inv_hr;
+            if xr > 740.0 {
+                return 0.0;
+            }
+            let fz = eval_vertical_profile(ym * inv_hz, vp);
+            if fz == 0.0 {
+                return 0.0;
+            }
+            amplitude * (scale_radius * inv_hz) * crate::special::x_bessel_k1(xr) * fz
+        }
+        DiskProjection::InclinedLow { inv_cos, shift, norm } => {
+            let y0 = ym * inv_cos;
+            let xm2 = xm * xm;
+            let integrand = |u: f64| -> f64 {
+                let fz = eval_vertical_profile(u, vp);
+                let d1 = y0 - u * shift;
+                let d2 = y0 + u * shift;
+                let e1 = fastmath::exp_f64(-xm2.mul_add(1.0, d1 * d1).sqrt() * inv_hr);
+                let e2 = fastmath::exp_f64(-xm2.mul_add(1.0, d2 * d2).sqrt() * inv_hr);
+                fz * (e1 + e2)
+            };
+            let u_hi = match vp {
+                VerticalProfile::Sech2 => 16.0,
+                VerticalProfile::Exponential => 26.0,
+            };
+            norm * (gl16_integrate(0.0, 5.0, &integrand) + gl16_integrate(5.0, u_hi, &integrand))
+        }
+        DiskProjection::InclinedHigh { inv_sin, z_slope, norm } => {
+            let xr = xm.abs() * inv_hr;
+            if xr > 45.0 {
+                return 0.0;
+            }
+            let xr2 = xr * xr;
+            let z_base = ym * inv_hz * inv_sin;
+            let v_max = (28.0 * (28.0 + 2.0 * xr)).sqrt();
+            let integrand = |v: f64| -> f64 {
+                let rad = fastmath::exp_f64(-(xr2 + v * v).sqrt());
+                let fz = eval_vertical_profile(z_base - v * z_slope, vp);
+                rad * fz
+            };
+            let integral = if matches!(vp, VerticalProfile::Exponential) && z_slope > 1e-12 {
+                let v0 = z_base / z_slope;
+                if v0 > -v_max && v0 < v_max {
+                    if v0 < 0.0 {
+                        gl16_integrate(-v_max, v0, &integrand) + gl16_integrate(v0, 0.0, &integrand) + gl16_integrate(0.0, v_max, &integrand)
+                    } else if v0 > 0.0 {
+                        gl16_integrate(-v_max, 0.0, &integrand) + gl16_integrate(0.0, v0, &integrand) + gl16_integrate(v0, v_max, &integrand)
+                    } else {
+                        gl16_integrate(-v_max, 0.0, &integrand) + gl16_integrate(0.0, v_max, &integrand)
+                    }
+                } else {
+                    gl16_integrate(-v_max, 0.0, &integrand) + gl16_integrate(0.0, v_max, &integrand)
+                }
+            } else {
+                gl16_integrate(-v_max, 0.0, &integrand) + gl16_integrate(0.0, v_max, &integrand)
+            };
+            norm * integral
+        }
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn eval_spiral_uv(u: f64, v: f64, amplitude: f64, arms: f64, winding: f64, arm_contrast: f64, inv_taper2: f64, clumpiness: f64, outer_radius: f64) -> f64 {
+fn eval_spiral_uv(
+    u: f64,
+    v: f64,
+    amplitude: f64,
+    arms: f64,
+    winding: f64,
+    arm_contrast: f64,
+    inv_taper2: f64,
+    clumpiness: f64,
+    outer_radius: f64,
+    inv_arm_start2: f64,
+    flocculence: f64,
+) -> f64 {
     let r2 = u.mul_add(u, v * v);
     let r = r2.sqrt();
     if outer_radius > 0.0 && r >= outer_radius {
         return 0.0;
     }
     let phi = v.atan2(u);
-    let psi = arms * (phi - winding * (1.0 + 4.0 * r).ln());
+    let log_r = (1.0 + 4.0 * r).ln();
+    let psi = arms * (phi - winding * log_r);
     let c1 = psi.cos();
     let c2 = 2.0 * c1 * c1 - 1.0;
-    let arm = (1.0 + arm_contrast * (0.72 * c1 + 0.28 * c2)).max(0.0);
+    let eff_contrast = if inv_arm_start2 > 0.0 { arm_contrast * (1.0 - fastmath::exp_f64(-r2 * inv_arm_start2)) } else { arm_contrast };
+    let mut pattern = 0.72 * c1 + 0.28 * c2;
+    if flocculence > 0.0 {
+        // Deterministic secondary spur/branch & sheared flocculent wavelets along the disk.
+        let psi_spur = (2.0 * arms) * (phi - 0.68 * winding * log_r) + 0.9;
+        let psi_branch = (3.0 * arms) * (phi - 1.35 * winding * log_r) - 0.6;
+        let shear = (2.3 * r - 4.0 * phi + 0.4).sin() * (5.0 * phi - 3.7 * winding * log_r + 1.2).cos();
+        let spur = 0.50 * psi_spur.cos() + 0.30 * psi_branch.cos() + 0.40 * shear;
+        pattern = (1.0 - 0.35 * flocculence) * pattern + (0.65 * flocculence) * spur;
+    }
+    let arm = (1.0 + eff_contrast * pattern).max(0.0);
     let mut rad = fastmath::exp_f64(-r);
     if inv_taper2 > 0.0 {
         rad *= 1.0 - 0.75 * fastmath::exp_f64(-r2 * inv_taper2);
@@ -423,16 +730,65 @@ fn sersic_z_pow(z2: f64, pow: SersicPower) -> f64 {
         SersicPower::Half => z2,
         SersicPower::One => z2.sqrt(),
         SersicPower::Two => z2.sqrt().sqrt(),
+        SersicPower::Three => z2.sqrt().cbrt(),
         SersicPower::Four => z2.sqrt().sqrt().sqrt(),
-        SersicPower::General(half_inv_n) => z2.powf(half_inv_n),
+        SersicPower::General(half_inv_n) => fastmath::pow_pos_f64(z2, half_inv_n),
     }
 }
 
+fn clip_bbox(x0: f64, y0: f64, half_x: f64, half_y: f64, width: usize, height: usize) -> Option<(usize, usize, usize, usize)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let xa = if half_x.is_finite() { ((x0 - half_x).floor() as isize).clamp(0, width as isize) as usize } else { 0 };
+    let xb = if half_x.is_finite() { ((x0 + half_x).ceil() as isize + 1).clamp(0, width as isize) as usize } else { width };
+    let ya = if half_y.is_finite() { ((y0 - half_y).floor() as isize).clamp(0, height as isize) as usize } else { 0 };
+    let yb = if half_y.is_finite() { ((y0 + half_y).ceil() as isize + 1).clamp(0, height as isize) as usize } else { height };
+    if xa < xb && ya < yb { Some((xa, xb, ya, yb)) } else { None }
+}
+
 impl PreparedModel<'_> {
+    /// Tight pixel bounding box `(x0, x1, y0, y1)` clipped to `[0, width) × [0, height)`
+    /// outside which this model is zero (exact for compact-support models: King, Spiral, Ring;
+    /// `< 1e-8` total flux tail for Sérsic, Gaussian, Disk; `< 1e-6` tail for Plummer).
+    /// Returns `None` if the support does not intersect the frame.
+    pub fn support_bbox(&self, width: usize, height: usize) -> Option<(usize, usize, usize, usize)> {
+        match self.kind {
+            PreparedKind::Sersic { x0, y0, half_x, half_y, .. }
+            | PreparedKind::King { x0, y0, half_x, half_y, .. }
+            | PreparedKind::Disk { x0, y0, half_x, half_y, .. }
+            | PreparedKind::Spiral { x0, y0, half_x, half_y, .. } => clip_bbox(x0, y0, half_x, half_y, width, height),
+            PreparedKind::Plummer { x0, y0, scale_radius, .. } => {
+                let r = 1000.0 * scale_radius;
+                clip_bbox(x0, y0, r, r, width, height)
+            }
+            PreparedKind::Ring { x0, y0, r_out, .. } => clip_bbox(x0, y0, r_out, r_out, width, height),
+            PreparedKind::Gaussian { x0, y0, sigma, .. } => {
+                let r = 9.0 * sigma;
+                clip_bbox(x0, y0, r, r, width, height)
+            }
+            PreparedKind::Constant { .. } => {
+                if width > 0 && height > 0 { Some((0, width, 0, height)) } else { None }
+            }
+            PreparedKind::Sum => {
+                let mut acc: Option<(usize, usize, usize, usize)> = None;
+                for c in &self.children {
+                    if let Some((x0, x1, y0, y1)) = c.support_bbox(width, height) {
+                        acc = Some(match acc {
+                            None => (x0, x1, y0, y1),
+                            Some((ax0, ax1, ay0, ay1)) => (ax0.min(x0), ax1.max(x1), ay0.min(y0), ay1.max(y1)),
+                        });
+                    }
+                }
+                acc
+            }
+        }
+    }
+
     #[inline(always)]
     pub fn eval(&self, x: f64, y: f64) -> f64 {
         match self.kind {
-            PreparedKind::Sersic { x0, y0, amplitude, neg_bn, c_r, s_r, neg_s_b, c_b, pow } => {
+            PreparedKind::Sersic { x0, y0, amplitude, neg_bn, c_r, s_r, neg_s_b, c_b, pow, .. } => {
                 let dx = x - x0;
                 let dy = y - y0;
                 let u = dx.mul_add(c_r, dy * s_r);
@@ -440,13 +796,13 @@ impl PreparedModel<'_> {
                 let z2 = u.mul_add(u, v * v);
                 amplitude * fastmath::exp_f64(neg_bn * (sersic_z_pow(z2, pow) - 1.0))
             }
-            PreparedKind::Plummer { x0, y0, amplitude, inv_a2 } => {
+            PreparedKind::Plummer { x0, y0, amplitude, inv_a2, .. } => {
                 let dx = x - x0;
                 let dy = y - y0;
                 let d = 1.0 + (dx * dx + dy * dy) * inv_a2;
                 amplitude / (d * d)
             }
-            PreparedKind::King { x0, y0, scale, inv_sqrt_1_xt, xt, c_r, s_r, neg_s_b, c_b } => {
+            PreparedKind::King { x0, y0, scale, inv_sqrt_1_xt, xt, c_r, s_r, neg_s_b, c_b, .. } => {
                 let dx = x - x0;
                 let dy = y - y0;
                 let u = dx.mul_add(c_r, dy * s_r);
@@ -459,24 +815,31 @@ impl PreparedModel<'_> {
                     scale * t * t
                 }
             }
+            PreparedKind::Disk { x0, y0, amplitude, scale_radius, inv_hr, inv_hz, cos_t, sin_t, vertical_profile, proj, .. } => {
+                let dx = x - x0;
+                let dy = y - y0;
+                let xm = dx.mul_add(cos_t, dy * sin_t);
+                let ym = (-dx).mul_add(sin_t, dy * cos_t);
+                eval_disk_local(xm, ym, amplitude, scale_radius, inv_hr, inv_hz, vertical_profile, proj)
+            }
             PreparedKind::Constant { amplitude } => amplitude,
-            PreparedKind::Ring { x0, y0, amplitude, r_in2, r_out2 } => {
+            PreparedKind::Ring { x0, y0, amplitude, r_in2, r_out2, .. } => {
                 let dx = x - x0;
                 let dy = y - y0;
                 let rr = dx * dx + dy * dy;
                 if rr >= r_in2 && rr <= r_out2 { amplitude } else { 0.0 }
             }
-            PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2 } => {
+            PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2, .. } => {
                 let dx = x - x0;
                 let dy = y - y0;
                 amplitude * fastmath::exp_f64((dx * dx + dy * dy) * neg_inv_2s2)
             }
-            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, c_r, s_r, neg_s_b, c_b } => {
+            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, inv_arm_start2, flocculence, c_r, s_r, neg_s_b, c_b, .. } => {
                 let dx = x - x0;
                 let dy = y - y0;
                 let u = dx.mul_add(c_r, dy * s_r);
                 let v = dx.mul_add(neg_s_b, dy * c_b);
-                eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius)
+                eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, inv_arm_start2, flocculence)
             }
             PreparedKind::Sum => self.children.iter().map(|c| c.eval(x, y)).sum(),
         }
@@ -486,125 +849,184 @@ impl PreparedModel<'_> {
     /// hoisting all `y`-dependent terms out of the inner loop.
     #[inline]
     pub fn eval_row(&self, y: f64, out: &mut [f64]) {
+        out.fill(0.0);
+        let _ = self.add_row_range(y, 0, out);
+    }
+
+    /// Evaluate integer pixels `x = x_start..x_start + out.len()` at fixed `y`,
+    /// accumulating `out[j] += val` in place (zero temporary allocations) and
+    /// returning the sum of values added to `out`.
+    #[inline]
+    pub fn add_row_range(&self, y: f64, x_start: usize, out: &mut [f64]) -> f64 {
+        let mut sum = 0.0;
+        let x0_f = x_start as f64;
         match self.kind {
-            PreparedKind::Sersic { x0, y0, amplitude, neg_bn, c_r, s_r, neg_s_b, c_b, pow } => {
+            PreparedKind::Sersic { x0, y0, amplitude, neg_bn, c_r, s_r, neg_s_b, c_b, pow, .. } => {
                 let dy = y - y0;
-                let u0 = dy * s_r - x0 * c_r;
-                let v0 = dy * c_b - x0 * neg_s_b;
+                let u0 = dy * s_r + (x0_f - x0) * c_r;
+                let v0 = dy * c_b + (x0_f - x0) * neg_s_b;
                 match pow {
                     SersicPower::One => {
-                        for (x, dst) in out.iter_mut().enumerate() {
-                            let xf = x as f64;
-                            let u = xf.mul_add(c_r, u0);
-                            let v = xf.mul_add(neg_s_b, v0);
+                        for (j, dst) in out.iter_mut().enumerate() {
+                            let jf = j as f64;
+                            let u = jf.mul_add(c_r, u0);
+                            let v = jf.mul_add(neg_s_b, v0);
                             let z = u.mul_add(u, v * v).sqrt();
-                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                            let val = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                            *dst += val;
+                            sum += val;
                         }
                     }
                     SersicPower::Half => {
-                        for (x, dst) in out.iter_mut().enumerate() {
-                            let xf = x as f64;
-                            let u = xf.mul_add(c_r, u0);
-                            let v = xf.mul_add(neg_s_b, v0);
+                        for (j, dst) in out.iter_mut().enumerate() {
+                            let jf = j as f64;
+                            let u = jf.mul_add(c_r, u0);
+                            let v = jf.mul_add(neg_s_b, v0);
                             let z2 = u.mul_add(u, v * v);
-                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z2 - 1.0));
+                            let val = amplitude * fastmath::exp_f64(neg_bn * (z2 - 1.0));
+                            *dst += val;
+                            sum += val;
                         }
                     }
                     SersicPower::Two => {
-                        for (x, dst) in out.iter_mut().enumerate() {
-                            let xf = x as f64;
-                            let u = xf.mul_add(c_r, u0);
-                            let v = xf.mul_add(neg_s_b, v0);
+                        for (j, dst) in out.iter_mut().enumerate() {
+                            let jf = j as f64;
+                            let u = jf.mul_add(c_r, u0);
+                            let v = jf.mul_add(neg_s_b, v0);
                             let z = u.mul_add(u, v * v).sqrt().sqrt();
-                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                            let val = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                            *dst += val;
+                            sum += val;
+                        }
+                    }
+                    SersicPower::Three => {
+                        for (j, dst) in out.iter_mut().enumerate() {
+                            let jf = j as f64;
+                            let u = jf.mul_add(c_r, u0);
+                            let v = jf.mul_add(neg_s_b, v0);
+                            let z = u.mul_add(u, v * v).sqrt().cbrt();
+                            let val = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                            *dst += val;
+                            sum += val;
                         }
                     }
                     SersicPower::Four => {
-                        for (x, dst) in out.iter_mut().enumerate() {
-                            let xf = x as f64;
-                            let u = xf.mul_add(c_r, u0);
-                            let v = xf.mul_add(neg_s_b, v0);
+                        for (j, dst) in out.iter_mut().enumerate() {
+                            let jf = j as f64;
+                            let u = jf.mul_add(c_r, u0);
+                            let v = jf.mul_add(neg_s_b, v0);
                             let z = u.mul_add(u, v * v).sqrt().sqrt().sqrt();
-                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                            let val = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                            *dst += val;
+                            sum += val;
                         }
                     }
                     SersicPower::General(half_inv_n) => {
-                        for (x, dst) in out.iter_mut().enumerate() {
-                            let xf = x as f64;
-                            let u = xf.mul_add(c_r, u0);
-                            let v = xf.mul_add(neg_s_b, v0);
+                        for (j, dst) in out.iter_mut().enumerate() {
+                            let jf = j as f64;
+                            let u = jf.mul_add(c_r, u0);
+                            let v = jf.mul_add(neg_s_b, v0);
                             let z2 = u.mul_add(u, v * v);
-                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z2.powf(half_inv_n) - 1.0));
+                            let val = amplitude * fastmath::exp_f64(neg_bn * (fastmath::pow_pos_f64(z2, half_inv_n) - 1.0));
+                            *dst += val;
+                            sum += val;
                         }
                     }
                 }
             }
-            PreparedKind::Plummer { x0, y0, amplitude, inv_a2 } => {
+            PreparedKind::Plummer { x0, y0, amplitude, inv_a2, .. } => {
                 let dy = y - y0;
                 let base = 1.0 + dy * dy * inv_a2;
-                for (x, dst) in out.iter_mut().enumerate() {
-                    let dx = x as f64 - x0;
+                let dx0 = x0_f - x0;
+                for (j, dst) in out.iter_mut().enumerate() {
+                    let dx = dx0 + j as f64;
                     let d = dx.mul_add(dx * inv_a2, base);
-                    *dst = amplitude / (d * d);
+                    let val = amplitude / (d * d);
+                    *dst += val;
+                    sum += val;
                 }
             }
-            PreparedKind::King { x0, y0, scale, inv_sqrt_1_xt, xt, c_r, s_r, neg_s_b, c_b } => {
+            PreparedKind::King { x0, y0, scale, inv_sqrt_1_xt, xt, c_r, s_r, neg_s_b, c_b, .. } => {
                 let dy = y - y0;
-                let u0 = dy * s_r - x0 * c_r;
-                let v0 = dy * c_b - x0 * neg_s_b;
-                for (x, dst) in out.iter_mut().enumerate() {
-                    let xf = x as f64;
-                    let u = xf.mul_add(c_r, u0);
-                    let v = xf.mul_add(neg_s_b, v0);
+                let u0 = dy * s_r + (x0_f - x0) * c_r;
+                let v0 = dy * c_b + (x0_f - x0) * neg_s_b;
+                for (j, dst) in out.iter_mut().enumerate() {
+                    let jf = j as f64;
+                    let u = jf.mul_add(c_r, u0);
+                    let v = jf.mul_add(neg_s_b, v0);
                     let x2 = u.mul_add(u, v * v);
-                    *dst = if x2 >= xt {
-                        0.0
-                    } else {
+                    if x2 < xt {
                         let t = 1.0 / (1.0 + x2).sqrt() - inv_sqrt_1_xt;
-                        scale * t * t
-                    };
-                }
-            }
-            PreparedKind::Constant { amplitude } => out.fill(amplitude),
-            PreparedKind::Ring { x0, y0, amplitude, r_in2, r_out2 } => {
-                let dy = y - y0;
-                let dy2 = dy * dy;
-                for (x, dst) in out.iter_mut().enumerate() {
-                    let dx = x as f64 - x0;
-                    let rr = dx.mul_add(dx, dy2);
-                    *dst = if rr >= r_in2 && rr <= r_out2 { amplitude } else { 0.0 };
-                }
-            }
-            PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2 } => {
-                let dy = y - y0;
-                let y_term = dy * dy * neg_inv_2s2;
-                for (x, dst) in out.iter_mut().enumerate() {
-                    let dx = x as f64 - x0;
-                    *dst = amplitude * fastmath::exp_f64(dx.mul_add(dx * neg_inv_2s2, y_term));
-                }
-            }
-            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, c_r, s_r, neg_s_b, c_b } => {
-                let dy = y - y0;
-                let u0 = dy * s_r - x0 * c_r;
-                let v0 = dy * c_b - x0 * neg_s_b;
-                for (x, dst) in out.iter_mut().enumerate() {
-                    let xf = x as f64;
-                    let u = xf.mul_add(c_r, u0);
-                    let v = xf.mul_add(neg_s_b, v0);
-                    *dst = eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius);
-                }
-            }
-            PreparedKind::Sum => {
-                out.fill(0.0);
-                let mut tmp = vec![0.0; out.len()];
-                for child in &self.children {
-                    child.eval_row(y, &mut tmp);
-                    for (d, t) in out.iter_mut().zip(&tmp) {
-                        *d += t;
+                        let val = scale * t * t;
+                        *dst += val;
+                        sum += val;
                     }
                 }
             }
+            PreparedKind::Disk { x0, y0, amplitude, scale_radius, inv_hr, inv_hz, cos_t, sin_t, vertical_profile, proj, .. } => {
+                let dy = y - y0;
+                let dx0 = x0_f - x0;
+                let xm0 = dx0.mul_add(cos_t, dy * sin_t);
+                let ym0 = (-dx0).mul_add(sin_t, dy * cos_t);
+                for (j, dst) in out.iter_mut().enumerate() {
+                    let jf = j as f64;
+                    let xm = jf.mul_add(cos_t, xm0);
+                    let ym = jf.mul_add(-sin_t, ym0);
+                    let val = eval_disk_local(xm, ym, amplitude, scale_radius, inv_hr, inv_hz, vertical_profile, proj);
+                    *dst += val;
+                    sum += val;
+                }
+            }
+            PreparedKind::Constant { amplitude } => {
+                for dst in out.iter_mut() {
+                    *dst += amplitude;
+                }
+                sum = amplitude * out.len() as f64;
+            }
+            PreparedKind::Ring { x0, y0, amplitude, r_in2, r_out2, .. } => {
+                let dy = y - y0;
+                let dy2 = dy * dy;
+                let dx0 = x0_f - x0;
+                for (j, dst) in out.iter_mut().enumerate() {
+                    let dx = dx0 + j as f64;
+                    let rr = dx.mul_add(dx, dy2);
+                    if rr >= r_in2 && rr <= r_out2 {
+                        *dst += amplitude;
+                        sum += amplitude;
+                    }
+                }
+            }
+            PreparedKind::Gaussian { x0, y0, amplitude, neg_inv_2s2, .. } => {
+                let dy = y - y0;
+                let y_term = dy * dy * neg_inv_2s2;
+                let dx0 = x0_f - x0;
+                for (j, dst) in out.iter_mut().enumerate() {
+                    let dx = dx0 + j as f64;
+                    let val = amplitude * fastmath::exp_f64(dx.mul_add(dx * neg_inv_2s2, y_term));
+                    *dst += val;
+                    sum += val;
+                }
+            }
+            PreparedKind::Spiral { x0, y0, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, inv_arm_start2, flocculence, c_r, s_r, neg_s_b, c_b, .. } => {
+                let dy = y - y0;
+                let u0 = dy * s_r + (x0_f - x0) * c_r;
+                let v0 = dy * c_b + (x0_f - x0) * neg_s_b;
+                for (j, dst) in out.iter_mut().enumerate() {
+                    let jf = j as f64;
+                    let u = jf.mul_add(c_r, u0);
+                    let v = jf.mul_add(neg_s_b, v0);
+                    let val = eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, inv_arm_start2, flocculence);
+                    *dst += val;
+                    sum += val;
+                }
+            }
+            PreparedKind::Sum => {
+                for child in &self.children {
+                    sum += child.add_row_range(y, x_start, out);
+                }
+            }
         }
+        sum
     }
 }
 
@@ -1115,6 +1537,103 @@ pub fn sample_king_block(core_radius_pix: f64, tidal_radius_pix: f64, ellip: f64
     fill_king(&mut st, core_radius_pix, tidal_radius_pix, ellip, theta_rad, cx + offset.0, cy + offset.1, xs, ys);
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fill_disk(
+    st: &mut crate::rng::Stream,
+    scale_radius_pix: f64,
+    scale_height_pix: f64,
+    inclination_deg: f64,
+    theta_rad: f64,
+    vertical_profile: VerticalProfile,
+    ox: f64,
+    oy: f64,
+    bx: &mut [f64],
+    by: &mut [f64],
+) {
+    let (sin_i, cos_i) = inclination_deg.to_radians().sin_cos();
+    let (sin_t, cos_t) = theta_rad.sin_cos();
+    for (x, y) in bx.iter_mut().zip(by.iter_mut()) {
+        // Exact 3D cylindrical exponential radius: R ~ Gamma(2, h_R).
+        let u1 = st.uniform().max(1e-300);
+        let u2 = st.uniform().max(1e-300);
+        let r = -scale_radius_pix * (u1.ln() + u2.ln());
+        let phi = st.uniform_range(0.0, std::f64::consts::TAU);
+        let (sin_p, cos_p) = phi.sin_cos();
+        // Exact vertical height inverse CDF.
+        let u3 = st.uniform().clamp(1e-15, 1.0 - 1e-15);
+        let z = match vertical_profile {
+            VerticalProfile::Sech2 => 0.5 * scale_height_pix * (u3 / (1.0 - u3)).ln(),
+            VerticalProfile::Exponential => {
+                if u3 < 0.5 {
+                    scale_height_pix * (2.0 * u3).ln()
+                } else {
+                    -scale_height_pix * (2.0 * (1.0 - u3)).ln()
+                }
+            }
+        };
+        let x_maj = r * cos_p;
+        let y_min = r * sin_p * cos_i + z * sin_i;
+        *x = x_maj * cos_t - y_min * sin_t + ox;
+        *y = x_maj * sin_t + y_min * cos_t + oy;
+    }
+}
+
+/// Exact continuous 3D axisymmetric exponential-radial × vertical thick-disk sampling
+/// projected at `inclination_deg` (`0` = face-on, `90` = edge-on) and position angle `theta_rad`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_disk(
+    count: usize,
+    scale_radius_pix: f64,
+    scale_height_pix: f64,
+    inclination_deg: f64,
+    theta_rad: f64,
+    vertical_profile: VerticalProfile,
+    image: (usize, usize),
+    offset: (f64, f64),
+    coords: Coordinates,
+    policy: OutsidePolicy,
+    draws: Draws,
+) -> Result<Positions> {
+    crate::error::require_positive(scale_radius_pix, "/scale_radius", "Disk scale radius")?;
+    crate::error::require_positive(scale_height_pix, "/scale_height", "Disk scale height")?;
+    if !(0.0..=90.0).contains(&inclination_deg) {
+        return Err(Error::invalid("/inclination_deg", "Disk inclination_deg must lie in [0, 90]."));
+    }
+    let (cx, cy) = coords.model_center(image.0, image.1);
+    let (ox, oy) = (cx + offset.0, cy + offset.1);
+    let (mut xs, mut ys) = (mem::zeroed_f64(count), mem::zeroed_f64(count));
+    par_blocks2(draws.seed, draws.stage, draws.keys, &mut xs, &mut ys, |st, bx, by| {
+        fill_disk(st, scale_radius_pix, scale_height_pix, inclination_deg, theta_rad, vertical_profile, ox, oy, bx, by);
+    });
+    apply_outside(xs, ys, coords, image.0, image.1, policy)
+}
+
+/// Draw one logical block `block_idx` of projected 3D disk positions into `xs`/`ys`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_disk_block(
+    scale_radius_pix: f64,
+    scale_height_pix: f64,
+    inclination_deg: f64,
+    theta_rad: f64,
+    vertical_profile: VerticalProfile,
+    image: (usize, usize),
+    offset: (f64, f64),
+    coords: Coordinates,
+    draws: Draws,
+    block_idx: usize,
+    xs: &mut [f64],
+    ys: &mut [f64],
+) {
+    let (cx, cy) = coords.model_center(image.0, image.1);
+    let block = format!("block{block_idx}");
+    let mut all: Vec<&str> = Vec::with_capacity(draws.keys.len() + 1);
+    all.extend_from_slice(draws.keys);
+    all.push(&block);
+    let mut st = draws.seed.stream(draws.stage, &all);
+    fill_disk(&mut st, scale_radius_pix, scale_height_pix, inclination_deg, theta_rad, vertical_profile, cx + offset.0, cy + offset.1, xs, ys);
+}
+
 /// Draw one logical block `block_idx` of uniform positions into `xs`/`ys`.
 pub fn sample_uniform_block(image: (usize, usize), coords: Coordinates, draws: Draws, block_idx: usize, xs: &mut [f64], ys: &mut [f64]) {
     let (x0, x1) = coords.frame(image.0);
@@ -1276,5 +1795,121 @@ mod tests {
         let xt = (rt / rc) * (rt / rc);
         let expected_r_half = rc * king_invert_x(0.5, xt, 1.0 / (1.0 + xt).sqrt(), king_cdf_unnorm(xt, xt, 1.0 / (1.0 + xt).sqrt())).sqrt();
         assert!((r_half - expected_r_half).abs() < 0.15, "r_half={r_half} expected={expected_r_half}");
+    }
+
+    #[test]
+    fn disk_model_flux_conservation_projection_and_sampling() {
+        let (hr, hz) = (10.0, 2.0);
+        let analytic_total = 2.0 * std::f64::consts::PI * hr * hr;
+        // Total flux must be invariant across all inclinations from face-on (0°) to edge-on (90°),
+        // and for both sech^2 and exponential vertical profiles!
+        for vp in [VerticalProfile::Sech2, VerticalProfile::Exponential] {
+            for &inc in &[0.0, 30.0, 60.0, 82.0, 85.0, 88.5, 90.0] {
+                let m = Model::Disk {
+                    x0: 150.0,
+                    y0: 150.0,
+                    amplitude: 1.0,
+                    scale_radius: hr,
+                    scale_height: hz,
+                    inclination_deg: inc,
+                    theta: 0.35,
+                    vertical_profile: vp,
+                };
+                let g = WeightGrid::from_model(&m, 301, 301, 1_000_000).unwrap();
+                assert!(
+                    ((g.total - analytic_total) / analytic_total).abs() < 5e-3,
+                    "vp={vp:?} inc={inc}: num={} analytic={analytic_total}",
+                    g.total
+                );
+            }
+        }
+        // Check exact edge-on profile matches (|x|/h_R) K_1(|x|/h_R) * sech^2(y/h_z) and has constant vertical FWHM along major axis.
+        let edge = Model::Disk {
+            x0: 100.0,
+            y0: 100.0,
+            amplitude: 1.0,
+            scale_radius: 15.0,
+            scale_height: 2.5,
+            inclination_deg: 90.0,
+            theta: 0.0,
+            vertical_profile: VerticalProfile::Sech2,
+        }
+        .prepare()
+        .unwrap();
+        let ratio_x0 = edge.eval(100.0, 102.5) / edge.eval(100.0, 100.0);
+        let ratio_x45 = edge.eval(145.0, 102.5) / edge.eval(145.0, 100.0);
+        let sech2_1 = 1.0 / (1.0f64.cosh().powi(2));
+        assert!((ratio_x0 - sech2_1).abs() < 1e-12 && (ratio_x45 - sech2_1).abs() < 1e-12);
+        // Continuous 3D sampling matches smooth marginal moments!
+        let pos = sample_disk(
+            200_000,
+            hr,
+            hz,
+            90.0,
+            0.0,
+            VerticalProfile::Sech2,
+            (301, 301),
+            (0.0, 0.0),
+            Coordinates::PixelCentersV1,
+            OutsidePolicy::RetainMarked,
+            Draws { seed: Seed(21), stage: "d", keys: &[] },
+        )
+        .unwrap();
+        // For edge-on sech^2(z / h_z), E[|z|] = h_z * ln(2).
+        let mean_abs_y: f64 = pos.y.iter().map(|&y| (y - 150.0).abs()).sum::<f64>() / pos.len() as f64;
+        let expected_abs_y = hz * std::f64::consts::LN_2;
+        assert!((mean_abs_y - expected_abs_y).abs() < 0.03, "got={mean_abs_y} want={expected_abs_y}");
+        // For edge-on projected exp(-R/h_R), E[|x|] = (4/pi) * h_R.
+        let mean_abs_x: f64 = pos.x.iter().map(|&x| (x - 150.0).abs()).sum::<f64>() / pos.len() as f64;
+        let expected_abs_x = (4.0 / std::f64::consts::PI) * hr;
+        assert!((mean_abs_x - expected_abs_x).abs() < 0.15, "got={mean_abs_x} want={expected_abs_x}");
+    }
+
+    #[test]
+    fn support_bbox_captures_full_flux_and_spiral_arm_start_suppresses_center() {
+        let m = Model::Sersic { x0: 100.0, y0: 100.0, amplitude: 2.0, r_eff: 4.0, n: 1.5, ellip: 0.4, theta: 0.7 };
+        let p = m.prepare().unwrap();
+        let (x0, x1, y0, y1) = p.support_bbox(401, 401).unwrap();
+        assert!((x1 - x0) < 300 && (y1 - y0) < 300, "expected tight bbox: ({x0}..{x1}, {y0}..{y1})");
+        let full = WeightGrid::from_model(&m, 401, 401, 1_000_000).unwrap().total;
+        let mut bbox_sum = 0.0;
+        let mut row = vec![0.0; x1 - x0];
+        for y in y0..y1 {
+            row.fill(0.0);
+            bbox_sum += p.add_row_range(y as f64, x0, &mut row);
+        }
+        assert!(((bbox_sum - full) / full).abs() < 1e-7, "bbox={bbox_sum} full={full}");
+
+        // Spiral with arm_start_radius suppresses azimuthal arm contrast near the center.
+        let sp = Model::Spiral {
+            x0: 50.0,
+            y0: 50.0,
+            amplitude: 1.0,
+            scale_radius: 20.0,
+            arms: 2,
+            pitch_deg: 18.0,
+            arm_contrast: 0.85,
+            ellip: 0.0,
+            theta: 0.0,
+            inner_taper: 0.0,
+            clumpiness: 0.0,
+            outer_radius: 6.0,
+            arm_start_radius: 0.8,
+            flocculence: 0.4,
+        }
+        .prepare()
+        .unwrap();
+        // At r = 0.05 * scale_radius (1 px), azimuthal variation should be tiny (< 2%).
+        let v_a = sp.eval(51.0, 50.0);
+        let v_b = sp.eval(50.0, 51.0);
+        assert!(((v_a - v_b) / v_a.max(v_b)).abs() < 0.02, "v_a={v_a} v_b={v_b}");
+        // At r = 2.0 * scale_radius (40 px), arm contrast should be strong.
+        let vals: Vec<f64> = (0..36).map(|k| {
+            let a = (k as f64) * std::f64::consts::TAU / 36.0;
+            sp.eval(50.0 + 40.0 * a.cos(), 50.0 + 40.0 * a.sin())
+        }).collect();
+        let mn = vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let mx = vals.iter().copied().fold(0.0f64, f64::max);
+        assert!(mx > 2.0 * mn, "expected strong arm contrast at r=2 h_R: min={mn} max={mx}");
     }
 }

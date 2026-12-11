@@ -662,3 +662,85 @@ fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
     let dl_str = String::from_utf8(dl_txt.stdout).unwrap();
     assert!(dl_str.contains("remote grids") && !dl_str.contains("…"), "{dl_str}");
 }
+
+#[test]
+fn cli_issue7_parallel_batch_selective_clean_help_limits_and_skill_links() {
+    use std::io::Write;
+    let d = Dir::new("issue7-cli");
+    let art = d.0.join("art");
+
+    // 1. `<domain> <action> --help` prints the `Limits:` footer.
+    let help_pop = Command::new(BIN).args(["population", "build", "--help"]).output().unwrap();
+    assert!(help_pop.status.success());
+    let help_pop_txt = String::from_utf8(help_pop.stdout).unwrap();
+    assert!(help_pop_txt.contains("Limits:") && help_pop_txt.contains("max_stars=50000000"), "{help_pop_txt}");
+
+    let help_q = Command::new(BIN).args(["population", "query", "--help"]).output().unwrap();
+    assert!(help_q.status.success());
+    let help_q_txt = String::from_utf8(help_q.stdout).unwrap();
+    assert!(help_q_txt.contains("max_page_rows=1000"), "{help_q_txt}");
+
+    // 2. `skill simulate-astro-object` has no broken relative link when printed to stdout.
+    let sk = Command::new(BIN).args(["skill", "simulate-astro-object"]).output().unwrap();
+    assert!(sk.status.success());
+    let sk_txt = String::from_utf8(sk.stdout).unwrap();
+    assert!(!sk_txt.contains("../observatory-roman-wfi/"), "broken relative link still present");
+
+    // 3. `batch --jobs 4` executes concurrently sharing one warm cache and preserves strict input order!
+    let batch_file = d.0.join("jobs.jsonl");
+    {
+        let mut f = std::fs::File::create(&batch_file).unwrap();
+        for i in 1..=8u64 {
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "operation": "imf.sample",
+                    "request": { "count": 500 + i * 10, "execution": { "seed": i } }
+                })
+            )
+            .unwrap();
+        }
+    }
+    let b_out = Command::new(BIN)
+        .args(["--artifact-dir", art.to_str().unwrap(), "batch", "--jobs", "4", "--input", batch_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b_out.status.success(), "stderr: {}", String::from_utf8_lossy(&b_out.stderr));
+    let lines: Vec<Value> = String::from_utf8(b_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 8);
+    for (idx, env) in lines.iter().enumerate() {
+        assert_eq!(env["status"], "completed");
+        assert_eq!(env["result"]["statistics"]["count"], 500 + (idx as u64 + 1) * 10);
+    }
+
+    // 4. Selective `clean --keep-last 3`, `--older-than 1h`, and `--kind`!
+    let older_dry = Command::new(BIN)
+        .args(["--artifact-dir", art.to_str().unwrap(), "clean", "--older-than", "1h", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(older_dry.status.success());
+    let older_val: Value = serde_json::from_slice(&older_dry.stdout).unwrap();
+    assert_eq!(older_val["removed_entries"], 0, "fresh artifacts must not be removed by --older-than 1h");
+    assert_eq!(older_val["kept_entries"], 8);
+
+    let keep_out = Command::new(BIN)
+        .args(["--artifact-dir", art.to_str().unwrap(), "clean", "--keep-last", "3", "--kind", "masses"])
+        .output()
+        .unwrap();
+    assert!(keep_out.status.success(), "stderr: {}", String::from_utf8_lossy(&keep_out.stderr));
+    let keep_val: Value = serde_json::from_slice(&keep_out.stdout).unwrap();
+    assert_eq!(keep_val["removed_entries"], 5);
+    assert_eq!(keep_val["kept_entries"], 3);
+
+    // Invalid duration exits cleanly with exit code 2.
+    let bad_dur = Command::new(BIN)
+        .args(["--artifact-dir", art.to_str().unwrap(), "clean", "--older-than", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_dur.status.code(), Some(2));
+}

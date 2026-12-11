@@ -216,6 +216,19 @@ fn encode_png(width: usize, height: usize, rgb: &[u8]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+fn encode_png_16(width: usize, height: usize, rgb16_be: &[u8]) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(width * height * 2);
+    {
+        let mut enc = png::Encoder::new(&mut buf, width as u32, height as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Sixteen);
+        enc.set_compression(png::Compression::Fast);
+        let mut w = enc.write_header().map_err(|e| Error::new(ErrorCode::IoError, format!("16-bit PNG encoding failed: {e}")))?;
+        w.write_image_data(rgb16_be).map_err(|e| Error::new(ErrorCode::IoError, format!("16-bit PNG encoding failed: {e}")))?;
+    }
+    Ok(buf)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PreviewInfo {
     pub width: usize,
@@ -310,6 +323,12 @@ fn tame_strength_default() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WhiteBalance {
+    /// Explicitly disable white balancing (overrides any preset's default white balance).
+    None,
+    /// Anchor neutral white at an explicit physical SED: pass target neutral magnitudes (or relative
+    /// color offsets in mag, e.g. `[0.95, 0.35, 0.0]` for `[g, r, i]` so `g - i = 0.95` renders
+    /// neutral white) in input band order. Each band is scaled proportionally to `10^(+0.4 * mag)`.
+    Color { mags: Vec<f64> },
     /// Balance channels so the unresolved/typical light inside a circular region (native pixel coords) is neutral.
     Region {
         x: f64,
@@ -330,6 +349,16 @@ pub enum WhiteBalance {
     },
     /// Balance channels by matching each band's `q`-th positive percentile (e.g. 99.0).
     Percentile { q: f64 },
+}
+
+/// Native-pixel crop region `[x0..x0+width, y0..y0+height]` for `image.rgb`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CropRegion {
+    pub x0: usize,
+    pub y0: usize,
+    pub width: usize,
+    pub height: usize,
 }
 
 /// Optional bright-star halo desaturation (Rector / STScI practice for filter-mismatched outer PSF wings).
@@ -355,6 +384,9 @@ pub struct BandInput<'a> {
     pub wavelength_um: Option<f64>,
     /// Optional explicit hue in degrees `[0, 360)` overriding `hue_range` interpolation.
     pub hue_deg: Option<f64>,
+    /// Optional exact native-pixel empty-sky 1σ noise (e.g. `calibration * sqrt(sky_counts + read_noise^2)`
+    /// from an artificial observation manifest), immune to extended galaxy halos.
+    pub known_sky_sigma: Option<f64>,
 }
 
 /// Diagnostics returned by `render_multiband_rgb`.
@@ -364,6 +396,7 @@ pub struct RgbDiagnostics {
     pub height: usize,
     pub block_factor: usize,
     pub num_bands: usize,
+    pub bit_depth: u8,
     pub band_rgb_weights: Vec<[f64; 3]>,
     pub effective_scales: Vec<f64>,
     pub sky_levels: Vec<f64>,
@@ -383,7 +416,8 @@ pub struct RgbDiagnostics {
     pub zero_fraction: f64,
     /// Fraction of pixels saturated (`luma >= 253/255`).
     pub saturated_fraction: f64,
-    /// High-pass 2D Laplacian background sky RMS in display DN (`0..255`) over the darkest 40% of pixels.
+    /// High-pass 2D Laplacian MAD (`1.4826 * median(|L|)`) background sky RMS in display DN (`0..255`)
+    /// measured over the darkest 40% of spatial tiles (immune to halo gradients and pixel-threshold bias).
     pub display_sky_rms_dn: f64,
 }
 
@@ -439,6 +473,12 @@ pub struct RgbAdvancedOptions {
     /// Optional bright-star halo desaturation for stars with filter-mismatched outer PSF wings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tame_halos: Option<HaloTaming>,
+    /// Optional native-pixel crop region applied after full-frame `auto_sky` and before downsampling/stretching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<CropRegion>,
+    /// Output PNG channel bit depth: `8` (default) or `16` (48-bit RGB for downstream processing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
 }
 
 /// Approximate central wavelength in microns for common astronomical filters
@@ -652,6 +692,99 @@ fn clipped_sky_sigma(data: &[f64]) -> (f64, f64) {
     }
     let sig = mad_of(&v, med, &mut scratch);
     (med, sig)
+}
+
+/// Halo-immune per-pixel sky noise estimator: computes the 5-point 2D Laplacian
+/// `(I_l + I_r + I_u + I_d - 4 I_c) / sqrt(20)` over the darkest 50% of spatial
+/// tiles and returns `1.4826 * median(|L|)`. Smooth galaxy halo gradients vanish
+/// identically under the Laplacian, while tile selection avoids single-pixel
+/// conditioning bias and MAD rejects embedded stars/galaxies.
+fn highpass_sky_sigma(img: &Image) -> f64 {
+    let (w, h) = (img.width, img.height);
+    if w < 3 || h < 3 {
+        return clipped_sky_sigma(&img.data).1;
+    }
+    let inv_sqrt20 = 1.0 / 20.0f64.sqrt();
+    let b = 16usize.min(w / 2).min(h / 2);
+    let (bx, by) = if b >= 3 { (w / b, h / b) } else { (0, 0) };
+    let mut laps = Vec::new();
+    if bx >= 2 && by >= 2 {
+        let mut tiles: Vec<(f64, usize, usize)> = Vec::with_capacity(bx * by);
+        for ty in 0..by {
+            let y0 = ty * b;
+            let y1 = (y0 + b).min(h);
+            for tx in 0..bx {
+                let x0 = tx * b;
+                let x1 = (x0 + b).min(w);
+                let (mut s, mut n) = (0.0, 0usize);
+                for yy in y0..y1 {
+                    let row = &img.data[yy * w + x0..yy * w + x1];
+                    for &v in row {
+                        if v.is_finite() {
+                            s += v;
+                            n += 1;
+                        }
+                    }
+                }
+                if n > 0 {
+                    tiles.push((s / n as f64, tx, ty));
+                }
+            }
+        }
+        if !tiles.is_empty() {
+            let keep = (tiles.len() / 2).max(1);
+            tiles.select_nth_unstable_by(keep - 1, |a, b| a.0.total_cmp(&b.0));
+            // Bound total sampled pixels for huge frames while keeping uniform coverage.
+            let est_pix = keep * b * b;
+            let stride = (est_pix / 500_000).max(1);
+            laps.reserve(est_pix.min(500_000));
+            let mut counter = 0usize;
+            for &(_, tx, ty) in &tiles[..keep] {
+                let y0 = (ty * b).max(1);
+                let y1 = ((ty + 1) * b).min(h - 1);
+                let x0 = (tx * b).max(1);
+                let x1 = ((tx + 1) * b).min(w - 1);
+                for y in y0..y1 {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        counter += 1;
+                        if !counter.is_multiple_of(stride) {
+                            continue;
+                        }
+                        let c = row + x;
+                        let (vc, vl, vr, vu, vd) = (img.data[c], img.data[c - 1], img.data[c + 1], img.data[c - w], img.data[c + w]);
+                        if vc.is_finite() && vl.is_finite() && vr.is_finite() && vu.is_finite() && vd.is_finite() {
+                            laps.push(((vl + vr + vu + vd - 4.0 * vc) * inv_sqrt20).abs());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if laps.is_empty() {
+        let interior = (w - 2) * (h - 2);
+        let stride = (interior / 500_000).max(1);
+        laps.reserve(interior.min(500_000));
+        let mut counter = 0usize;
+        for y in 1..h - 1 {
+            let row = y * w;
+            for x in 1..w - 1 {
+                counter += 1;
+                if !counter.is_multiple_of(stride) {
+                    continue;
+                }
+                let c = row + x;
+                let (vc, vl, vr, vu, vd) = (img.data[c], img.data[c - 1], img.data[c + 1], img.data[c - w], img.data[c + w]);
+                if vc.is_finite() && vl.is_finite() && vr.is_finite() && vu.is_finite() && vd.is_finite() {
+                    laps.push(((vl + vr + vu + vd - 4.0 * vc) * inv_sqrt20).abs());
+                }
+            }
+        }
+    }
+    if laps.is_empty() {
+        return 0.0;
+    }
+    1.4826 * select_percentile(&mut laps, 50.0)
 }
 
 /// Exact separable O(W*H) 2D maximum filter of odd window `size x size` with nearest-edge clamping.
@@ -959,9 +1092,9 @@ pub fn render_rgb_advanced(
     adv: &RgbAdvancedOptions,
 ) -> Result<(Vec<u8>, PreviewInfo)> {
     let inputs = [
-        BandInput { image: planes[0], scale: scales[0], wavelength_um: None, hue_deg: None },
-        BandInput { image: planes[1], scale: scales[1], wavelength_um: None, hue_deg: None },
-        BandInput { image: planes[2], scale: scales[2], wavelength_um: None, hue_deg: None },
+        BandInput { image: planes[0], scale: scales[0], wavelength_um: None, hue_deg: None, known_sky_sigma: None },
+        BandInput { image: planes[1], scale: scales[1], wavelength_um: None, hue_deg: None, known_sky_sigma: None },
+        BandInput { image: planes[2], scale: scales[2], wavelength_um: None, hue_deg: None, known_sky_sigma: None },
     ];
     let (png, diag) = render_multiband_rgb(&inputs, true, q, stretch_value, minimum, origin, max_size, adv)?;
     Ok((
@@ -1083,8 +1216,26 @@ pub fn render_multiband_rgb(
             return Err(Error::invalid("/tame_halos/strength", "tame_halos.strength must lie in (0, 1]."));
         }
     }
+    let bit_depth = adv.bit_depth.unwrap_or(8);
+    if bit_depth != 8 && bit_depth != 16 {
+        return Err(Error::invalid("/bit_depth", "bit_depth must be 8 or 16."));
+    }
+    if let Some(c) = adv.crop
+        && (c.width == 0 || c.height == 0 || c.x0.saturating_add(c.width) > w || c.y0.saturating_add(c.height) > h)
+    {
+        return Err(Error::invalid("/crop", format!("Crop [{}, {}..{}, {}] must be nonempty and lie inside {}x{}.", c.x0, c.y0, c.x0.saturating_add(c.width), c.y0.saturating_add(c.height), w, h)));
+    }
     if let Some(ref wb) = adv.white_balance {
         match *wb {
+            WhiteBalance::None => {}
+            WhiteBalance::Color { ref mags } => {
+                if mags.len() != bands_in.len() {
+                    return Err(Error::invalid("/white_balance/mags", format!("Color white_balance mags length ({}) must match band count ({}).", mags.len(), bands_in.len())));
+                }
+                if mags.iter().any(|m| !m.is_finite()) {
+                    return Err(Error::invalid("/white_balance/mags", "Color white_balance mags must be finite."));
+                }
+            }
             WhiteBalance::Region { x, y, radius, median_size } => {
                 if !(radius > 0.0) || !x.is_finite() || !y.is_finite() || !radius.is_finite() {
                     return Err(Error::invalid("/white_balance", "Region white_balance requires finite x, y and positive radius."));
@@ -1116,18 +1267,28 @@ pub fn render_multiband_rgb(
     let cols = compute_chromatic_weights(bands_in, adv.hue_range, identity_3band)?;
     let nb = bands_in.len();
 
-    // Estimate true sky from the FULL uncropped image before downsampling when `auto_sky` is enabled.
+    // Estimate true sky from the FULL uncropped image before cropping/downsampling when `auto_sky` is enabled.
     let sky_levels: Vec<f64> = if adv.auto_sky {
         bands_in.iter().map(|b| estimate_block_sky(b.image)).collect()
     } else {
         vec![0.0; nb]
     };
 
-    // Linear-flux area downsampling before any nonlinear stretching.
+    // Optional native-pixel crop + linear-flux area downsampling before any nonlinear stretching.
     let mut f = 1usize;
     let mut ds_bands: Vec<Image> = Vec::with_capacity(nb);
     for (k, b) in bands_in.iter().enumerate() {
-        let (d, bf) = downsample(b.image, max_size);
+        let cropped: std::borrow::Cow<'_, Image> = if let Some(c) = adv.crop {
+            let mut sub = Image::zeros(c.width, c.height);
+            for yy in 0..c.height {
+                let src = &b.image.data[(c.y0 + yy) * w + c.x0..(c.y0 + yy) * w + c.x0 + c.width];
+                sub.data[yy * c.width..(yy + 1) * c.width].copy_from_slice(src);
+            }
+            std::borrow::Cow::Owned(sub)
+        } else {
+            std::borrow::Cow::Borrowed(b.image)
+        };
+        let (d, bf) = downsample(&cropped, max_size);
         if k == 0 {
             f = bf;
         }
@@ -1142,14 +1303,23 @@ pub fn render_multiband_rgb(
     }
     let (dw, dh) = (ds_bands[0].width, ds_bands[0].height);
     let npix = dw * dh;
+    let (crop_x0, crop_y0) = adv.crop.map_or((0.0, 0.0), |c| (c.x0 as f64, c.y0 as f64));
 
     let mut eff_scales: Vec<f64> = bands_in.iter().map(|b| b.scale).collect();
-    let raw_sky_sigmas: Vec<f64> = ds_bands.iter().map(|b| clipped_sky_sigma(&b.data).1).collect();
+    let raw_sky_sigmas: Vec<f64> = ds_bands
+        .iter()
+        .enumerate()
+        .map(|(k, b)| match bands_in[k].known_sky_sigma {
+            Some(s) if s.is_finite() && s >= 0.0 => s / (f as f64),
+            _ => highpass_sky_sigma(b),
+        })
+        .collect();
     let mut sky_sigmas: Vec<f64> = raw_sky_sigmas.iter().zip(&eff_scales).map(|(&s, &sc)| s * sc).collect();
 
     // Fast path for classic 3-band Lupton when no advanced/chromatic options are enabled.
     let simple_mode = identity_3band
         && nb == 3
+        && bit_depth == 8
         && adv.hue_range.is_none()
         && bands_in.iter().all(|b| b.hue_deg.is_none())
         && !adv.auto_sky
@@ -1171,13 +1341,21 @@ pub fn render_multiband_rgb(
     let inv_q = 1.0 / q;
 
     if simple_mode {
-        let mut wb_applied = adv.white_balance.is_some();
-        if let Some(ref wb) = adv.white_balance {
+        let mut wb_applied = adv.white_balance.is_some() && !matches!(adv.white_balance, Some(WhiteBalance::None));
+        if let Some(ref wb) = adv.white_balance
+            && !matches!(wb, WhiteBalance::None)
+        {
             let mut meds = [0.0f64; 3];
             match *wb {
+                WhiteBalance::None => unreachable!(),
+                WhiteBalance::Color { ref mags } => {
+                    for ch in 0..3 {
+                        meds[ch] = 10f64.powf(-0.4 * mags[ch]);
+                    }
+                }
                 WhiteBalance::Region { x, y, radius, .. } => {
-                    let cx = x / f as f64;
-                    let cy = y / f as f64;
+                    let cx = (x - crop_x0) / f as f64;
+                    let cy = (y - crop_y0) / f as f64;
                     let r2 = (radius / f as f64).max(1.0).powi(2);
                     let x0 = (cx - r2.sqrt()).floor().max(0.0) as usize;
                     let x1 = ((cx + r2.sqrt()).ceil() as usize + 1).min(dw);
@@ -1248,6 +1426,7 @@ pub fn render_multiband_rgb(
             height: dh,
             block_factor: f,
             num_bands: 3,
+            bit_depth: 8,
             band_rgb_weights: cols,
             effective_scales: eff_scales,
             sky_levels,
@@ -1413,12 +1592,19 @@ pub fn render_multiband_rgb(
 
     // White balancing measured on (optionally PSF-matched) raw sky-subtracted bands,
     // multiplying into caller-supplied `eff_scales` so artistic tints in `scales` are preserved.
-    let mut wb_applied = adv.white_balance.is_some();
-    if let Some(ref wb) = adv.white_balance {
+    let mut wb_applied = adv.white_balance.is_some() && !matches!(adv.white_balance, Some(WhiteBalance::None));
+    if let Some(ref wb) = adv.white_balance
+        && !matches!(wb, WhiteBalance::None)
+    {
         let ratios: Option<Vec<f64>> = match *wb {
+            WhiteBalance::None => unreachable!(),
+            WhiteBalance::Color { ref mags } => {
+                let rats: Vec<f64> = mags.iter().map(|&m| 10f64.powf(-0.4 * m)).collect();
+                if rats.iter().all(|&r| r > 0.0 && r.is_finite()) { Some(rats) } else { None }
+            }
             WhiteBalance::Region { x, y, radius, median_size } => {
-                let cx = x / f as f64;
-                let cy = y / f as f64;
+                let cx = (x - crop_x0) / f as f64;
+                let cy = (y - crop_y0) / f as f64;
                 let r = (radius / f as f64).max(1.0);
                 let r2 = r * r;
                 let x0 = (cx - r).floor().max(0.0) as usize;
@@ -1754,56 +1940,118 @@ pub fn render_multiband_rgb(
     let use_oklab = (sat - 1.0).abs() > 1e-9;
 
     let mut rgb = vec![0u8; npix * 3];
-    rgb.par_chunks_mut(dw * 3).enumerate().for_each(|(row, out_row)| {
-        let y = if origin == Origin::Lower { dh - 1 - row } else { row };
-        let off = y * dw;
-        for x in 0..dw {
-            let idx = off + x;
-            let o = x * 3;
-            if !valid[idx] {
-                out_row[o] = 0;
-                out_row[o + 1] = 0;
-                out_row[o + 2] = 0;
-                continue;
-            }
-            let xv = (lw.data[idx] - black_offset).max(0.0);
-            let mut lum = if xv > 0.0 { (xv * q_over_s).asinh() * inv_q } else { 0.0 };
-            if let Some(knee) = rolloff
-                && lum > knee
-            {
-                let span = (1.0 - knee).max(1e-6);
-                lum = knee + span * ((lum - knee) / span).tanh();
-            }
-            lum = lum.clamp(0.0, 1.0);
-            if let Some(ig) = inv_gamma {
-                lum = lum.powf(ig);
-            }
+    let mut rgb16: Vec<u8> = if bit_depth == 16 { vec![0u8; npix * 6] } else { Vec::new() };
+    if bit_depth == 16 {
+        rgb.par_chunks_mut(dw * 3)
+            .zip(rgb16.par_chunks_mut(dw * 6))
+            .enumerate()
+            .for_each(|(row, (out_row, out16_row))| {
+                let y = if origin == Origin::Lower { dh - 1 - row } else { row };
+                let off = y * dw;
+                for x in 0..dw {
+                    let idx = off + x;
+                    let o = x * 3;
+                    let o16 = x * 6;
+                    if !valid[idx] {
+                        out_row[o..o + 3].fill(0);
+                        out16_row[o16..o16 + 6].fill(0);
+                        continue;
+                    }
+                    let xv = (lw.data[idx] - black_offset).max(0.0);
+                    let mut lum = if xv > 0.0 { (xv * q_over_s).asinh() * inv_q } else { 0.0 };
+                    if let Some(knee) = rolloff
+                        && lum > knee
+                    {
+                        let span = (1.0 - knee).max(1e-6);
+                        lum = knee + span * ((lum - knee) / span).tanh();
+                    }
+                    lum = lum.clamp(0.0, 1.0);
+                    if let Some(ig) = inv_gamma {
+                        lum = lum.powf(ig);
+                    }
+                    let mut wt = 1.0;
+                    if let Some(sh) = shad {
+                        let t = (lum / sh).clamp(0.0, 1.0);
+                        wt *= t * t;
+                    }
+                    if let Some(dt) = desat {
+                        let cd = ((lum - dt) / (1.0 - dt).max(1e-6)).clamp(0.0, 1.0).powf(1.3);
+                        wt *= 1.0 - 0.9 * cd;
+                    }
+                    let c0 = 1.0 + (chroma[0][idx] - 1.0) * wt;
+                    let c1 = 1.0 + (chroma[1][idx] - 1.0) * wt;
+                    let c2 = 1.0 + (chroma[2][idx] - 1.0) * wt;
+                    let p0 = (lum * c0).max(0.0);
+                    let p1 = (lum * c1).max(0.0);
+                    let p2 = (lum * c2).max(0.0);
+                    let inv_m = 1.0 / p0.max(p1).max(p2).max(1.0);
+                    let mut disp = [(p0 * inv_m).clamp(0.0, 1.0), (p1 * inv_m).clamp(0.0, 1.0), (p2 * inv_m).clamp(0.0, 1.0)];
+                    if use_oklab {
+                        disp = apply_oklab_saturation(disp, sat);
+                    }
+                    out_row[o] = (disp[0] * 255.0).round() as u8;
+                    out_row[o + 1] = (disp[1] * 255.0).round() as u8;
+                    out_row[o + 2] = (disp[2] * 255.0).round() as u8;
+                    for ch in 0..3 {
+                        let v16 = (disp[ch] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                        let be = v16.to_be_bytes();
+                        out16_row[o16 + ch * 2] = be[0];
+                        out16_row[o16 + ch * 2 + 1] = be[1];
+                    }
+                }
+            });
+    } else {
+        rgb.par_chunks_mut(dw * 3).enumerate().for_each(|(row, out_row)| {
+            let y = if origin == Origin::Lower { dh - 1 - row } else { row };
+            let off = y * dw;
+            for x in 0..dw {
+                let idx = off + x;
+                let o = x * 3;
+                if !valid[idx] {
+                    out_row[o] = 0;
+                    out_row[o + 1] = 0;
+                    out_row[o + 2] = 0;
+                    continue;
+                }
+                let xv = (lw.data[idx] - black_offset).max(0.0);
+                let mut lum = if xv > 0.0 { (xv * q_over_s).asinh() * inv_q } else { 0.0 };
+                if let Some(knee) = rolloff
+                    && lum > knee
+                {
+                    let span = (1.0 - knee).max(1e-6);
+                    lum = knee + span * ((lum - knee) / span).tanh();
+                }
+                lum = lum.clamp(0.0, 1.0);
+                if let Some(ig) = inv_gamma {
+                    lum = lum.powf(ig);
+                }
 
-            let mut wt = 1.0;
-            if let Some(sh) = shad {
-                let t = (lum / sh).clamp(0.0, 1.0);
-                wt *= t * t;
+                let mut wt = 1.0;
+                if let Some(sh) = shad {
+                    let t = (lum / sh).clamp(0.0, 1.0);
+                    wt *= t * t;
+                }
+                if let Some(dt) = desat {
+                    let cd = ((lum - dt) / (1.0 - dt).max(1e-6)).clamp(0.0, 1.0).powf(1.3);
+                    wt *= 1.0 - 0.9 * cd;
+                }
+                let c0 = 1.0 + (chroma[0][idx] - 1.0) * wt;
+                let c1 = 1.0 + (chroma[1][idx] - 1.0) * wt;
+                let c2 = 1.0 + (chroma[2][idx] - 1.0) * wt;
+                let p0 = (lum * c0).max(0.0);
+                let p1 = (lum * c1).max(0.0);
+                let p2 = (lum * c2).max(0.0);
+                let inv_m = 1.0 / p0.max(p1).max(p2).max(1.0);
+                let mut disp = [(p0 * inv_m).clamp(0.0, 1.0), (p1 * inv_m).clamp(0.0, 1.0), (p2 * inv_m).clamp(0.0, 1.0)];
+                if use_oklab {
+                    disp = apply_oklab_saturation(disp, sat);
+                }
+                out_row[o] = (disp[0] * 255.0).round() as u8;
+                out_row[o + 1] = (disp[1] * 255.0).round() as u8;
+                out_row[o + 2] = (disp[2] * 255.0).round() as u8;
             }
-            if let Some(dt) = desat {
-                let cd = ((lum - dt) / (1.0 - dt).max(1e-6)).clamp(0.0, 1.0).powf(1.3);
-                wt *= 1.0 - 0.9 * cd;
-            }
-            let c0 = 1.0 + (chroma[0][idx] - 1.0) * wt;
-            let c1 = 1.0 + (chroma[1][idx] - 1.0) * wt;
-            let c2 = 1.0 + (chroma[2][idx] - 1.0) * wt;
-            let p0 = (lum * c0).max(0.0);
-            let p1 = (lum * c1).max(0.0);
-            let p2 = (lum * c2).max(0.0);
-            let inv_m = 1.0 / p0.max(p1).max(p2).max(1.0);
-            let mut disp = [(p0 * inv_m).clamp(0.0, 1.0), (p1 * inv_m).clamp(0.0, 1.0), (p2 * inv_m).clamp(0.0, 1.0)];
-            if use_oklab {
-                disp = apply_oklab_saturation(disp, sat);
-            }
-            out_row[o] = (disp[0] * 255.0).round() as u8;
-            out_row[o + 1] = (disp[1] * 255.0).round() as u8;
-            out_row[o + 2] = (disp[2] * 255.0).round() as u8;
-        }
-    });
+        });
+    }
 
     let (luma_percentiles, black_fraction, zero_fraction, saturated_fraction, display_sky_rms_dn) = rgb_luma_stats(&rgb, dw, dh);
     let diag = RgbDiagnostics {
@@ -1811,6 +2059,7 @@ pub fn render_multiband_rgb(
         height: dh,
         block_factor: f,
         num_bands: nb,
+        bit_depth,
         band_rgb_weights: cols,
         effective_scales: eff_scales,
         sky_levels,
@@ -1827,7 +2076,8 @@ pub fn render_multiband_rgb(
         saturated_fraction,
         display_sky_rms_dn,
     };
-    Ok((encode_png(dw, dh, &rgb)?, diag))
+    let png = if bit_depth == 16 { encode_png_16(dw, dh, &rgb16)? } else { encode_png(dw, dh, &rgb)? };
+    Ok((png, diag))
 }
 
 /// Calibrate a scale-invariant Lupton asinh `stretch` from sky noise and signal percentiles
@@ -1905,8 +2155,9 @@ fn rgb_luma_stats(rgb: &[u8], width: usize, height: usize) -> ([f64; 4], f64, f6
     let zero = zero_count as f64 / n as f64;
     let sat = (hist[253] + hist[254] + hist[255]) as f64 / n as f64;
 
-    // 2D 5-point Laplacian sky noise RMS (immune to smooth galaxy gradients) on darkest 40% interior pixels.
-    let p40_dn = pct_dn(40.0) as f64 + 0.5;
+    // 2D 5-point Laplacian MAD sky noise RMS in display DN (0..255) over the darkest 40%
+    // of spatial tiles: tile-level selection avoids the single-pixel center-conditioning bias
+    // (~25–33% underestimation), and MAD rejects galaxy edges when empty sky is clipped flat.
     let mut display_sky_rms_dn = 0.0f64;
     if width >= 3 && height >= 3 && rgb.len() == width * height * 3 {
         let mean_luma = |idx: usize| -> f64 {
@@ -1914,23 +2165,68 @@ fn rgb_luma_stats(rgb: &[u8], width: usize, height: usize) -> ([f64; 4], f64, f6
             (rgb[o] as f64 + rgb[o + 1] as f64 + rgb[o + 2] as f64) * (1.0 / 3.0)
         };
         let inv_sqrt20 = 1.0 / 20.0f64.sqrt();
-        let (mut sum, mut sum2, mut cnt) = (0.0f64, 0.0f64, 0u64);
-        for y in 1..height - 1 {
-            let row = y * width;
-            for x in 1..width - 1 {
-                let c = row + x;
-                let lc = mean_luma(c);
-                if lc <= p40_dn {
-                    let lap = (mean_luma(c - width) + mean_luma(c + width) + mean_luma(c - 1) + mean_luma(c + 1) - 4.0 * lc) * inv_sqrt20;
-                    sum += lap;
-                    sum2 += lap * lap;
-                    cnt += 1;
+        let b = 16usize.min(width / 2).min(height / 2);
+        let (bx, by) = if b >= 3 { (width / b, height / b) } else { (0, 0) };
+        let mut laps = Vec::new();
+        if bx >= 2 && by >= 2 {
+            let mut tiles: Vec<(f64, usize, usize)> = Vec::with_capacity(bx * by);
+            for ty in 0..by {
+                let y0 = ty * b;
+                let y1 = (y0 + b).min(height);
+                for tx in 0..bx {
+                    let x0 = tx * b;
+                    let x1 = (x0 + b).min(width);
+                    let mut s = 0.0;
+                    let mut cnt = 0usize;
+                    for yy in y0..y1 {
+                        let row = yy * width;
+                        for xx in x0..x1 {
+                            s += mean_luma(row + xx);
+                            cnt += 1;
+                        }
+                    }
+                    tiles.push((s / cnt.max(1) as f64, tx, ty));
+                }
+            }
+            let keep = ((tiles.len() as f64 * 0.40).ceil() as usize).clamp(1, tiles.len());
+            tiles.select_nth_unstable_by(keep - 1, |a, b| a.0.total_cmp(&b.0));
+            let est_pix = keep * b * b;
+            let stride = (est_pix / 500_000).max(1);
+            laps.reserve(est_pix.min(500_000));
+            let mut counter = 0usize;
+            for &(_, tx, ty) in &tiles[..keep] {
+                let y0 = (ty * b).max(1);
+                let y1 = ((ty + 1) * b).min(height - 1);
+                let x0 = (tx * b).max(1);
+                let x1 = ((tx + 1) * b).min(width - 1);
+                for y in y0..y1 {
+                    let row = y * width;
+                    for x in x0..x1 {
+                        counter += 1;
+                        if !counter.is_multiple_of(stride) {
+                            continue;
+                        }
+                        let c = row + x;
+                        let lc = mean_luma(c);
+                        let lap = (mean_luma(c - width) + mean_luma(c + width) + mean_luma(c - 1) + mean_luma(c + 1) - 4.0 * lc) * inv_sqrt20;
+                        laps.push(lap.abs());
+                    }
                 }
             }
         }
-        if cnt > 1 {
-            let mean = sum / cnt as f64;
-            display_sky_rms_dn = (sum2 / cnt as f64 - mean * mean).max(0.0).sqrt();
+        if laps.is_empty() {
+            for y in 1..height - 1 {
+                let row = y * width;
+                for x in 1..width - 1 {
+                    let c = row + x;
+                    let lc = mean_luma(c);
+                    let lap = (mean_luma(c - width) + mean_luma(c + width) + mean_luma(c - 1) + mean_luma(c + 1) - 4.0 * lc) * inv_sqrt20;
+                    laps.push(lap.abs());
+                }
+            }
+        }
+        if !laps.is_empty() {
+            display_sky_rms_dn = 1.4826 * select_percentile(&mut laps, 50.0);
         }
     }
     ([pct(50.0), pct(90.0), pct(99.0), pct(99.9)], black, zero, sat, display_sky_rms_dn)
@@ -2066,7 +2362,7 @@ mod tests {
         let filters = ["F062", "F087", "F106", "F129", "F158", "F184"];
         let bands: Vec<BandInput<'_>> = filters
             .iter()
-            .map(|f| BandInput { image: &dummy, scale: 1.0, wavelength_um: filter_wavelength_um(f), hue_deg: None })
+            .map(|f| BandInput { image: &dummy, scale: 1.0, wavelength_um: filter_wavelength_um(f), hue_deg: None, known_sky_sigma: None })
             .collect();
         let wts = compute_chromatic_weights(&bands, Some([240.0, 15.0]), false).unwrap();
         assert_eq!(wts.len(), 6);
@@ -2134,10 +2430,10 @@ mod tests {
         let b2 = mk_band(20.0, 1.6, 1.8, 1.5);
         let b3 = mk_band(25.0, 2.0, 2.0, 2.2);
         let bands = [
-            BandInput { image: &b0, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None },
-            BandInput { image: &b1, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None },
-            BandInput { image: &b2, scale: 1.0, wavelength_um: filter_wavelength_um("F158"), hue_deg: None },
-            BandInput { image: &b3, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None },
+            BandInput { image: &b0, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b1, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b2, scale: 1.0, wavelength_um: filter_wavelength_um("F158"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b3, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None, known_sky_sigma: None },
         ];
         let adv = RgbAdvancedOptions {
             hue_range: Some([240.0, 15.0]),
@@ -2156,6 +2452,7 @@ mod tests {
             neutral_shadows: Some(0.12),
             desaturate_cores: Some(0.88),
             tame_halos: Some(HaloTaming { threshold: 10.0, radius: 18.0, strength: 0.85 }),
+            ..Default::default()
         };
         let (png, diag) = render_multiband_rgb(&bands, false, 10.0, 12.0, 0.0, Origin::Lower, 256, &adv).unwrap();
         assert_eq!(&png[1..4], b"PNG");
@@ -2176,9 +2473,9 @@ mod tests {
 
         // Also test median-filtered Region white balance + artistic scale tint preservation.
         let tinted_bands = [
-            BandInput { image: &b0, scale: 0.90, wavelength_um: filter_wavelength_um("F062"), hue_deg: None },
-            BandInput { image: &b1, scale: 1.00, wavelength_um: filter_wavelength_um("F106"), hue_deg: None },
-            BandInput { image: &b2, scale: 1.10, wavelength_um: filter_wavelength_um("F158"), hue_deg: None },
+            BandInput { image: &b0, scale: 0.90, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b1, scale: 1.00, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b2, scale: 1.10, wavelength_um: filter_wavelength_um("F158"), hue_deg: None, known_sky_sigma: None },
         ];
         let adv_reg = RgbAdvancedOptions {
             auto_sky: true,
@@ -2214,14 +2511,14 @@ mod tests {
             ..Default::default()
         };
         let bands_lo = [
-            BandInput { image: &b0_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None },
-            BandInput { image: &b1_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None },
-            BandInput { image: &b2_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None },
+            BandInput { image: &b0_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b1_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b2_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None, known_sky_sigma: None },
         ];
         let bands_hi = [
-            BandInput { image: &b0_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None },
-            BandInput { image: &b1_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None },
-            BandInput { image: &b2_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None },
+            BandInput { image: &b0_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b1_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b2_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None, known_sky_sigma: None },
         ];
         let (png_lo, d_lo) = render_multiband_rgb(&bands_lo, false, 10.0, 5.0, 0.0, Origin::Lower, 256, &adv_auto).unwrap();
         let (png_hi, d_hi) = render_multiband_rgb(&bands_hi, false, 10.0, 5.0, 0.0, Origin::Lower, 256, &adv_auto).unwrap();
@@ -2262,9 +2559,9 @@ mod tests {
             }
         }
         let sparse_bands = [
-            BandInput { image: &s_b, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_g"), hue_deg: None },
-            BandInput { image: &s_g, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_r"), hue_deg: None },
-            BandInput { image: &s_r, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_i"), hue_deg: None },
+            BandInput { image: &s_b, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_g"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &s_g, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_r"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &s_r, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_i"), hue_deg: None, known_sky_sigma: None },
         ];
         let adv_sparse = RgbAdvancedOptions {
             auto_sky: true,
@@ -2301,5 +2598,104 @@ mod tests {
             ..Default::default()
         };
         assert!(render_multiband_rgb(&bands, false, 8.0, 5.0, 0.0, Origin::Lower, 256, &bad_med).is_err());
+    }
+
+    #[test]
+    fn halo_immune_sky_sigma_unbiased_display_rms_color_wb_crop_and_16bit() {
+        let (w, h) = (160, 160);
+        let true_sigma = 0.05;
+        let mut st = artpop_core::rng::Seed(99).stream("halo_noise", &[]);
+        // Gaussian sky noise + huge smooth elliptical galaxy halo spanning the whole frame!
+        let mk_halo = |amp: f64, st: &mut artpop_core::rng::Stream| -> Image {
+            let mut img = Image::zeros(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x as f64 - 80.0).hypot(y as f64 - 80.0) / 55.0).max(0.05);
+                    let halo = amp * (-2.0 * r).exp();
+                    let noise = st.normal() * true_sigma;
+                    img.data[y * w + x] = halo + noise;
+                }
+            }
+            img
+        };
+        let b = mk_halo(4.0, &mut st);
+        let g = mk_halo(7.0, &mut st);
+        let r = mk_halo(10.0, &mut st);
+
+        // Old clipped_sky_sigma gets inflated ~4x+ by the broad halo; highpass_sky_sigma stays within 10%!
+        let old_sig = clipped_sky_sigma(&r.data).1;
+        let hp_sig = highpass_sky_sigma(&r);
+        assert!(old_sig > 3.0 * true_sigma, "expected broad halo to inflate clipped_sky_sigma: {old_sig}");
+        assert!((hp_sig - true_sigma).abs() / true_sigma < 0.10, "hp_sig={hp_sig} true={true_sigma}");
+
+        // Exact known_sky_sigma scales cleanly with block_factor = 2.
+        let bands = [
+            BandInput { image: &b, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_g"), hue_deg: None, known_sky_sigma: Some(true_sigma) },
+            BandInput { image: &g, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_r"), hue_deg: None, known_sky_sigma: Some(true_sigma) },
+            BandInput { image: &r, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_i"), hue_deg: None, known_sky_sigma: Some(true_sigma) },
+        ];
+        let adv_none = RgbAdvancedOptions {
+            white_balance: Some(WhiteBalance::None),
+            auto_sky: false,
+            auto_stretch: false,
+            ..Default::default()
+        };
+        let (_, d_none) = render_multiband_rgb(&bands, false, 8.0, 2.0, 0.0, Origin::Lower, 80, &adv_none).unwrap();
+        assert!(!d_none.white_balance_applied);
+        assert_eq!(d_none.block_factor, 2);
+        assert_eq!(d_none.effective_scales, vec![1.0, 1.0, 1.0]);
+        assert!((d_none.sky_sigmas[0] - true_sigma / 2.0).abs() < 1e-12);
+
+        // Physical Color white balance: mags [0.95, 0.35, 0.0] scales g/i by 10^(0.4 * 0.95).
+        let adv_color = RgbAdvancedOptions {
+            white_balance: Some(WhiteBalance::Color { mags: vec![0.95, 0.35, 0.0] }),
+            auto_sky: false,
+            auto_stretch: false,
+            ..Default::default()
+        };
+        let (_, d_col) = render_multiband_rgb(&bands, false, 8.0, 2.0, 0.0, Origin::Lower, 160, &adv_color).unwrap();
+        assert!(d_col.white_balance_applied);
+        let ratio_gi = d_col.effective_scales[0] / d_col.effective_scales[2];
+        let expected_gi = 10f64.powf(0.4 * 0.95);
+        assert!((ratio_gi - expected_gi).abs() < 1e-12, "ratio_gi={ratio_gi} expected={expected_gi}");
+
+        // Crop + 16-bit PNG output.
+        let adv_crop16 = RgbAdvancedOptions {
+            white_balance: Some(WhiteBalance::None),
+            crop: Some(CropRegion { x0: 40, y0: 50, width: 64, height: 48 }),
+            bit_depth: Some(16),
+            ..Default::default()
+        };
+        let (png16, d16) = render_multiband_rgb(&bands, false, 8.0, 2.0, 0.0, Origin::Lower, 1024, &adv_crop16).unwrap();
+        assert_eq!((d16.width, d16.height, d16.bit_depth), (64, 48, 16));
+        assert_eq!(&png16[1..4], b"PNG");
+        // PNG IHDR chunk starts at byte 8 (4 len + 4 "IHDR" + 4 w + 4 h + 1 bit_depth -> byte 24).
+        assert_eq!(png16[24], 16, "expected 16-bit PNG header");
+
+        // Unbiased display_sky_rms_dn: pure Gaussian noise with sigma = 3.0 DN -> recovered within 6%!
+        let (gw, gh) = (256, 256);
+        let mut rgb_test = vec![0u8; gw * gh * 3];
+        let mut st2 = artpop_core::rng::Seed(123).stream("dn_rms", &[]);
+        for px in rgb_test.as_chunks_mut::<3>().0 {
+            let v = (30.0 + st2.normal() * 3.0).round().clamp(0.0, 255.0) as u8;
+            px[0] = v;
+            px[1] = v;
+            px[2] = v;
+        }
+        let (_, _, _, _, rms) = rgb_luma_stats(&rgb_test, gw, gh);
+        assert!((rms - 3.0).abs() < 0.20, "display_sky_rms_dn={rms}, expected ~3.0");
+
+        // Clipped flat sky (0 DN) with a bright patch -> display_sky_rms_dn == 0 (not inflated by patch edges!).
+        let mut rgb_clip = vec![0u8; gw * gh * 3];
+        for y in 96..160 {
+            for x in 96..160 {
+                let o = (y * gw + x) * 3;
+                rgb_clip[o] = 200;
+                rgb_clip[o + 1] = 200;
+                rgb_clip[o + 2] = 200;
+            }
+        }
+        let (_, _, _, _, rms_clip) = rgb_luma_stats(&rgb_clip, gw, gh);
+        assert_eq!(rms_clip, 0.0, "flat clipped sky should report 0.0 DN, got {rms_clip}");
     }
 }

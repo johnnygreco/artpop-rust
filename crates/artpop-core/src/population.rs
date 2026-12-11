@@ -37,6 +37,19 @@ pub enum Normalization {
     CurrentMass { value: f64 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplingMode {
+    /// ArtPop 0.1.2 parity: draw all live stars with `initial_mass >= mass_limit`
+    /// and transfer evolved faint stars (e.g. post-AGB/WD tracks) to unresolved light.
+    #[default]
+    #[serde(rename = "artpop_012")]
+    ArtPop012,
+    /// Sample strictly from the initial-mass intervals whose stars are brighter than `mag_limit`
+    /// (zero wasted draws on faint post-AGB/WD tracks; integrates all faint tracks analytically).
+    BrightIntervals,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SamplingRegime {
@@ -164,18 +177,342 @@ pub struct BuildSpec<'a> {
     pub distance_pc: f64,
     pub extinction: Vec<f64>,
     pub mag_limit: Option<MagLimit>,
+    /// Sample individual stars (`true`, default) or build a purely unresolved smooth population (`false`).
+    pub resolved: bool,
     pub add_remnants: bool,
     pub remnant_model: RemnantModel,
     pub mass_tolerance: f64,
     pub algorithm: SamplingAlgorithm,
     pub num_edges: usize,
     pub stopping: StoppingPolicy,
+    pub mode: SamplingMode,
     pub max_stars: u64,
     pub label: String,
 }
 
 pub fn distance_modulus(distance_pc: f64) -> f64 {
     5.0 * distance_pc.log10() - 5.0
+}
+
+/// Convert a target integrated apparent magnitude `target_mag` in `band` into the
+/// equivalent current stellar mass (Msun, including remnants if `add_remnants`).
+#[allow(clippy::too_many_arguments)]
+pub fn total_mag_to_current_mass(
+    iso: &Isochrone,
+    imf: &Imf,
+    band: &str,
+    target_mag: f64,
+    frame: CutoffFrame,
+    distance_pc: f64,
+    extinction: &[f64],
+    add_remnants: bool,
+    remnant_model: &RemnantModel,
+) -> Result<f64> {
+    crate::error::require_positive(distance_pc, "/distance", "Distance")?;
+    if !target_mag.is_finite() {
+        return Err(Error::nonfinite("/normalization/value", "Target total magnitude must be finite."));
+    }
+    let b = iso.filter_index(band).map_err(|e| e.at("/normalization/band"))?;
+    let shift = distance_modulus(distance_pc) + if frame == CutoffFrame::Observed { extinction[b] } else { 0.0 };
+    let abs_target = target_mag - shift;
+    let m_ssp_mass = iso.ssp_mag(band, imf, Moment::Mass)?;
+    let (iso_lo, iso_hi) = (iso.m_min(), iso.m_max());
+    let remnants_factor = if add_remnants {
+        let without = iso.ssp_surviving_mass(imf, None, None, None)?.total;
+        let with = iso.ssp_surviving_mass(imf, None, None, Some(remnant_model))?.total;
+        without / with
+    } else {
+        1.0
+    };
+    let mass_loss = iso.ssp_surviving_mass(imf, Some(iso_lo), Some(iso_hi), None)?.total;
+    let live_initial = 10f64.powf(0.4 * (m_ssp_mass - abs_target));
+    let current_mass = live_initial * mass_loss / remnants_factor;
+    if !(current_mass > 0.0 && current_mass.is_finite()) {
+        return Err(Error::domain("/normalization/value", "Target total magnitude corresponds to a non-finite or non-positive stellar mass."));
+    }
+    Ok(current_mass)
+}
+
+/// Disjoint initial-mass intervals `[(a_0, b_0), ...]` where the linearly interpolated
+/// isochrone magnitude in `limit.band` is `<= limit.magnitude - shift`.
+pub fn bright_mass_intervals(iso: &Isochrone, limit: &MagLimit, distance_pc: f64, extinction: &[f64]) -> Result<Vec<(f64, f64)>> {
+    let b = iso.filter_index(&limit.band).map_err(|e| e.at("/mag_limit/band"))?;
+    let shift = distance_modulus(distance_pc) + if limit.frame == CutoffFrame::Observed { extinction[b] } else { 0.0 };
+    let cutoff = limit.magnitude - shift;
+    let mags = &iso.mags[b];
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    for i in 0..iso.len().saturating_sub(1) {
+        let m0 = iso.initial_mass[i];
+        let m1 = iso.initial_mass[i + 1];
+        if !(m1 > m0) {
+            continue;
+        }
+        let y0 = mags[i];
+        let y1 = mags[i + 1];
+        let b0 = y0 <= cutoff;
+        let b1 = y1 <= cutoff;
+        let seg = if b0 && b1 {
+            Some((m0, m1))
+        } else if b0 != b1 {
+            let t = ((cutoff - y0) / (y1 - y0)).clamp(0.0, 1.0);
+            let mx = m0 + t * (m1 - m0);
+            if b0 && mx > m0 {
+                Some((m0, mx))
+            } else if b1 && m1 > mx {
+                Some((mx, m1))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((a, b_hi)) = seg {
+            if let Some(last) = intervals.last_mut()
+                && (last.1 - a).abs() <= 1e-14 * a.abs().max(1.0)
+            {
+                last.1 = b_hi;
+            } else {
+                intervals.push((a, b_hi));
+            }
+        }
+    }
+    Ok(intervals)
+}
+
+/// Per-row number-normalized IMF weights strictly OUTSIDE the bright mass intervals `bright`
+/// (sums to `1 - frac_num_brighter`; covers both faint MS and faint post-AGB/WD tracks).
+fn faint_imf_weights(iso: &Isochrone, imf: &Imf, bright: &[(f64, f64)]) -> Vec<f64> {
+    let (lo, hi) = (iso.m_min(), iso.m_max());
+    let norm = imf.number(lo, hi);
+    let mini = &iso.initial_mass;
+    let n = mini.len();
+    let mut w = Vec::with_capacity(n);
+    for i in 0..n {
+        let m1 = if i == 0 { lo } else { mini[i] - 0.5 * (mini[i] - mini[i - 1]) };
+        let m2 = if i == n - 1 { mini[i] } else { mini[i] + 0.5 * (mini[i + 1] - mini[i]) };
+        let cell_n = imf.number(m1, m2);
+        let mut bright_n = 0.0;
+        for &(a, b) in bright {
+            let oa = m1.max(a);
+            let ob = m2.min(b);
+            if ob > oa {
+                bright_n += imf.number(oa, ob);
+            }
+        }
+        w.push(((cell_n - bright_n).max(0.0)) / norm);
+    }
+    w
+}
+
+/// IMF mass sampler supporting either one contiguous interval `[m_min, m_max]`
+/// or a union of disjoint bright initial-mass intervals.
+#[derive(Clone)]
+pub enum MassSampler {
+    Single(imf::Sampler),
+    Multi {
+        cum: Vec<f64>,
+        samplers: Vec<imf::Sampler>,
+    },
+}
+
+impl MassSampler {
+    pub fn single(imf: &Imf, m_min: f64, m_max: f64, algorithm: SamplingAlgorithm, num_edges: usize) -> Result<Self> {
+        Ok(MassSampler::Single(imf::Sampler::new(imf, m_min, m_max, algorithm, num_edges)?))
+    }
+
+    pub fn multi(imf: &Imf, intervals: &[(f64, f64)], algorithm: SamplingAlgorithm, num_edges: usize) -> Result<Self> {
+        if intervals.len() == 1 {
+            return Self::single(imf, intervals[0].0, intervals[0].1, algorithm, num_edges);
+        }
+        let weights: Vec<f64> = intervals.iter().map(|&(a, b)| imf.number(a, b)).collect();
+        let total: f64 = weights.iter().sum();
+        if !(total > 0.0 && total.is_finite()) {
+            return Err(Error::new(ErrorCode::NumericalConvergence, "Bright mass intervals have zero IMF weight."));
+        }
+        let mut cum = Vec::with_capacity(intervals.len());
+        let mut acc = 0.0;
+        let mut samplers = Vec::with_capacity(intervals.len());
+        for (&(a, b), &w) in intervals.iter().zip(&weights) {
+            acc += w / total;
+            cum.push(acc);
+            samplers.push(imf::Sampler::new(imf, a, b, algorithm, num_edges)?);
+        }
+        if let Some(last) = cum.last_mut() {
+            *last = 1.0;
+        }
+        Ok(MassSampler::Multi { cum, samplers })
+    }
+
+    #[inline]
+    pub fn quantile(&self, u: f64) -> f64 {
+        match self {
+            MassSampler::Single(s) => s.quantile(u),
+            MassSampler::Multi { cum, samplers } => {
+                let mut prev = 0.0;
+                for (i, &c) in cum.iter().enumerate() {
+                    if u < c || i + 1 == cum.len() {
+                        let span = (c - prev).max(1e-30);
+                        let u_loc = ((u - prev) / span).clamp(0.0, 1.0 - f64::EPSILON);
+                        return samplers[i].quantile(u_loc);
+                    }
+                    prev = c;
+                }
+                samplers.last().unwrap().quantile(1.0 - f64::EPSILON)
+            }
+        }
+    }
+
+    pub fn sample_block(&self, seed: Seed, stage: &str, keys: &[&str], block_idx: usize, out: &mut [f64]) {
+        match self {
+            MassSampler::Single(s) => s.sample_block(seed, stage, keys, block_idx, out),
+            MassSampler::Multi { .. } => {
+                let block = format!("block{block_idx}");
+                let mut all: Vec<&str> = Vec::with_capacity(keys.len() + 1);
+                all.extend_from_slice(keys);
+                all.push(&block);
+                let mut st = seed.stream(stage, &all);
+                for v in out.iter_mut() {
+                    *v = self.quantile(st.uniform());
+                }
+            }
+        }
+    }
+
+    pub fn sample(&self, n: usize, seed: Seed, stage: &str, keys: &[&str]) -> Vec<f64> {
+        match self {
+            MassSampler::Single(s) => s.sample(n, seed, stage, keys),
+            MassSampler::Multi { .. } => {
+                let mut out = crate::mem::zeroed_f64(n);
+                crate::rng::par_blocks(seed, stage, keys, &mut out, |st, chunk| {
+                    for v in chunk.iter_mut() {
+                        *v = self.quantile(st.uniform());
+                    }
+                });
+                out
+            }
+        }
+    }
+}
+
+/// Pre-flight draw/keep estimate for a population build (used by `system.estimate`,
+/// `population.sample-fraction`, and actionable `RESOURCE_LIMIT` diagnostics).
+#[derive(Debug, Clone, Serialize)]
+pub struct PopulationEstimate {
+    pub regime: SamplingRegime,
+    pub mass_limit_msun: f64,
+    pub frac_num_sampled: f64,
+    pub frac_mass_sampled: f64,
+    pub frac_num_brighter_than_limit: f64,
+    pub expected_draws: u64,
+    pub expected_kept_stars: u64,
+    pub expected_unresolved_stars: u64,
+    pub bright_intervals_expected_draws: u64,
+    pub exceeds_max_stars: bool,
+    pub max_stars: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_population(
+    iso: &Isochrone,
+    imf: &Imf,
+    normalization: Normalization,
+    distance_pc: f64,
+    extinction: &[f64],
+    mag_limit: Option<&MagLimit>,
+    resolved: bool,
+    add_remnants: bool,
+    remnant_model: &RemnantModel,
+    mode: SamplingMode,
+    max_stars: u64,
+) -> Result<PopulationEstimate> {
+    let (iso_lo, iso_hi) = (iso.m_min(), iso.m_max());
+    let total_num_int = imf.number(iso_lo, iso_hi);
+    let total_mass_int = imf.mass(iso_lo, iso_hi);
+    let remnants_factor = if add_remnants {
+        let without = iso.ssp_surviving_mass(imf, None, None, None)?.total;
+        let with = iso.ssp_surviving_mass(imf, None, None, Some(remnant_model))?.total;
+        without / with
+    } else {
+        1.0
+    };
+    let total_stars_expected: f64 = match normalization {
+        Normalization::Count { value } => value as f64,
+        Normalization::CurrentMass { value } => {
+            let mass_loss = iso.ssp_surviving_mass(imf, Some(iso_lo), Some(iso_hi), None)?.total;
+            let live_initial = value * remnants_factor / mass_loss;
+            live_initial * total_num_int / total_mass_int
+        }
+    };
+    if !resolved {
+        return Ok(PopulationEstimate {
+            regime: SamplingRegime::Unresolved,
+            mass_limit_msun: iso_hi,
+            frac_num_sampled: 0.0,
+            frac_mass_sampled: 0.0,
+            frac_num_brighter_than_limit: 0.0,
+            expected_draws: 0,
+            expected_kept_stars: 0,
+            expected_unresolved_stars: total_stars_expected.round().min(u64::MAX as f64) as u64,
+            bright_intervals_expected_draws: 0,
+            exceeds_max_stars: false,
+            max_stars,
+        });
+    }
+    let frac = sample_fraction(iso, imf, mag_limit, distance_pc, extinction)?;
+    let (frac_bright_num, frac_bright_mass) = match mag_limit {
+        Some(lim) if frac.regime != SamplingRegime::Unresolved => {
+            let ivs = bright_mass_intervals(iso, lim, distance_pc, extinction)?;
+            let bn: f64 = ivs.iter().map(|&(a, b)| imf.number(a, b)).sum();
+            let bm: f64 = ivs.iter().map(|&(a, b)| imf.mass(a, b)).sum();
+            ((bn / total_num_int).clamp(0.0, 1.0), (bm / total_mass_int).clamp(0.0, 1.0))
+        }
+        Some(_) => (0.0, 0.0),
+        None => (1.0, 1.0),
+    };
+    let artpop_draws_f = match normalization {
+        Normalization::Count { value } => (value as f64 * frac.frac_num_sampled).floor(),
+        Normalization::CurrentMass { .. } => {
+            if frac.regime == SamplingRegime::Unresolved {
+                0.0
+            } else {
+                total_stars_expected * frac.frac_num_sampled
+            }
+        }
+    };
+    let bright_draws_f = match normalization {
+        Normalization::Count { value } => (value as f64 * frac_bright_num).floor(),
+        Normalization::CurrentMass { .. } => {
+            if frac.regime == SamplingRegime::Unresolved || frac_bright_num <= 0.0 {
+                0.0
+            } else {
+                total_stars_expected * frac_bright_num
+            }
+        }
+    };
+    let _ = frac_bright_mass;
+    let expected_draws = match mode {
+        SamplingMode::ArtPop012 => artpop_draws_f.round().min(u64::MAX as f64) as u64,
+        SamplingMode::BrightIntervals => bright_draws_f.round().min(u64::MAX as f64) as u64,
+    };
+    let expected_kept = bright_draws_f.round().min(u64::MAX as f64) as u64;
+    let expected_unres = (total_stars_expected - bright_draws_f).max(0.0).round().min(u64::MAX as f64) as u64;
+    let exceeds = match normalization {
+        Normalization::Count { value } => value > max_stars && mode == SamplingMode::ArtPop012 || expected_draws > max_stars,
+        Normalization::CurrentMass { .. } => expected_draws > max_stars,
+    };
+    Ok(PopulationEstimate {
+        regime: frac.regime,
+        mass_limit_msun: frac.mass_limit,
+        frac_num_sampled: frac.frac_num_sampled,
+        frac_mass_sampled: frac.frac_mass_sampled,
+        frac_num_brighter_than_limit: frac_bright_num,
+        expected_draws,
+        expected_kept_stars: expected_kept,
+        expected_unresolved_stars: expected_unres,
+        bright_intervals_expected_draws: bright_draws_f.round().min(u64::MAX as f64) as u64,
+        exceeds_max_stars: exceeds,
+        max_stars,
+    })
 }
 
 /// Fraction of stars (by number and by initial mass) brighter than the limit.
@@ -250,6 +587,127 @@ pub fn brighter_than_limit_stats(iso: &Isochrone, imf: &Imf, limit: &MagLimit, d
     Ok((brightest, faintest, (bright_n / total_n).clamp(0.0, 1.0)))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn mass_limit_resource_error(
+    spec: &BuildSpec,
+    drawn: u64,
+    target_mass: f64,
+    realized_mass: f64,
+    mean_mass: f64,
+    frac: &SampleFraction,
+) -> Error {
+    let expected_total_draws = (target_mass / mean_mass).ceil().min(u64::MAX as f64) as u64;
+    let est = estimate_population(
+        spec.isochrone,
+        &spec.imf,
+        spec.normalization,
+        spec.distance_pc,
+        &spec.extinction,
+        spec.mag_limit.as_ref(),
+        spec.resolved,
+        spec.add_remnants,
+        &spec.remnant_model,
+        spec.mode,
+        spec.max_stars,
+    )
+    .ok();
+    let expected_kept = est.as_ref().map_or(expected_total_draws, |e| e.expected_kept_stars);
+    let bright_draws = est.as_ref().map_or(expected_total_draws, |e| e.bright_intervals_expected_draws);
+    let wasted_faint_fraction = if expected_total_draws > 0 {
+        (1.0 - expected_kept as f64 / expected_total_draws as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut suggestions: Vec<String> = Vec::new();
+    if spec.mode == SamplingMode::ArtPop012 && wasted_faint_fraction > 0.15 {
+        suggestions.push(format!(
+            "Set sampling.mode = \"bright_intervals\" to skip ~{:.0}% faint post-AGB/WD draws (~{bright_draws} draws instead of ~{expected_total_draws}).",
+            wasted_faint_fraction * 100.0
+        ));
+    }
+    suggestions.push("Use a brighter mag_limit (fewer discrete stars, more smooth unresolved light) or set resolved = false for smooth-only light.".into());
+    if expected_total_draws > spec.max_stars {
+        let slices = expected_total_draws.div_ceil(spec.max_stars).max(2);
+        suggestions.push(format!(
+            "Or split the mass into ~{slices} independent sub-components and combine with population.compose / source.compose."
+        ));
+    }
+    let hint = suggestions.first().cloned().unwrap_or_default();
+    Error::new(
+        ErrorCode::ResourceLimit,
+        format!("Reaching the target mass would exceed the configured star limit ({}). {hint}", spec.max_stars),
+    )
+    .with_details(serde_json::json!({
+        "max_stars": spec.max_stars,
+        "drawn": drawn,
+        "target_mass": target_mass,
+        "realized_mass": realized_mass,
+        "expected_total_draws": expected_total_draws,
+        "expected_kept_stars": expected_kept,
+        "bright_intervals_expected_draws": bright_draws,
+        "wasted_faint_fraction": wasted_faint_fraction,
+        "frac_num_sampled": frac.frac_num_sampled,
+        "suggestions": suggestions,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_to_mass_sampler(
+    sampler: &MassSampler,
+    target: f64,
+    batch_size: u64,
+    policy: StoppingPolicy,
+    max_stars: u64,
+    seed: Seed,
+    stage: &str,
+    keys: &[&str],
+) -> Result<imf::BuildOutcome> {
+    if let MassSampler::Single(s) = sampler {
+        return imf::build_to_mass(s, target, batch_size, policy, max_stars, seed, stage, keys);
+    }
+    if !target.is_finite() || target < 0.0 {
+        return Err(Error::invalid("/target_mass", "Target mass must be finite and nonnegative."));
+    }
+    let batch = batch_size.max(1);
+    let mut masses: Vec<f64> = Vec::new();
+    let mut total = 0.0;
+    let mut draws = 0u64;
+    let mut batches = 0u64;
+    while total < target {
+        if draws + batch > max_stars {
+            return Err(Error::new(ErrorCode::ResourceLimit, "Reaching the target mass would exceed the configured star limit.")
+                .with_details(serde_json::json!({ "max_stars": max_stars, "drawn": draws, "target_mass": target, "realized_mass": total })));
+        }
+        batches += 1;
+        let start = masses.len();
+        let label = format!("batch{batches}");
+        let mut k: Vec<&str> = keys.to_vec();
+        k.push(&label);
+        let chunk = sampler.sample(batch as usize, seed, stage, &k);
+        masses.extend_from_slice(&chunk);
+        draws += batch;
+        match policy {
+            StoppingPolicy::WholeBatch => {
+                total += crate::image::pairwise_sum(&masses[start..]);
+            }
+            StoppingPolicy::NearestTarget => {
+                for i in start..masses.len() {
+                    let next = total + masses[i];
+                    if next >= target {
+                        let include = (next - target).abs() <= (target - total).abs();
+                        let cut = if include { i + 1 } else { i };
+                        total = if include { next } else { total };
+                        masses.truncate(cut);
+                        return Ok(imf::BuildOutcome { realized_mass: total, masses, target_mass: target, draws, batch_size: batch, batches });
+                    }
+                    total = next;
+                }
+            }
+        }
+    }
+    Ok(imf::BuildOutcome { realized_mass: total, masses, target_mass: target, draws, batch_size: batch, batches })
+}
+
 /// Build one simple stellar population; masses draw from the block streams
 /// `("population.mass", key, ...)` of `seed`.
 pub fn build(spec: &BuildSpec, seed: Seed, key: &str) -> Result<Population> {
@@ -273,13 +731,40 @@ pub fn build(spec: &BuildSpec, seed: Seed, key: &str) -> Result<Population> {
     } else {
         1.0
     };
-    let frac = sample_fraction(iso, imf, spec.mag_limit.as_ref(), spec.distance_pc, &spec.extinction)?;
+    let mut frac = if !spec.resolved {
+        SampleFraction { regime: SamplingRegime::Unresolved, mass_limit: iso_hi, frac_num_sampled: 0.0, frac_mass_sampled: 0.0 }
+    } else {
+        sample_fraction(iso, imf, spec.mag_limit.as_ref(), spec.distance_pc, &spec.extinction)?
+    };
+    let use_bright_intervals = spec.resolved && spec.mode == SamplingMode::BrightIntervals && frac.regime == SamplingRegime::Partial;
+    let bright_intervals: Option<Vec<(f64, f64)>> = if use_bright_intervals {
+        let limit = spec.mag_limit.as_ref().expect("limit present");
+        let ivs = bright_mass_intervals(iso, limit, spec.distance_pc, &spec.extinction)?;
+        if ivs.is_empty() {
+            frac = SampleFraction { regime: SamplingRegime::Unresolved, mass_limit: iso_hi, frac_num_sampled: 0.0, frac_mass_sampled: 0.0 };
+            None
+        } else {
+            let bn: f64 = ivs.iter().map(|&(a, b)| imf.number(a, b)).sum();
+            let bm: f64 = ivs.iter().map(|&(a, b)| imf.mass(a, b)).sum();
+            frac.frac_num_sampled = (bn / imf.number(iso_lo, iso_hi)).clamp(0.0, 1.0);
+            frac.frac_mass_sampled = (bm / imf.mass(iso_lo, iso_hi)).clamp(0.0, 1.0);
+            frac.mass_limit = ivs[0].0;
+            Some(ivs)
+        }
+    } else {
+        None
+    };
     let m_lim = frac.mass_limit;
     let mut sampling = serde_json::json!({
         "algorithm": spec.algorithm,
+        "mode": spec.mode,
+        "resolved": spec.resolved,
         "num_mass_edges": spec.num_edges,
         "mass_range": [m_lim, iso_hi],
     });
+    if let Some(ref ivs) = bright_intervals {
+        sampling["bright_intervals"] = serde_json::to_value(ivs).unwrap();
+    }
 
     // Draw discrete initial masses.
     let mut initial: Vec<f64>;
@@ -289,13 +774,20 @@ pub fn build(spec: &BuildSpec, seed: Seed, key: &str) -> Result<Population> {
             if value == 0 {
                 return Err(Error::invalid("/normalization/value", "Star count must be positive."));
             }
-            if value > spec.max_stars {
+            if spec.resolved && value > spec.max_stars && !use_bright_intervals {
                 return Err(Error::new(ErrorCode::ResourceLimit, "Requested star count exceeds the configured limit.")
                     .with_details(serde_json::json!({ "requested": value, "max_stars": spec.max_stars })));
             }
-            let n_sample = (value as f64 * frac.frac_num_sampled) as u64;
+            let n_sample = if frac.regime == SamplingRegime::Unresolved { 0 } else { (value as f64 * frac.frac_num_sampled) as u64 };
+            if n_sample > spec.max_stars {
+                return Err(Error::new(ErrorCode::ResourceLimit, "Requested discrete star count exceeds the configured limit.")
+                    .with_details(serde_json::json!({ "requested_draws": n_sample, "max_stars": spec.max_stars })));
+            }
             initial = if n_sample > 0 {
-                let sampler = imf::Sampler::new(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?;
+                let sampler = match &bright_intervals {
+                    Some(ivs) => MassSampler::multi(imf, ivs, spec.algorithm, spec.num_edges)?,
+                    None => MassSampler::single(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?,
+                };
                 sampler.sample(n_sample as usize, seed, "population.mass", &[key])
             } else {
                 Vec::new()
@@ -313,10 +805,28 @@ pub fn build(spec: &BuildSpec, seed: Seed, key: &str) -> Result<Population> {
                 sampling["draws"] = 0.into();
             } else {
                 let target = live_initial * frac.frac_mass_sampled;
-                let mean_mass = imf.mean_mass(m_lim, iso_hi);
+                let mean_mass = match &bright_intervals {
+                    Some(ivs) => {
+                        let bm: f64 = ivs.iter().map(|&(a, b)| imf.mass(a, b)).sum();
+                        let bn: f64 = ivs.iter().map(|&(a, b)| imf.number(a, b)).sum();
+                        bm / bn
+                    }
+                    None => imf.mean_mass(m_lim, iso_hi),
+                };
                 let batch = ((spec.mass_tolerance * target / mean_mass) as u64).max(1);
-                let sampler = imf::Sampler::new(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?;
-                let out = imf::build_to_mass(&sampler, target, batch, spec.stopping, spec.max_stars, seed, "population.mass", &[key])?;
+                let sampler = match &bright_intervals {
+                    Some(ivs) => MassSampler::multi(imf, ivs, spec.algorithm, spec.num_edges)?,
+                    None => MassSampler::single(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?,
+                };
+                let out = build_to_mass_sampler(&sampler, target, batch, spec.stopping, spec.max_stars, seed, "population.mass", &[key]).map_err(|e| {
+                    if e.code == ErrorCode::ResourceLimit {
+                        let drawn = e.details.get("drawn").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let realized = e.details.get("realized_mass").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        mass_limit_resource_error(spec, drawn, target, realized, mean_mass, &frac)
+                    } else {
+                        e
+                    }
+                })?;
                 sampling["target_initial_mass"] = target.into();
                 sampling["realized_initial_mass"] = out.realized_mass.into();
                 sampling["batch_size"] = out.batch_size.into();
@@ -349,56 +859,92 @@ pub fn build(spec: &BuildSpec, seed: Seed, key: &str) -> Result<Population> {
     let sampled_mass: f64;
     let total_mass: f64;
     if frac.regime != SamplingRegime::Discrete {
-        let limit = spec.mag_limit.as_ref().expect("limit present");
-        let b = iso.filter_index(&limit.band)?;
-        let shift = distance_modulus(spec.distance_pc) + if limit.frame == CutoffFrame::Observed { spec.extinction[b] } else { 0.0 };
-        // Evolved stars above the mass limit that are still fainter than the
-        // limit join the unresolved component.
-        let faint: Vec<bool> = abs_mags[b].iter().map(|m| m + shift > limit.magnitude).collect();
-        let mut evolved_mass = 0.0;
-        let mut evolved = 0u64;
-        for (i, f) in faint.iter().enumerate() {
-            if *f {
-                evolved += 1;
-                evolved_mass += current[i];
-                for (k, col) in abs_mags.iter().enumerate() {
-                    unresolved.flux1_abs[k] += 10f64.powf(-0.4 * col[i]);
-                    unresolved.flux2_abs[k] += 10f64.powf(-0.8 * col[i]);
+        if let Some(ref ivs) = bright_intervals {
+            // BrightIntervals mode: every drawn star lies inside the bright intervals;
+            // integrate the exact complementary faint tracks (MS + post-AGB/WD) analytically.
+            let n_total = num_integrated + initial.len() as f64;
+            let w = faint_imf_weights(iso, imf, ivs);
+            let row_mass: f64 = iso.current_mass.iter().zip(&w).map(|(m, wi)| m * wi).sum();
+            unresolved.current_mass = n_total * row_mass;
+            unresolved.expected_count = num_integrated;
+            for k in 0..nf {
+                let col = &iso.mags[k];
+                let f1: f64 = col.iter().zip(&w).map(|(m, wi)| 10f64.powf(-0.4 * m) * wi).sum();
+                let f2: f64 = col.iter().zip(&w).map(|(m, wi)| 10f64.powf(-0.8 * m) * wi).sum();
+                unresolved.flux1_abs[k] = n_total * f1;
+                unresolved.flux2_abs[k] = n_total * f2;
+            }
+            sampled_mass = current.iter().sum();
+            total_mass = (sampled_mass + unresolved.current_mass) / remnants_factor;
+            sampling["evolved_faint_transferred"] = 0u64.into();
+        } else if frac.regime == SamplingRegime::Unresolved {
+            let n_total = num_integrated;
+            let w = iso.imf_weights(imf, None, Some(iso_hi), Moment::Number)?;
+            let row_mass: f64 = iso.current_mass.iter().zip(&w).map(|(m, wi)| m * wi).sum();
+            unresolved.current_mass = n_total * row_mass;
+            unresolved.expected_count = num_integrated;
+            for k in 0..nf {
+                let col = &iso.mags[k];
+                let f1: f64 = col.iter().zip(&w).map(|(m, wi)| 10f64.powf(-0.4 * m) * wi).sum();
+                let f2: f64 = col.iter().zip(&w).map(|(m, wi)| 10f64.powf(-0.8 * m) * wi).sum();
+                unresolved.flux1_abs[k] = n_total * f1;
+                unresolved.flux2_abs[k] = n_total * f2;
+            }
+            sampled_mass = 0.0;
+            total_mass = unresolved.current_mass / remnants_factor;
+            sampling["evolved_faint_transferred"] = 0u64.into();
+        } else {
+            let limit = spec.mag_limit.as_ref().expect("limit present");
+            let b = iso.filter_index(&limit.band)?;
+            let shift = distance_modulus(spec.distance_pc) + if limit.frame == CutoffFrame::Observed { spec.extinction[b] } else { 0.0 };
+            // Evolved stars above the mass limit that are still fainter than the
+            // limit join the unresolved component.
+            let faint: Vec<bool> = abs_mags[b].iter().map(|m| m + shift > limit.magnitude).collect();
+            let mut evolved_mass = 0.0;
+            let mut evolved = 0u64;
+            for (i, f) in faint.iter().enumerate() {
+                if *f {
+                    evolved += 1;
+                    evolved_mass += current[i];
+                    for (k, col) in abs_mags.iter().enumerate() {
+                        unresolved.flux1_abs[k] += 10f64.powf(-0.4 * col[i]);
+                        unresolved.flux2_abs[k] += 10f64.powf(-0.8 * col[i]);
+                    }
                 }
             }
-        }
-        if evolved > 0 {
-            let keep = |v: &mut Vec<f64>| {
-                let mut j = 0;
-                v.retain(|_| {
-                    let k = !faint[j];
-                    j += 1;
-                    k
-                });
-            };
-            keep(&mut initial);
-            keep(&mut current);
-            for col in abs_mags.iter_mut().chain(extra.iter_mut().flatten()) {
-                keep(col);
+            if evolved > 0 {
+                let keep = |v: &mut Vec<f64>| {
+                    let mut j = 0;
+                    v.retain(|_| {
+                        let k = !faint[j];
+                        j += 1;
+                        k
+                    });
+                };
+                keep(&mut initial);
+                keep(&mut current);
+                for col in abs_mags.iter_mut().chain(extra.iter_mut().flatten()) {
+                    keep(col);
+                }
             }
+            num_integrated += evolved as f64;
+            let n_total = num_integrated + initial.len() as f64;
+            let w = iso.imf_weights(imf, None, Some(iso_hi), Moment::Number)?;
+            let arg = iso.nearest(m_lim).1;
+            let row_mass: f64 = (0..arg).map(|r| iso.current_mass[r] * w[r]).sum();
+            unresolved.current_mass = n_total * row_mass + evolved_mass;
+            unresolved.expected_count = num_integrated;
+            for k in 0..nf {
+                let col = &iso.mags[k];
+                let f1: f64 = (0..arg).map(|r| 10f64.powf(-0.4 * col[r]) * w[r]).sum();
+                let f2: f64 = (0..arg).map(|r| 10f64.powf(-0.8 * col[r]) * w[r]).sum();
+                unresolved.flux1_abs[k] += n_total * f1;
+                unresolved.flux2_abs[k] += n_total * f2;
+            }
+            sampled_mass = current.iter().sum();
+            total_mass = (sampled_mass + unresolved.current_mass) / remnants_factor;
+            sampling["evolved_faint_transferred"] = evolved.into();
         }
-        num_integrated += evolved as f64;
-        let n_total = num_integrated + initial.len() as f64;
-        let w = iso.imf_weights(imf, None, Some(iso_hi), Moment::Number)?;
-        let arg = if frac.regime == SamplingRegime::Unresolved { iso.len() } else { iso.nearest(m_lim).1 };
-        let row_mass: f64 = (0..arg).map(|r| iso.current_mass[r] * w[r]).sum();
-        unresolved.current_mass = n_total * row_mass + evolved_mass;
-        unresolved.expected_count = num_integrated;
-        for k in 0..nf {
-            let col = &iso.mags[k];
-            let f1: f64 = (0..arg).map(|r| 10f64.powf(-0.4 * col[r]) * w[r]).sum();
-            let f2: f64 = (0..arg).map(|r| 10f64.powf(-0.8 * col[r]) * w[r]).sum();
-            unresolved.flux1_abs[k] += n_total * f1;
-            unresolved.flux2_abs[k] += n_total * f2;
-        }
-        sampled_mass = current.iter().sum();
-        total_mass = (sampled_mass + unresolved.current_mass) / remnants_factor;
-        sampling["evolved_faint_transferred"] = evolved.into();
     } else {
         sampled_mass = current.iter().sum();
         total_mass = sampled_mass / remnants_factor;
@@ -615,6 +1161,8 @@ pub struct SspRecipe {
     pub sampling: RecipeSampling,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faint_filter: Option<FaintFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bright_intervals: Option<Vec<(f64, f64)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -670,8 +1218,11 @@ impl SspRecipe {
     }
 
     /// Build the configured IMF sampler (uses the global `TabulatedInverse` cache).
-    pub fn sampler(&self) -> Result<imf::Sampler> {
-        imf::Sampler::new(&self.imf, self.m_lim, self.iso_hi, self.algorithm, self.num_edges)
+    pub fn sampler(&self) -> Result<MassSampler> {
+        match &self.bright_intervals {
+            Some(ivs) if !ivs.is_empty() => MassSampler::multi(&self.imf, ivs, self.algorithm, self.num_edges),
+            _ => MassSampler::single(&self.imf, self.m_lim, self.iso_hi, self.algorithm, self.num_edges),
+        }
     }
 
     /// Stream discrete (kept) initial masses in exact star order, passing
@@ -933,15 +1484,42 @@ pub fn build_streaming(spec: &BuildSpec, seed: Seed, key: &str) -> Result<(Compo
     } else {
         1.0
     };
-    let frac = sample_fraction(iso, imf, spec.mag_limit.as_ref(), spec.distance_pc, &spec.extinction)?;
+    let mut frac = if !spec.resolved {
+        SampleFraction { regime: SamplingRegime::Unresolved, mass_limit: iso_hi, frac_num_sampled: 0.0, frac_mass_sampled: 0.0 }
+    } else {
+        sample_fraction(iso, imf, spec.mag_limit.as_ref(), spec.distance_pc, &spec.extinction)?
+    };
+    let use_bright_intervals = spec.resolved && spec.mode == SamplingMode::BrightIntervals && frac.regime == SamplingRegime::Partial;
+    let bright_intervals: Option<Vec<(f64, f64)>> = if use_bright_intervals {
+        let limit = spec.mag_limit.as_ref().expect("limit present");
+        let ivs = bright_mass_intervals(iso, limit, spec.distance_pc, &spec.extinction)?;
+        if ivs.is_empty() {
+            frac = SampleFraction { regime: SamplingRegime::Unresolved, mass_limit: iso_hi, frac_num_sampled: 0.0, frac_mass_sampled: 0.0 };
+            None
+        } else {
+            let bn: f64 = ivs.iter().map(|&(a, b)| imf.number(a, b)).sum();
+            let bm: f64 = ivs.iter().map(|&(a, b)| imf.mass(a, b)).sum();
+            frac.frac_num_sampled = (bn / imf.number(iso_lo, iso_hi)).clamp(0.0, 1.0);
+            frac.frac_mass_sampled = (bm / imf.mass(iso_lo, iso_hi)).clamp(0.0, 1.0);
+            frac.mass_limit = ivs[0].0;
+            Some(ivs)
+        }
+    } else {
+        None
+    };
     let m_lim = frac.mass_limit;
     let mut sampling = serde_json::json!({
         "algorithm": spec.algorithm,
+        "mode": spec.mode,
+        "resolved": spec.resolved,
         "num_mass_edges": spec.num_edges,
         "mass_range": [m_lim, iso_hi],
     });
+    if let Some(ref ivs) = bright_intervals {
+        sampling["bright_intervals"] = serde_json::to_value(ivs).unwrap();
+    }
 
-    let faint_filter = if frac.regime != SamplingRegime::Discrete {
+    let faint_filter = if frac.regime == SamplingRegime::Partial && bright_intervals.is_none() {
         let limit = spec.mag_limit.as_ref().expect("limit present");
         let b = iso.filter_index(&limit.band)?;
         let shift = distance_modulus(spec.distance_pc) + if limit.frame == CutoffFrame::Observed { spec.extinction[b] } else { 0.0 };
@@ -974,7 +1552,7 @@ pub fn build_streaming(spec: &BuildSpec, seed: Seed, key: &str) -> Result<(Compo
         evolved_f2: Vec<f64>,
     }
 
-    let eval_segment = |sampler: &imf::Sampler, seg_keys: &[&str], seg_len: usize| -> BlockAcc {
+    let eval_segment = |sampler: &MassSampler, seg_keys: &[&str], seg_len: usize| -> BlockAcc {
         const BLOCK: usize = crate::rng::BLOCK;
         let n_blocks = seg_len.div_ceil(BLOCK);
         let blocks: Vec<BlockAcc> = (0..n_blocks)
@@ -1073,13 +1651,20 @@ pub fn build_streaming(spec: &BuildSpec, seed: Seed, key: &str) -> Result<(Compo
             if value == 0 {
                 return Err(Error::invalid("/normalization/value", "Star count must be positive."));
             }
-            if value > spec.max_stars {
+            if spec.resolved && value > spec.max_stars && !use_bright_intervals {
                 return Err(Error::new(ErrorCode::ResourceLimit, "Requested star count exceeds the configured limit.")
                     .with_details(serde_json::json!({ "requested": value, "max_stars": spec.max_stars })));
             }
-            let n_sample = (value as f64 * frac.frac_num_sampled) as u64;
+            let n_sample = if frac.regime == SamplingRegime::Unresolved { 0 } else { (value as f64 * frac.frac_num_sampled) as u64 };
+            if n_sample > spec.max_stars {
+                return Err(Error::new(ErrorCode::ResourceLimit, "Requested discrete star count exceeds the configured limit.")
+                    .with_details(serde_json::json!({ "requested_draws": n_sample, "max_stars": spec.max_stars })));
+            }
             if n_sample > 0 {
-                let sampler = imf::Sampler::new(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?;
+                let sampler = match &bright_intervals {
+                    Some(ivs) => MassSampler::multi(imf, ivs, spec.algorithm, spec.num_edges)?,
+                    None => MassSampler::single(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?,
+                };
                 let seg = eval_segment(&sampler, &[key], n_sample as usize);
                 total_acc.kept_n = seg.kept_n;
                 total_acc.kept_init = seg.kept_init;
@@ -1107,17 +1692,26 @@ pub fn build_streaming(spec: &BuildSpec, seed: Seed, key: &str) -> Result<(Compo
                 recipe_sampling = RecipeSampling::Count { n_sample: 0 };
             } else {
                 let target = live_initial * frac.frac_mass_sampled;
-                let mean_mass = imf.mean_mass(m_lim, iso_hi);
+                let mean_mass = match &bright_intervals {
+                    Some(ivs) => {
+                        let bm: f64 = ivs.iter().map(|&(a, b)| imf.mass(a, b)).sum();
+                        let bn: f64 = ivs.iter().map(|&(a, b)| imf.number(a, b)).sum();
+                        bm / bn
+                    }
+                    None => imf.mean_mass(m_lim, iso_hi),
+                };
                 let batch = ((spec.mass_tolerance * target / mean_mass) as u64).max(1);
-                let sampler = imf::Sampler::new(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?;
+                let sampler = match &bright_intervals {
+                    Some(ivs) => MassSampler::multi(imf, ivs, spec.algorithm, spec.num_edges)?,
+                    None => MassSampler::single(imf, m_lim, iso_hi, spec.algorithm, spec.num_edges)?,
+                };
                 let mut total_init_drawn = 0.0f64;
                 let mut draws = 0u64;
                 let mut batches = 0u64;
                 let mut final_batch_len = batch;
                 while total_init_drawn < target {
                     if draws + batch > spec.max_stars {
-                        return Err(Error::new(ErrorCode::ResourceLimit, "Reaching the target mass would exceed the configured star limit.")
-                            .with_details(serde_json::json!({ "max_stars": spec.max_stars, "drawn": draws, "target_mass": target, "realized_mass": total_init_drawn })));
+                        return Err(mass_limit_resource_error(spec, draws, target, total_init_drawn, mean_mass, &frac));
                     }
                     batches += 1;
                     draws += batch;
@@ -1198,26 +1792,43 @@ pub fn build_streaming(spec: &BuildSpec, seed: Seed, key: &str) -> Result<(Compo
     let sampled_mass = total_acc.kept_curr;
     let total_mass: f64;
     if frac.regime != SamplingRegime::Discrete {
-        for k in 0..nf {
-            unresolved.flux1_abs[k] = total_acc.evolved_f1[k];
-            unresolved.flux2_abs[k] = total_acc.evolved_f2[k];
+        if let Some(ref ivs) = bright_intervals {
+            let n_total = num_integrated + total_acc.kept_n as f64;
+            let w = faint_imf_weights(iso, imf, ivs);
+            let row_mass: f64 = iso.current_mass.iter().zip(&w).map(|(m, wi)| m * wi).sum();
+            unresolved.current_mass = n_total * row_mass;
+            unresolved.expected_count = num_integrated;
+            for k in 0..nf {
+                let col = &iso.mags[k];
+                let f1: f64 = col.iter().zip(&w).map(|(m, wi)| 10f64.powf(-0.4 * m) * wi).sum();
+                let f2: f64 = col.iter().zip(&w).map(|(m, wi)| 10f64.powf(-0.8 * m) * wi).sum();
+                unresolved.flux1_abs[k] = n_total * f1;
+                unresolved.flux2_abs[k] = n_total * f2;
+            }
+            total_mass = (sampled_mass + unresolved.current_mass) / remnants_factor;
+            sampling["evolved_faint_transferred"] = 0u64.into();
+        } else {
+            for k in 0..nf {
+                unresolved.flux1_abs[k] = total_acc.evolved_f1[k];
+                unresolved.flux2_abs[k] = total_acc.evolved_f2[k];
+            }
+            num_integrated += total_acc.evolved_n as f64;
+            let n_total = num_integrated + total_acc.kept_n as f64;
+            let w = iso.imf_weights(imf, None, Some(iso_hi), Moment::Number)?;
+            let arg = if frac.regime == SamplingRegime::Unresolved { iso.len() } else { iso.nearest(m_lim).1 };
+            let row_mass: f64 = (0..arg).map(|r| iso.current_mass[r] * w[r]).sum();
+            unresolved.current_mass = n_total * row_mass + total_acc.evolved_curr;
+            unresolved.expected_count = num_integrated;
+            for k in 0..nf {
+                let col = &iso.mags[k];
+                let f1: f64 = (0..arg).map(|r| 10f64.powf(-0.4 * col[r]) * w[r]).sum();
+                let f2: f64 = (0..arg).map(|r| 10f64.powf(-0.8 * col[r]) * w[r]).sum();
+                unresolved.flux1_abs[k] += n_total * f1;
+                unresolved.flux2_abs[k] += n_total * f2;
+            }
+            total_mass = (sampled_mass + unresolved.current_mass) / remnants_factor;
+            sampling["evolved_faint_transferred"] = total_acc.evolved_n.into();
         }
-        num_integrated += total_acc.evolved_n as f64;
-        let n_total = num_integrated + total_acc.kept_n as f64;
-        let w = iso.imf_weights(imf, None, Some(iso_hi), Moment::Number)?;
-        let arg = if frac.regime == SamplingRegime::Unresolved { iso.len() } else { iso.nearest(m_lim).1 };
-        let row_mass: f64 = (0..arg).map(|r| iso.current_mass[r] * w[r]).sum();
-        unresolved.current_mass = n_total * row_mass + total_acc.evolved_curr;
-        unresolved.expected_count = num_integrated;
-        for k in 0..nf {
-            let col = &iso.mags[k];
-            let f1: f64 = (0..arg).map(|r| 10f64.powf(-0.4 * col[r]) * w[r]).sum();
-            let f2: f64 = (0..arg).map(|r| 10f64.powf(-0.8 * col[r]) * w[r]).sum();
-            unresolved.flux1_abs[k] += n_total * f1;
-            unresolved.flux2_abs[k] += n_total * f2;
-        }
-        total_mass = (sampled_mass + unresolved.current_mass) / remnants_factor;
-        sampling["evolved_faint_transferred"] = total_acc.evolved_n.into();
     } else {
         total_mass = sampled_mass / remnants_factor;
     }
@@ -1255,6 +1866,7 @@ pub fn build_streaming(spec: &BuildSpec, seed: Seed, key: &str) -> Result<(Compo
         iso_hi,
         sampling: recipe_sampling,
         faint_filter,
+        bright_intervals,
     };
     Ok((component, recipe))
 }
@@ -1362,12 +1974,14 @@ mod tests {
             distance_pc: 10.0,
             extinction: vec![0.0; iso.filters.len()],
             mag_limit: None,
+            resolved: true,
             add_remnants: true,
             remnant_model: RemnantModel::default(),
             mass_tolerance: 0.01,
             algorithm: SamplingAlgorithm::TabulatedInverse,
             num_edges: imf::DEFAULT_NUM_EDGES,
             stopping: StoppingPolicy::WholeBatch,
+            mode: SamplingMode::ArtPop012,
             max_stars: 100_000_000,
             label: "ssp".into(),
         }
@@ -1500,5 +2114,72 @@ mod tests {
                 assert!((sums[k].sbf_mag() - ref_s.sbf_mag()).abs() < 1e-11, "case {idx} band {bi}");
             }
         }
+    }
+
+    #[test]
+    fn bright_intervals_avoids_faint_wd_overdraw_and_preserves_mass_and_photometry() {
+        let iso = fixture();
+        // Giant galaxy at 16.5 Mpc with mag_limit 1 mag below RGB tip: post-AGB/WD tracks
+        // waste ~94% of ArtPop draws, while BrightIntervals draws ONLY bright giants.
+        let mut s_art = spec(&iso, Normalization::CurrentMass { value: 1.0e9 });
+        s_art.distance_pc = 16.5e6;
+        s_art.mag_limit = Some(MagLimit { magnitude: 29.0, band: "LSST_i".into(), frame: CutoffFrame::Observed });
+        s_art.max_stars = 50_000_000;
+        let (c_art, _) = build_streaming(&s_art, Seed(101), "c0").unwrap();
+        let art_draws = c_art.sampling["draws"].as_u64().unwrap();
+
+        let mut s_bi = spec(&iso, Normalization::CurrentMass { value: 1.0e9 });
+        s_bi.distance_pc = 16.5e6;
+        s_bi.mag_limit = s_art.mag_limit.clone();
+        s_bi.mode = SamplingMode::BrightIntervals;
+        s_bi.max_stars = 50_000_000;
+        let (c_bi, r_bi) = build_streaming(&s_bi, Seed(101), "c0").unwrap();
+        let bi_draws = c_bi.sampling["draws"].as_u64().unwrap();
+        assert!(bi_draws < art_draws / 5, "expected massive draw savings: bi={bi_draws} art={art_draws}");
+        assert_eq!(c_bi.num_discrete, bi_draws, "zero wasted draws in BrightIntervals");
+        // Kept discrete counts, total mass, and total magnitudes across bands match closely!
+        assert!(((c_bi.num_discrete as f64 - c_art.num_discrete as f64) / c_art.num_discrete as f64).abs() < 0.05);
+        assert!(((c_bi.total_mass - 1.0e9) / 1.0e9).abs() < 0.03, "mass={}", c_bi.total_mass);
+        let sums_bi = r_bi.band_sums_many(&iso, &c_bi, &[1, 3], true).unwrap();
+        let p_art = build(&s_art, Seed(101), "c0").unwrap();
+        for (k, &bi) in [1usize, 3].iter().enumerate() {
+            let ref_s = p_art.band_sums(bi, None, &[0]);
+            assert!((sums_bi[k].total_mag() - ref_s.total_mag()).abs() < 0.03, "band {bi}: {} vs {}", sums_bi[k].total_mag(), ref_s.total_mag());
+        }
+        // Materialized build matches streaming build bit-for-bit in BrightIntervals mode!
+        let p_bi = build(&s_bi, Seed(101), "c0").unwrap();
+        assert_eq!(p_bi.num_stars() as u64, c_bi.num_discrete);
+        let mut streamed = Vec::new();
+        r_bi.stream_masses_ordered(&iso, |ch| {
+            streamed.extend_from_slice(ch);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(streamed, p_bi.catalog.initial_mass);
+
+        // Actionable RESOURCE_LIMIT error when ArtPop012 exceeds cap.
+        s_art.max_stars = bi_draws * 2; // too small for ArtPop012, plenty for BrightIntervals
+        let err = build_streaming(&s_art, Seed(101), "c0").unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceLimit);
+        assert!(err.details["wasted_faint_fraction"].as_f64().unwrap() > 0.5);
+        assert!(err.details["bright_intervals_expected_draws"].as_u64().unwrap() < s_art.max_stars);
+        assert!(err.message.contains("bright_intervals"), "{}", err.message);
+    }
+
+    #[test]
+    fn smooth_only_resolved_false_and_total_mag_normalization() {
+        let iso = fixture();
+        let ext = vec![0.0; iso.filters.len()];
+        let target_mag = 21.5;
+        let eq_mass = total_mag_to_current_mass(&iso, &Imf::kroupa(), "LSST_r", target_mag, CutoffFrame::Observed, 16.5e6, &ext, true, &RemnantModel::default()).unwrap();
+        let mut s = spec(&iso, Normalization::CurrentMass { value: eq_mass });
+        s.distance_pc = 16.5e6;
+        s.resolved = false;
+        let (comp, rec) = build_streaming(&s, Seed(0), "c0").unwrap();
+        assert_eq!(comp.num_discrete, 0);
+        assert_eq!(comp.sample_fraction.regime, SamplingRegime::Unresolved);
+        let r_idx = iso.filter_index("LSST_r").unwrap();
+        let sums = rec.band_sums_many(&iso, &comp, &[r_idx], true).unwrap();
+        assert!((sums[0].total_mag() - target_mag).abs() < 1e-11, "got={} want={target_mag}", sums[0].total_mag());
     }
 }

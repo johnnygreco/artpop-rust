@@ -1,6 +1,6 @@
 //! Sources: positioned stars plus smooth (unresolved) light components.
 
-use crate::codec::{Labels, SmoothComponent, SmoothProfile, SourceData, label_json, load_population, load_positions, load_source, source_bundle};
+use crate::codec::{Labels, SmoothComponent, SmoothProfile, SourceData, SourceLoad, label_json, load_population, load_positions, load_source, load_source_from_store, source_bundle};
 use crate::ops::population::{BuildRequest as PopBuild, IsochroneInput, SamplingOptions, build_population, put_population_ref};
 use crate::ops::spatial::load_grid;
 use crate::store::Member;
@@ -40,6 +40,9 @@ fn taper015() -> f64 {
 fn six() -> f64 {
     6.0
 }
+fn inc90() -> f64 {
+    90.0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -74,6 +77,23 @@ pub enum SpatialModelSpec {
         #[serde(default = "zero_deg")]
         theta: Quantity,
     },
+    /// 3D axisymmetric exponential-radial × vertical thick disk projected at `inclination_deg`
+    /// (`0` = face-on, `90` = edge-on; supports both continuous 3D discrete sampling and exact projected smooth light).
+    Disk {
+        /// Radial exponential scale length (physical length or angular radius).
+        scale_radius: Quantity,
+        /// Vertical scale height (physical length or angular radius).
+        scale_height: Quantity,
+        /// Inclination in degrees in `[0, 90]` (`0` = face-on, `90` = edge-on; default `90`).
+        #[serde(default = "inc90")]
+        inclination_deg: f64,
+        /// Major-axis position angle counterclockwise from +x (default `0 deg`).
+        #[serde(default = "zero_deg")]
+        theta: Quantity,
+        /// Vertical profile: `sech2` (isothermal `sech^2(z / h_z)`, default) or `exponential` (`exp(-|z| / h_z)`).
+        #[serde(default)]
+        vertical_profile: spatial::VerticalProfile,
+    },
     /// Exponential logarithmic-spiral disk (physical length or angle for `scale_radius`; supports both discrete sampling and smooth unresolved light).
     Spiral {
         scale_radius: Quantity,
@@ -101,12 +121,20 @@ pub enum SpatialModelSpec {
         /// Truncation radius in units of `scale_radius` (default `6.0`).
         #[serde(default = "six")]
         num_scale_radii: f64,
+        /// Optional radius in units of `scale_radius` inside which spiral arm contrast smoothly fades to zero (`0` = disabled; e.g. `0.4–0.8` removes central pinwheel swirl).
+        #[serde(default)]
+        arm_start_radius: f64,
+        /// Optional arm flocculence / secondary spur branching in `[0, 1]` (`0` = smooth logarithmic arms; default `0`).
+        #[serde(default)]
+        flocculence: f64,
         #[serde(default = "cdf")]
         sampler: CategoricalMethod,
     },
     /// Uniform over the frame.
     Uniform,
-    /// A stored probability grid (`spatial.grid-build`).
+    /// A stored probability grid (`spatial.grid-build`). Grids may be smaller than `geometry`
+    /// (e.g. a compact stamp around one galaxy) and are centered at the frame center plus `offset_pixels`
+    /// for both discrete star sampling and smooth unresolved light.
     Grid {
         grid: ArtifactInput,
         #[serde(default = "cdf")]
@@ -273,6 +301,9 @@ pub struct BuildRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spatial_model: Option<SpatialModelSpec>,
     pub geometry: Geometry,
+    /// Shift `[dx, dy]` in pixels relative to the frame model center (`((width - 1)/2, (height - 1)/2)`
+    /// for `pixel-centers-v1`, or `(width/2, height/2)` for `artpop-0.1.2`); `+x` points right and `+y`
+    /// points upward in `origin: "lower"` images (increasing row index).
     #[serde(default)]
     pub offset_pixels: [f64; 2],
     #[serde(default = "retain")]
@@ -617,7 +648,64 @@ pub fn build_spatial_recipe(
                 }),
             )
         }
-        SpatialModelSpec::Spiral { scale_radius, arms, pitch_deg, arm_contrast, ellipticity, theta, inner_taper, clumpiness, num_scale_radii, sampler } => {
+        SpatialModelSpec::Disk { scale_radius, scale_height, inclination_deg, theta, vertical_profile } => {
+            let ps = g.pixel_scale("/geometry")?;
+            let hr_arcsec = radius_arcsec(scale_radius, distance_pc, "/spatial_model/scale_radius")?;
+            let hz_arcsec = radius_arcsec(scale_height, distance_pc, "/spatial_model/scale_height")?;
+            let hr_pix = hr_arcsec / ps;
+            let hz_pix = hz_arcsec / ps;
+            let theta_rad = crate::units::angle_rad(theta, "/spatial_model/theta")?;
+            if !(0.0..=90.0).contains(inclination_deg) {
+                return Err(Error::invalid("/spatial_model/inclination_deg", "Disk inclination_deg must lie in [0, 90]."));
+            }
+            check_center(shape_center, g)?;
+            let shape = Model::Disk {
+                x0: shape_center.0,
+                y0: shape_center.1,
+                amplitude: 1.0,
+                scale_radius: hr_pix,
+                scale_height: hz_pix,
+                inclination_deg: *inclination_deg,
+                theta: theta_rad,
+                vertical_profile: *vertical_profile,
+            };
+            shape.validate("/spatial_model", 0)?;
+            let rec = crate::recipe::PositionsRecipe::Disk {
+                seed_hex,
+                stage: stage.into(),
+                keys: keys_owned,
+                count: n,
+                scale_radius_pix: hr_pix,
+                scale_height_pix: hz_pix,
+                inclination_deg: *inclination_deg,
+                theta_rad,
+                vertical_profile: *vertical_profile,
+                offset: [dx, dy],
+                outside,
+            };
+            (
+                Some(rec),
+                None,
+                Some(SmoothProfile::Disk {
+                    scale_radius_arcsec: hr_arcsec,
+                    scale_height_arcsec: hz_arcsec,
+                    inclination_deg: *inclination_deg,
+                    theta_rad,
+                    vertical_profile: *vertical_profile,
+                }),
+                Some(shape),
+                json!({
+                    "kind": "disk",
+                    "scale_radius_arcsec": hr_arcsec,
+                    "scale_height_arcsec": hz_arcsec,
+                    "scale_radius_pixels": hr_pix,
+                    "scale_height_pixels": hz_pix,
+                    "inclination_deg": inclination_deg,
+                    "vertical_profile": vertical_profile,
+                }),
+            )
+        }
+        SpatialModelSpec::Spiral { scale_radius, arms, pitch_deg, arm_contrast, ellipticity, theta, inner_taper, clumpiness, num_scale_radii, arm_start_radius, flocculence, sampler } => {
             let ps = g.pixel_scale("/geometry")?;
             let r_arcsec = radius_arcsec(scale_radius, distance_pc, "/spatial_model/scale_radius")?;
             let r_pix = r_arcsec / ps;
@@ -643,6 +731,8 @@ pub fn build_spatial_recipe(
                 inner_taper: *inner_taper,
                 clumpiness: *clumpiness,
                 outer_radius: *num_scale_radii,
+                arm_start_radius: *arm_start_radius,
+                flocculence: *flocculence,
             };
             grid_model.validate("/spatial_model", 0)?;
             let wg = spatial::WeightGrid::from_model(&grid_model, side, side, ctx.exec.max_grid_pixels)?;
@@ -660,6 +750,8 @@ pub fn build_spatial_recipe(
                 inner_taper: *inner_taper,
                 clumpiness: *clumpiness,
                 outer_radius: *num_scale_radii,
+                arm_start_radius: *arm_start_radius,
+                flocculence: *flocculence,
             };
             let rec = crate::recipe::PositionsRecipe::Grid {
                 seed_hex,
@@ -686,6 +778,8 @@ pub fn build_spatial_recipe(
                     "arm_contrast": arm_contrast,
                     "ellipticity": ellipticity,
                     "clumpiness": clumpiness,
+                    "arm_start_radius": arm_start_radius,
+                    "flocculence": flocculence,
                     "grid_side": side,
                     "sampler": sampler,
                 }),
@@ -863,6 +957,7 @@ fn uniform_recipe_population(ctx: &Ctx, u: &UniformSurfaceBrightness, g: &Geomet
         distance: u.distance.clone(),
         extinction_mag: u.extinction_mag.clone(),
         mag_limit: u.mag_limit.clone(),
+        resolved: true,
         add_remnants: u.add_remnants,
         remnant_model: Default::default(),
         mass_tolerance: 0.01,
@@ -1040,6 +1135,7 @@ fn uniform_population(ctx: &Ctx, u: &UniformSurfaceBrightness, g: &Geometry) -> 
         distance: u.distance.clone(),
         extinction_mag: u.extinction_mag.clone(),
         mag_limit: u.mag_limit.clone(),
+        resolved: true,
         add_remnants: u.add_remnants,
         remnant_model: Default::default(),
         mass_tolerance: 0.01,
@@ -1135,7 +1231,54 @@ pub fn sample_spatial(
                 }),
             )
         }
-        SpatialModelSpec::Spiral { scale_radius, arms, pitch_deg, arm_contrast, ellipticity, theta, inner_taper, clumpiness, num_scale_radii, sampler } => {
+        SpatialModelSpec::Disk { scale_radius, scale_height, inclination_deg, theta, vertical_profile } => {
+            let ps = g.pixel_scale("/geometry")?;
+            let hr_arcsec = radius_arcsec(scale_radius, distance_pc, "/spatial_model/scale_radius")?;
+            let hz_arcsec = radius_arcsec(scale_height, distance_pc, "/spatial_model/scale_height")?;
+            let hr_pix = hr_arcsec / ps;
+            let hz_pix = hz_arcsec / ps;
+            let theta_rad = crate::units::angle_rad(theta, "/spatial_model/theta")?;
+            if !(0.0..=90.0).contains(inclination_deg) {
+                return Err(Error::invalid("/spatial_model/inclination_deg", "Disk inclination_deg must lie in [0, 90]."));
+            }
+            check_center(shape_center, g)?;
+            let pos = if n > 0 {
+                spatial::sample_disk(n, hr_pix, hz_pix, *inclination_deg, theta_rad, *vertical_profile, (g.width, g.height), (dx, dy), coords, req_outside, draws.unwrap())?
+            } else {
+                Positions::default()
+            };
+            let shape = Model::Disk {
+                x0: shape_center.0,
+                y0: shape_center.1,
+                amplitude: 1.0,
+                scale_radius: hr_pix,
+                scale_height: hz_pix,
+                inclination_deg: *inclination_deg,
+                theta: theta_rad,
+                vertical_profile: *vertical_profile,
+            };
+            (
+                pos,
+                Some(SmoothProfile::Disk {
+                    scale_radius_arcsec: hr_arcsec,
+                    scale_height_arcsec: hz_arcsec,
+                    inclination_deg: *inclination_deg,
+                    theta_rad,
+                    vertical_profile: *vertical_profile,
+                }),
+                Some(shape),
+                json!({
+                    "kind": "disk",
+                    "scale_radius_arcsec": hr_arcsec,
+                    "scale_height_arcsec": hz_arcsec,
+                    "scale_radius_pixels": hr_pix,
+                    "scale_height_pixels": hz_pix,
+                    "inclination_deg": inclination_deg,
+                    "vertical_profile": vertical_profile,
+                }),
+            )
+        }
+        SpatialModelSpec::Spiral { scale_radius, arms, pitch_deg, arm_contrast, ellipticity, theta, inner_taper, clumpiness, num_scale_radii, arm_start_radius, flocculence, sampler } => {
             let ps = g.pixel_scale("/geometry")?;
             let r_arcsec = radius_arcsec(scale_radius, distance_pc, "/spatial_model/scale_radius")?;
             let r_pix = r_arcsec / ps;
@@ -1161,6 +1304,8 @@ pub fn sample_spatial(
                 inner_taper: *inner_taper,
                 clumpiness: *clumpiness,
                 outer_radius: *num_scale_radii,
+                arm_start_radius: *arm_start_radius,
+                flocculence: *flocculence,
             };
             grid_model.validate("/spatial_model", 0)?;
             let wg = spatial::WeightGrid::from_model(&grid_model, side, side, ctx.exec.max_grid_pixels)?;
@@ -1179,6 +1324,8 @@ pub fn sample_spatial(
                 inner_taper: *inner_taper,
                 clumpiness: *clumpiness,
                 outer_radius: *num_scale_radii,
+                arm_start_radius: *arm_start_radius,
+                flocculence: *flocculence,
             };
             (
                 pos,
@@ -1193,6 +1340,8 @@ pub fn sample_spatial(
                     "arm_contrast": arm_contrast,
                     "ellipticity": ellipticity,
                     "clumpiness": clumpiness,
+                    "arm_start_radius": arm_start_radius,
+                    "flocculence": flocculence,
                     "grid_side": side,
                     "sampler": sampler,
                 }),
@@ -1322,73 +1471,178 @@ pub struct ComposeRequest {
 }
 
 pub fn compose(ctx: &Ctx, req: ComposeRequest) -> Result<OpOutput> {
+    use rayon::prelude::*;
     if req.sources.len() < 2 {
         return Err(Error::invalid("/sources", "Composition needs at least two sources."));
     }
-    let srcs: Vec<SourceData> = req.sources.iter().enumerate().map(|(i, s)| load_source(ctx, &s.artifact_id, &format!("/sources/{i}/artifact_id"))).collect::<Result<_>>()?;
-    let g0 = &srcs[0].geometry;
-    for (i, s) in srcs.iter().enumerate().skip(1) {
-        let g = &s.geometry;
+    // 1. Validate manifests in parallel first so geometry/system mismatches fail
+    //    instantly and only common bands are materialized (skipping discarded child labels).
+    struct MetaInfo {
+        geometry: Geometry,
+        bands: Vec<String>,
+        magnitude_system: String,
+        has_stored_star_index: bool,
+    }
+    let store = ctx.store();
+    let max_grid_pixels = ctx.exec.max_grid_pixels;
+    let metas: Vec<MetaInfo> = req
+        .sources
+        .par_iter()
+        .enumerate()
+        .map(|(i, s)| -> Result<MetaInfo> {
+            let l = store.load(&s.artifact_id, &format!("/sources/{i}/artifact_id"), &["source"])?;
+            Ok(MetaInfo {
+                geometry: l.meta("geometry")?,
+                bands: l.meta("bands")?,
+                magnitude_system: l.meta("magnitude_system")?,
+                has_stored_star_index: l.has("star_index"),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let g0 = &metas[0].geometry;
+    for (i, m) in metas.iter().enumerate().skip(1) {
+        let g = &m.geometry;
         if g.width != g0.width || g.height != g0.height || g.coordinates != g0.coordinates || g.pixel_scale_arcsec != g0.pixel_scale_arcsec {
             return Err(Error::new(ErrorCode::ShapeMismatch, "Sources must share width, height, pixel scale, and coordinate convention.").at(&format!("/sources/{i}")));
         }
-        if s.magnitude_system != srcs[0].magnitude_system {
+        if m.magnitude_system != metas[0].magnitude_system {
             return Err(Error::new(ErrorCode::ModelAlignment, "Sources must share a magnitude system.").at(&format!("/sources/{i}")));
         }
     }
-    let bands: Vec<String> = srcs[0].bands.iter().filter(|b| srcs.iter().all(|s| s.bands.contains(b))).cloned().collect();
+    let bands: Vec<String> = metas[0].bands.iter().filter(|b| metas.iter().all(|m| m.bands.contains(b))).cloned().collect();
     if bands.is_empty() {
         return Err(Error::new(ErrorCode::ModelAlignment, "Sources share no common band."));
     }
-    if srcs.iter().any(|s| s.bands.len() != bands.len()) {
+    if metas.iter().any(|m| m.bands.len() != bands.len()) {
         ctx.warn("BANDS_INTERSECTED", format!("Only bands common to every source were kept: {bands:?}."));
     }
-    let mut out = SourceData {
-        geometry: g0.clone(),
-        bands: bands.clone(),
-        magnitude_system: srcs[0].magnitude_system.clone(),
-        x: vec![],
-        y: vec![],
-        inside: vec![],
-        mags: vec![Vec::new(); bands.len()],
-        component: vec![],
-        star_index: vec![],
-        labels: Some((Labels::Numeric { name: "source".into() }, vec![])),
-        smooth: vec![],
-        components: vec![],
-        provenance: json!({ "kind": "scene", "sources": req.sources.iter().map(|s| &s.artifact_id).collect::<Vec<_>>(), "retain_smooth": req.retain_smooth }),
-    };
+    let keep_star_index = metas.iter().any(|m| m.has_stored_star_index);
+    let load_spec = SourceLoad { bands: Some(bands.clone()), component: true, star_index: keep_star_index, labels: false };
+
+    // 2. Load/materialize every source in parallel (only common bands, no child labels).
+    let srcs: Vec<SourceData> = req
+        .sources
+        .par_iter()
+        .enumerate()
+        .map(|(i, s)| load_source_from_store(store, &s.artifact_id, &format!("/sources/{i}/artifact_id"), &load_spec, max_grid_pixels))
+        .collect::<Result<_>>()?;
+
+    // 3. Pre-compute disjoint star offsets & component bases, pre-allocate exact output buffers
+    //    once, and copy star arrays in parallel (zero reallocations).
+    let mut star_offsets = Vec::with_capacity(srcs.len());
+    let mut comp_bases = Vec::with_capacity(srcs.len());
+    let mut total_stars = 0usize;
     let mut comp_base = 0u32;
-    for (si, s) in srcs.iter().enumerate() {
-        out.x.extend_from_slice(&s.x);
-        out.y.extend_from_slice(&s.y);
-        out.inside.extend_from_slice(&s.inside);
-        out.star_index.extend_from_slice(&s.star_index);
-        out.component.extend(s.component.iter().map(|c| c + comp_base));
-        for (k, b) in bands.iter().enumerate() {
-            let bi = s.band_index(b)?;
-            out.mags[k].extend_from_slice(&s.mags[bi]);
+    let mut any_outside = false;
+    for s in &srcs {
+        star_offsets.push(total_stars);
+        comp_bases.push(comp_base);
+        total_stars += s.len();
+        comp_base += s.components.len().max(1) as u32;
+        if s.inside.iter().any(|v| !*v) {
+            any_outside = true;
         }
-        out.labels.as_mut().unwrap().1.extend(std::iter::repeat_n((si + 1) as f64, s.len()));
-        let ncomp = s.components.len().max(1) as u32;
+    }
+
+    let mut x = artpop_core::mem::zeroed_f64(total_stars);
+    let mut y = artpop_core::mem::zeroed_f64(total_stars);
+    let mut inside = vec![true; total_stars];
+    let mut mags: Vec<Vec<f64>> = (0..bands.len()).map(|_| artpop_core::mem::zeroed_f64(total_stars)).collect();
+    let mut component = vec![0u32; total_stars];
+    let mut star_index = if keep_star_index { vec![0u64; total_stars] } else { Vec::new() };
+    let mut label_vals = artpop_core::mem::zeroed_f64(total_stars);
+
+    if total_stars > 0 {
+        // SAFETY: each source `si` writes strictly to its disjoint slice `[star_offsets[si]..+len]`.
+        struct SendPtr<T>(*mut T);
+        unsafe impl<T> Sync for SendPtr<T> {}
+        unsafe impl<T> Send for SendPtr<T> {}
+        impl<T> SendPtr<T> {
+            #[inline]
+            fn ptr(&self) -> *mut T {
+                self.0
+            }
+        }
+
+        let x_ptr = SendPtr(x.as_mut_ptr());
+        let y_ptr = SendPtr(y.as_mut_ptr());
+        let ins_ptr = SendPtr(inside.as_mut_ptr());
+        let comp_ptr = SendPtr(component.as_mut_ptr());
+        let si_ptr = keep_star_index.then_some(SendPtr(star_index.as_mut_ptr()));
+        let lab_ptr = SendPtr(label_vals.as_mut_ptr());
+        let mag_ptrs: Vec<SendPtr<f64>> = mags.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
+        let band_indices: Vec<Vec<usize>> = srcs
+            .iter()
+            .map(|s| bands.iter().map(|b| s.band_index(b)).collect::<Result<Vec<_>>>())
+            .collect::<Result<_>>()?;
+
+        srcs.par_iter().enumerate().for_each(|(si, s)| {
+            let len = s.len();
+            if len == 0 {
+                return;
+            }
+            let off = star_offsets[si];
+            let cb = comp_bases[si];
+            unsafe {
+                std::ptr::copy_nonoverlapping(s.x.as_ptr(), x_ptr.ptr().add(off), len);
+                std::ptr::copy_nonoverlapping(s.y.as_ptr(), y_ptr.ptr().add(off), len);
+                if any_outside {
+                    std::ptr::copy_nonoverlapping(s.inside.as_ptr(), ins_ptr.ptr().add(off), len);
+                }
+                let cdst = std::slice::from_raw_parts_mut(comp_ptr.ptr().add(off), len);
+                for (d, &c) in cdst.iter_mut().zip(&s.component) {
+                    *d = c + cb;
+                }
+                if let Some(ref p) = si_ptr {
+                    std::ptr::copy_nonoverlapping(s.star_index.as_ptr(), p.ptr().add(off), len);
+                }
+                let ldst = std::slice::from_raw_parts_mut(lab_ptr.ptr().add(off), len);
+                ldst.fill((si + 1) as f64);
+                for (k, mp) in mag_ptrs.iter().enumerate() {
+                    let bi = band_indices[si][k];
+                    std::ptr::copy_nonoverlapping(s.mags[bi].as_ptr(), mp.ptr().add(off), len);
+                }
+            }
+        });
+    }
+
+    let mut components = Vec::new();
+    let mut smooth = Vec::new();
+    for (si, s) in srcs.iter().enumerate() {
+        let cb = comp_bases[si];
         for c in &s.components {
             let mut c = c.clone();
-            c["id"] = json!(c["id"].as_u64().unwrap_or(0) as u32 + comp_base);
+            c["id"] = json!(c["id"].as_u64().unwrap_or(0) as u32 + cb);
             c["source"] = json!(req.sources[si].artifact_id);
-            out.components.push(c);
+            components.push(c);
         }
         if req.retain_smooth {
             for sc in &s.smooth {
                 let mut sc = sc.clone();
-                sc.component_id += comp_base;
+                sc.component_id += cb;
                 sc.apparent_mag.retain(|b, _| bands.contains(b));
-                out.smooth.push(sc);
+                smooth.push(sc);
             }
         } else if !s.smooth.is_empty() {
             ctx.warn("SMOOTH_DROPPED", format!("Source {si} smooth components were dropped (retain_smooth = false)."));
         }
-        comp_base += ncomp;
     }
+
+    let out = SourceData {
+        geometry: g0.clone(),
+        bands,
+        magnitude_system: metas[0].magnitude_system.clone(),
+        x,
+        y,
+        inside,
+        mags,
+        component,
+        star_index,
+        labels: Some((Labels::Numeric { name: "source".into() }, label_vals)),
+        smooth,
+        components,
+        provenance: json!({ "kind": "scene", "sources": req.sources.iter().map(|s| &s.artifact_id).collect::<Vec<_>>(), "retain_smooth": req.retain_smooth }),
+    };
     let mut res = source_summary(&out);
     let r = put_source(ctx, out, req.sources.iter().map(|s| s.artifact_id.clone()).collect())?;
     res["source_artifact_id"] = json!(r.artifact_id);
@@ -1556,6 +1810,10 @@ pub fn smooth_amplitude(profile: &SmoothProfile, m_tot: f64, zpt: f64, ps: f64, 
             let area = spatial::king_effective_area(*core_radius_arcsec, *tidal_radius_arcsec, *ellip);
             (zpt - 2.5 * (flux / area).log10(), flux / area * ps * ps)
         }
+        SmoothProfile::Disk { scale_radius_arcsec, .. } => {
+            let area = 2.0 * std::f64::consts::PI * scale_radius_arcsec * scale_radius_arcsec;
+            (zpt - 2.5 * (flux / area).log10(), flux / area * ps * ps)
+        }
         SmoothProfile::Spiral { total_weight, .. } => {
             let amp = flux / total_weight.max(1e-30);
             (zpt - 2.5 * (amp / (ps * ps)).log10(), amp)
@@ -1623,6 +1881,7 @@ pub fn amplitude(ctx: &Ctx, req: AmplitudeRequest) -> Result<OpOutput> {
     let (sb_name, param) = match profile {
         SmoothProfile::Sersic { .. } => ("mu_e", "amplitude at r_eff"),
         SmoothProfile::Plummer { .. } | SmoothProfile::King { .. } => ("mu_0", "central amplitude"),
+        SmoothProfile::Disk { .. } => ("mu_0_faceon", "face-on central surface brightness amplitude"),
         SmoothProfile::Constant => ("mu", "constant amplitude"),
         SmoothProfile::Spiral { .. } => ("mu_0", "unit-normalized spiral disk amplitude"),
         SmoothProfile::Grid { .. } => ("mu_mean", "mean amplitude across grid"),

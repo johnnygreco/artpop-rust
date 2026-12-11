@@ -503,6 +503,20 @@ pub enum PositionsRecipe {
         offset: [f64; 2],
         outside: OutsidePolicy,
     },
+    Disk {
+        seed_hex: String,
+        stage: String,
+        keys: Vec<String>,
+        count: usize,
+        scale_radius_pix: f64,
+        scale_height_pix: f64,
+        inclination_deg: f64,
+        theta_rad: f64,
+        #[serde(default)]
+        vertical_profile: spatial::VerticalProfile,
+        offset: [f64; 2],
+        outside: OutsidePolicy,
+    },
     Sersic {
         seed_hex: String,
         stage: String,
@@ -543,6 +557,7 @@ impl PositionsRecipe {
             PositionsRecipe::Uniform { count, .. }
             | PositionsRecipe::Plummer { count, .. }
             | PositionsRecipe::King { count, .. }
+            | PositionsRecipe::Disk { count, .. }
             | PositionsRecipe::Sersic { count, .. }
             | PositionsRecipe::Grid { count, .. } => count,
         }
@@ -553,6 +568,7 @@ impl PositionsRecipe {
             PositionsRecipe::Uniform { .. } => OutsidePolicy::RetainMarked,
             PositionsRecipe::Plummer { outside, .. }
             | PositionsRecipe::King { outside, .. }
+            | PositionsRecipe::Disk { outside, .. }
             | PositionsRecipe::Sersic { outside, .. }
             | PositionsRecipe::Grid { outside, .. } => outside,
         }
@@ -599,6 +615,11 @@ impl PositionsRecipe {
                 let seed = Seed::parse(seed_hex, "/recipe/seed")?;
                 let ks: Vec<&str> = keys.iter().map(String::as_str).collect();
                 spatial::sample_king_block(*core_radius_pix, *tidal_radius_pix, *ellipticity, *theta_rad, (geom.width, geom.height), (offset[0], offset[1]), geom.coordinates, Draws { seed, stage, keys: &ks }, bi, xs, ys);
+            }
+            PositionsRecipe::Disk { seed_hex, stage, keys, scale_radius_pix, scale_height_pix, inclination_deg, theta_rad, vertical_profile, offset, .. } => {
+                let seed = Seed::parse(seed_hex, "/recipe/seed")?;
+                let ks: Vec<&str> = keys.iter().map(String::as_str).collect();
+                spatial::sample_disk_block(*scale_radius_pix, *scale_height_pix, *inclination_deg, *theta_rad, *vertical_profile, (geom.width, geom.height), (offset[0], offset[1]), geom.coordinates, Draws { seed, stage, keys: &ks }, bi, xs, ys);
             }
             PositionsRecipe::Sersic { seed_hex, stage, keys, offset, .. } | PositionsRecipe::Grid { seed_hex, stage, keys, offset, .. } => {
                 let seed = Seed::parse(seed_hex, "/recipe/seed")?;
@@ -1202,10 +1223,28 @@ impl RecipeSource {
     /// Materialize a `SourceData` (only requested columns; used by `source.query`,
     /// `source.compose`, `plot.render`, or selection-filtered `observe.*`).
     pub fn materialize(&self, load: &crate::codec::SourceLoad, max_grid_pixels: u64) -> Result<crate::codec::SourceData> {
+        let wanted: Vec<bool> = self.bands.iter().map(|b| load.bands.as_ref().is_none_or(|w| w.iter().any(|q| artpop_core::filters::bands_match(b, q)))).collect();
+        if self.num_stars == 0 || self.recipe.spatial.generated_count() == 0 {
+            let labels = if load.labels { self.labels.as_ref().map(|lab| (lab.clone(), Vec::new())) } else { None };
+            return Ok(crate::codec::SourceData {
+                geometry: self.geometry.clone(),
+                bands: self.bands.clone(),
+                magnitude_system: self.magnitude_system.clone(),
+                x: Vec::new(),
+                y: Vec::new(),
+                inside: Vec::new(),
+                mags: vec![Vec::new(); self.bands.len()],
+                component: Vec::new(),
+                star_index: Vec::new(),
+                labels,
+                smooth: self.smooth.clone(),
+                components: self.components.clone(),
+                provenance: self.provenance.clone(),
+            });
+        }
         let prep = self.recipe.spatial.prepare(self.grid_weights.as_ref(), max_grid_pixels)?;
         let pos = self.recipe.spatial.materialize(&prep, &self.geometry)?;
         let n_ret = pos.len();
-        let wanted: Vec<bool> = self.bands.iter().map(|b| load.bands.as_ref().is_none_or(|w| w.iter().any(|q| artpop_core::filters::bands_match(b, q)))).collect();
         let mut mags: Vec<Vec<f64>> = wanted.iter().map(|&w| if w { artpop_core::mem::with_capacity(n_ret) } else { Vec::new() }).collect();
         let mut component = if load.component { artpop_core::mem::with_capacity(n_ret) } else { Vec::new() };
         let mut label_vals = if load.labels && self.labels.is_some() { Some(artpop_core::mem::with_capacity(n_ret)) } else { None };
@@ -1255,77 +1294,126 @@ impl RecipeSource {
             };
             let prep_iso = (!cols.is_empty()).then(|| PreparedIsochrone::new(&iso.initial_mass, &cols));
             let offsets: Vec<f64> = wanted_bands.iter().map(|&b| comp.distance_modulus() + comp.extinction[b]).collect();
-            let mut br = Vec::new();
-            let mut tmp = Vec::new();
+            // Gather kept masses for this component in exact order, then interpolate all
+            // requested columns in parallel across chunks (instead of single-threaded per chunk).
+            let mut comp_ms: Vec<f64> = Vec::with_capacity((comp.num_discrete as usize).min(n_ret));
+            let mut comp_gids: Vec<u64> = if label_vals.is_some() && label_type == Some("star_id") {
+                Vec::with_capacity((comp.num_discrete as usize).min(n_ret))
+            } else {
+                Vec::new()
+            };
+            let need_gids = label_vals.is_some() && label_type == Some("star_id");
             rec.recipe.stream_masses_ordered(iso, |ms| {
-                // Filter down to retained stars when `OutsidePolicy::Drop` dropped any.
-                let (sel_ms, sel_gids): (Vec<f64>, Vec<u64>) = if let Some(idx_list) = kept_lookup {
-                    let mut out_m = Vec::new();
-                    let mut out_g = Vec::new();
+                if let Some(idx_list) = kept_lookup {
                     for &m in ms {
                         let gid = global_star;
                         global_star += 1;
                         if next_kept_pos < idx_list.len() && idx_list[next_kept_pos] == gid {
-                            out_m.push(m);
-                            out_g.push(gid);
+                            comp_ms.push(m);
+                            if need_gids {
+                                comp_gids.push(gid);
+                            }
                             next_kept_pos += 1;
                         }
                     }
-                    (out_m, out_g)
                 } else {
                     let g0 = global_star;
                     global_star += ms.len() as u64;
-                    (ms.to_vec(), (g0..global_star).collect())
-                };
-                if sel_ms.is_empty() {
-                    return Ok(());
-                }
-                if load.component {
-                    component.extend(std::iter::repeat_n(ci as u32, sel_ms.len()));
-                }
-                if let Some(ref pi) = prep_iso {
-                    br.resize(sel_ms.len(), 0);
-                    tmp.resize(sel_ms.len(), 0.0);
-                    pi.brackets_into(&sel_ms, &mut br);
-                    for (k, &bi) in wanted_bands.iter().enumerate() {
-                        pi.eval_column_into(k, &sel_ms, &br, &mut tmp);
-                        let off = offsets[k];
-                        mags[bi].extend(tmp.iter().map(|&v| v + off));
-                    }
-                    if let Some(ref mut lv) = label_vals {
-                        match label_type {
-                            Some("phases") => {
-                                pi.eval_column_into(label_col_idx.unwrap(), &sel_ms, &br, &mut tmp);
-                                lv.extend(tmp.iter().map(|&e| phase_cats.iter().position(|c| *c == pop::phase_label(e)).map_or(f64::NAN, |k| k as f64)));
-                            }
-                            Some("initial_mass") => lv.extend_from_slice(&sel_ms),
-                            Some("component") => lv.extend(std::iter::repeat_n(ci as f64, sel_ms.len())),
-                            Some("star_id") => lv.extend(sel_gids.iter().map(|&g| g as f64)),
-                            Some(b) if self.bands.iter().any(|x| x == b) => {
-                                let bi = self.bands.iter().position(|x| x == b).unwrap();
-                                let off = comp.distance_modulus() + comp.extinction[bi];
-                                pi.eval_column_into(label_col_idx.unwrap(), &sel_ms, &br, &mut tmp);
-                                lv.extend(tmp.iter().map(|&v| v + off));
-                            }
-                            Some(_) => {
-                                if let Some(lci) = label_col_idx {
-                                    pi.eval_column_into(lci, &sel_ms, &br, &mut tmp);
-                                    lv.extend_from_slice(&tmp);
-                                }
-                            }
-                            None => {}
-                        }
-                    }
-                } else if let Some(ref mut lv) = label_vals {
-                    match label_type {
-                        Some("initial_mass") => lv.extend_from_slice(&sel_ms),
-                        Some("component") => lv.extend(std::iter::repeat_n(ci as f64, sel_ms.len())),
-                        Some("star_id") => lv.extend(sel_gids.iter().map(|&g| g as f64)),
-                        _ => {}
+                    comp_ms.extend_from_slice(ms);
+                    if need_gids {
+                        comp_gids.extend(g0..global_star);
                     }
                 }
                 Ok(())
             })?;
+            let cn = comp_ms.len();
+            if cn == 0 {
+                continue;
+            }
+            if load.component {
+                component.extend(std::iter::repeat_n(ci as u32, cn));
+            }
+            if let Some(ref pi) = prep_iso {
+                const CHUNK: usize = 1 << 15; // 32,768 stars -> L2-resident brackets
+                let n_chunks = cn.div_ceil(CHUNK);
+                let base_lens: Vec<usize> = wanted_bands.iter().map(|&bi| mags[bi].len()).collect();
+                for &bi in &wanted_bands {
+                    let new_len = mags[bi].len() + cn;
+                    mags[bi].resize(new_len, 0.0);
+                }
+                let lv_base = label_vals.as_ref().map_or(0, Vec::len);
+                if let Some(ref mut lv) = label_vals {
+                    lv.resize(lv_base + cn, 0.0);
+                }
+                // SAFETY: each parallel chunk `c` writes strictly disjoint slice `[c*CHUNK..]`
+                // into each band's output vector and optional `label_vals`.
+                struct MutPtr(*mut f64);
+                unsafe impl Sync for MutPtr {}
+                unsafe impl Send for MutPtr {}
+                let band_ptrs: Vec<MutPtr> = wanted_bands
+                    .iter()
+                    .zip(&base_lens)
+                    .map(|(&bi, &base)| MutPtr(unsafe { mags[bi].as_mut_ptr().add(base) }))
+                    .collect();
+                let lv_ptr: Option<MutPtr> = label_vals.as_mut().map(|lv| MutPtr(unsafe { lv.as_mut_ptr().add(lv_base) }));
+                let label_band_off = label_type.and_then(|b| self.bands.iter().position(|x| x == b)).map(|bi| comp.distance_modulus() + comp.extinction[bi]);
+                (0..n_chunks).into_par_iter().for_each_init(
+                    || (vec![0u32; CHUNK], vec![0.0f64; CHUNK]),
+                    |(br, tmp), c| {
+                        let start = c * CHUNK;
+                        let end = (start + CHUNK).min(cn);
+                        let len = end - start;
+                        let ms_ch = &comp_ms[start..end];
+                        pi.brackets_into(ms_ch, &mut br[..len]);
+                        for (k, ptr) in band_ptrs.iter().enumerate() {
+                            pi.eval_column_into(k, ms_ch, &br[..len], &mut tmp[..len]);
+                            let off = offsets[k];
+                            let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), len) };
+                            for (d, &v) in dst.iter_mut().zip(&tmp[..len]) {
+                                *d = v + off;
+                            }
+                        }
+                        if let Some(ref lp) = lv_ptr {
+                            let dst = unsafe { std::slice::from_raw_parts_mut(lp.0.add(start), len) };
+                            match label_type {
+                                Some("phases") => {
+                                    pi.eval_column_into(label_col_idx.unwrap(), ms_ch, &br[..len], &mut tmp[..len]);
+                                    for (d, &e) in dst.iter_mut().zip(&tmp[..len]) {
+                                        *d = phase_cats.iter().position(|cat| *cat == pop::phase_label(e)).map_or(f64::NAN, |k| k as f64);
+                                    }
+                                }
+                                Some("initial_mass") => dst.copy_from_slice(ms_ch),
+                                Some("component") => dst.fill(ci as f64),
+                                Some("star_id") => {
+                                    for (d, &g) in dst.iter_mut().zip(&comp_gids[start..end]) {
+                                        *d = g as f64;
+                                    }
+                                }
+                                Some(_) if label_band_off.is_some() => {
+                                    let off = label_band_off.unwrap();
+                                    pi.eval_column_into(label_col_idx.unwrap(), ms_ch, &br[..len], &mut tmp[..len]);
+                                    for (d, &v) in dst.iter_mut().zip(&tmp[..len]) {
+                                        *d = v + off;
+                                    }
+                                }
+                                Some(_) => {
+                                    if let Some(lci) = label_col_idx {
+                                        pi.eval_column_into(lci, ms_ch, &br[..len], dst);
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    },
+                );
+            } else if let Some(ref mut lv) = label_vals {
+                match label_type {
+                    Some("initial_mass") => lv.extend_from_slice(&comp_ms),
+                    Some("component") => lv.extend(std::iter::repeat_n(ci as f64, cn)),
+                    Some("star_id") => lv.extend(comp_gids.iter().map(|&g| g as f64)),
+                    _ => {}
+                }
+            }
         }
         let labels = match (&self.labels, label_vals) {
             (Some(lab), Some(vals)) => Some((lab.clone(), vals)),

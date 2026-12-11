@@ -32,10 +32,11 @@ pub fn list(ctx: &Ctx, req: ListRequest) -> Result<OpOutput> {
     if let Some(k) = &req.kind {
         all.retain(|m| &m.kind == k);
     }
+    let total_bytes: u64 = all.iter().map(|m| ctx.store().reference(m).bytes).sum();
     let (start, limit) = req.page.resolve(ctx.config().limits.max_page_rows)?;
     let end = (start + limit).min(all.len());
     let items: Vec<Value> = all[start.min(end)..end].iter().map(|m| brief(ctx.store(), m)).collect();
-    Ok(OpOutput::new(json!({ "artifacts": items, "total": all.len(), "next_cursor": if end < all.len() { json!(format!("row:{end}")) } else { Value::Null }, "retention": "kept until explicitly deleted from the artifact root" })))
+    Ok(OpOutput::new(json!({ "artifacts": items, "total": all.len(), "total_bytes": total_bytes, "next_cursor": if end < all.len() { json!(format!("row:{end}")) } else { Value::Null }, "retention": "kept until explicitly deleted from the artifact root" })))
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

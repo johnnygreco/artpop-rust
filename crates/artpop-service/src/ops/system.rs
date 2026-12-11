@@ -56,7 +56,7 @@ pub fn capabilities(ctx: &Ctx, req: CapabilitiesRequest) -> Result<OpOutput> {
             "psf_discretization": ["center", "linear_interp", "oversample", "integrate"],
             "convolution": { "boundaries": ["wrap", "fill"], "methods": ["auto", "direct", "fft"] },
             "interpolation": ["linear", "nearest", "nearest-up", "previous", "next", "zero", "slinear", "quadratic", "cubic", "integer spline order"],
-            "spatial_models": ["sersic", "plummer", "king", "spiral", "constant", "ring", "gaussian", "sum"],
+            "spatial_models": ["sersic", "plummer", "king", "disk", "spiral", "constant", "ring", "gaussian", "sum"],
         },
         "limits": ctx.config().limits,
         "formats": {
@@ -284,25 +284,100 @@ pub struct EstimateRequest {
     pub request: Value,
 }
 
-pub fn estimate(ctx: &Ctx, req: EstimateRequest) -> Result<OpOutput> {
+/// Best-effort exact population estimate when the referenced isochrone is available
+/// locally (reads in memory without persisting any artifacts).
+fn try_estimate_population(ctx: &Ctx, pop_val: &Value, max_stars: u64) -> Option<Value> {
+    let req: crate::ops::population::BuildRequest = serde_json::from_value(pop_val.clone()).ok()?;
+    let (iso, _, _) = crate::ops::population::resolve_isochrone_opt(ctx, &req.isochrone, "/request/isochrone", false).ok()?;
+    let imf = req.imf.build().ok()?;
+    let distance_pc = crate::units::length_pc(&req.distance, "/request/distance").ok()?;
+    if !(distance_pc > 0.0 && distance_pc.is_finite()) {
+        return None;
+    }
+    let ext = req.extinction_mag.resolve(&iso.filters, "/request/extinction_mag").ok()?;
+    let (norm, norm_note) = crate::ops::population::resolve_normalization(&req.normalization, &iso, &imf, distance_pc, &ext, req.add_remnants, &req.remnant_model).ok()?;
+    let lim = req.mag_limit.as_ref().map(|m| artpop_core::population::MagLimit {
+        magnitude: m.magnitude,
+        band: m.band.clone(),
+        frame: m.frame,
+    });
+    let est = artpop_core::population::estimate_population(
+        &iso,
+        &imf,
+        norm,
+        distance_pc,
+        &ext,
+        lim.as_ref(),
+        req.resolved,
+        req.add_remnants,
+        &req.remnant_model,
+        req.sampling.mode,
+        max_stars,
+    )
+    .ok()?;
+    let mut out = json!({
+        "regime": est.regime,
+        "mass_limit_msun": est.mass_limit_msun,
+        "frac_num_sampled": est.frac_num_sampled,
+        "frac_num_brighter_than_limit": est.frac_num_brighter_than_limit,
+        "expected_draws": est.expected_draws,
+        "expected_kept_stars": est.expected_kept_stars,
+        "expected_unresolved_stars": est.expected_unresolved_stars,
+        "bright_intervals_expected_draws": est.bright_intervals_expected_draws,
+        "exceeds_max_stars": est.exceeds_max_stars,
+        "max_stars": est.max_stars,
+    });
+    if let CountOrMass::Count { value } = req.normalization {
+        out["minimum"] = json!(0);
+        out["maximum"] = json!(value);
+    }
+    if est.exceeds_max_stars && est.bright_intervals_expected_draws <= max_stars && req.sampling.mode == artpop_core::population::SamplingMode::ArtPop012 {
+        out["hint"] = json!(format!(
+            "Exceeds max_stars ({max_stars}) under default artpop_012 mode (~{} draws), but sampling.mode = \"bright_intervals\" needs only ~{} draws.",
+            est.expected_draws, est.bright_intervals_expected_draws
+        ));
+    }
+    if let Some(note) = norm_note {
+        out["target_total_mag"] = note;
+    }
+    Some(out)
+}
+
+pub fn estimate(ctx: &Ctx, mut req: EstimateRequest) -> Result<OpOutput> {
     let d = registry::find(&req.operation).ok_or_else(|| Error::invalid("/operation", format!("Unknown operation '{}'.", req.operation)))?;
+    // Match `system.validate` / CLI / MCP convenience: default missing nested `schema_version` to `"1"`.
+    if let Value::Object(ref mut m) = req.request {
+        m.entry("schema_version".to_string()).or_insert_with(|| json!("1"));
+    }
     let (obj, exec) = ctx.svc.prepare(req.request).map_err(|e| e.under("/request"))?;
     let resolved = (d.validate)(Value::Object(obj)).map_err(|e| e.under("/request"))?;
     let mut est = json!({ "operation": d.id, "cost": d.cost, "stochastic": d.stochastic });
     let image_bytes = |w: u64, h: u64, planes: u64| w * h * 8 * planes;
     match d.id {
         "population.build" => {
-            let norm: CountOrMass = serde_json::from_value(resolved["normalization"].clone()).map_err(|e| Error::invalid("/request/normalization", e.to_string()))?;
-            match norm {
-                CountOrMass::Count { value } => {
-                    est["stars"] = json!({ "minimum": 0, "maximum": value });
-                    est["catalog_bytes_upper_bound"] = json!(value * (8 * 12 + 12));
-                }
-                CountOrMass::CurrentMass { value, .. } => {
-                    // Kroupa mean initial mass on [0.1, 1] Msun is ~0.3 Msun.
-                    let n = (value / 0.25).ceil() as u64;
-                    est["stars"] = json!({ "approximate": n, "note": "depends on the isochrone mass range, IMF, and cutoff" });
-                    est["catalog_bytes_approximate"] = json!(n * (8 * 12 + 12));
+            if let Some(exact) = try_estimate_population(ctx, &resolved, exec.max_stars) {
+                let kept = exact["expected_kept_stars"].as_u64().unwrap_or(0);
+                est["exceeds_max_stars"] = exact["exceeds_max_stars"].clone();
+                est["stars"] = exact;
+                est["recipe_artifact_bytes_approximate"] = json!(65_536u64);
+                est["materialized_catalog_bytes_approximate"] = json!(kept.saturating_mul(8 * 12 + 12));
+            } else {
+                let norm: CountOrMass = serde_json::from_value(resolved["normalization"].clone()).map_err(|e| Error::invalid("/request/normalization", e.to_string()))?;
+                match norm {
+                    CountOrMass::Count { value } => {
+                        est["stars"] = json!({ "minimum": 0, "maximum": value });
+                        est["exceeds_max_stars"] = json!(value > exec.max_stars);
+                        est["catalog_bytes_upper_bound"] = json!(value * (8 * 12 + 12));
+                    }
+                    CountOrMass::CurrentMass { value, .. } => {
+                        let n = (value / 0.25).ceil() as u64;
+                        est["stars"] = json!({ "approximate": n, "note": "isochrone unavailable locally; pass an existing isochrone artifact or installed MIST grid for exact mag_limit-aware draw/keep counts" });
+                        est["exceeds_max_stars"] = json!(n > exec.max_stars);
+                        est["catalog_bytes_approximate"] = json!(n * (8 * 12 + 12));
+                    }
+                    CountOrMass::TotalMag { value, band, .. } => {
+                        est["stars"] = json!({ "note": format!("total_mag ({band} = {value}) requires resolving the isochrone locally to estimate mass and star counts") });
+                    }
                 }
             }
         }
@@ -311,9 +386,16 @@ pub fn estimate(ctx: &Ctx, req: EstimateRequest) -> Result<OpOutput> {
             let h = resolved.get("height").or_else(|| resolved.pointer("/geometry/height")).and_then(Value::as_u64).unwrap_or(0);
             est["image_pixels"] = json!(w * h);
             est["grid_note"] = json!("Sérsic grids have side 2*ceil(r_eff_pixels*num_effective_radii)+1; each cell costs 8 bytes (16 with the alias sampler).");
+            if d.id == "source.build"
+                && let Some(pop_val) = resolved.get("population").filter(|v| v.is_object() && v.get("artifact_id").is_none())
+                && let Some(exact) = try_estimate_population(ctx, pop_val, exec.max_stars)
+            {
+                est["exceeds_max_stars"] = exact["exceeds_max_stars"].clone();
+                est["stars"] = exact;
+            }
         }
         "observe.ideal" | "observe.artificial" | "image.convolve" | "image.histogram" => {
-            est["note"] = json!("Image size follows the referenced source/image geometry; artificial observations store up to 6 f64 planes.");
+            est["note"] = json!("Image size follows the referenced source/image geometry; artificial observations store 2 f64 planes on disk and derive the other 3–4 planes via exact affine transforms.");
             if let (Some(w), Some(h)) = (resolved.pointer("/geometry/width").and_then(Value::as_u64), resolved.pointer("/geometry/height").and_then(Value::as_u64)) {
                 est["image_bytes"] = json!(image_bytes(w, h, 1));
             }
@@ -326,10 +408,14 @@ pub fn estimate(ctx: &Ctx, req: EstimateRequest) -> Result<OpOutput> {
             est["image_pixels"] = json!(w * h);
             est["num_bands"] = json!(nb);
             est["working_image_bytes"] = json!(image_bytes(w, h, nb * planes_per_band));
-            if let Ok(norm) = serde_json::from_value::<CountOrMass>(resolved["population"]["normalization"].clone()) {
+            if let Some(exact) = try_estimate_population(ctx, &resolved["population"], exec.max_stars) {
+                est["exceeds_max_stars"] = exact["exceeds_max_stars"].clone();
+                est["stars"] = exact;
+            } else if let Ok(norm) = serde_json::from_value::<CountOrMass>(resolved["population"]["normalization"].clone()) {
                 est["stars"] = match norm {
                     CountOrMass::Count { value } => json!({ "maximum": value }),
                     CountOrMass::CurrentMass { value, .. } => json!({ "approximate_total_before_mag_limit": (value / 0.30).ceil() as u64 }),
+                    CountOrMass::TotalMag { value, band, .. } => json!({ "note": format!("total_mag ({band} = {value}) requires resolving the isochrone locally") }),
                 };
             }
             est["note"] = json!("simulate.run uses streaming O(1)-RAM multi-band deposition; pass outputs.retain=[] with outputs.rgb to skip disk artifacts.");

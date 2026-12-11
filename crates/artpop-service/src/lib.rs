@@ -39,6 +39,7 @@ pub struct Warning {
 pub struct Service {
     pub config: ServiceConfig,
     pub store: Store,
+    pub(crate) warned_keys: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Effective execution settings after merging request and service limits.
@@ -91,6 +92,14 @@ impl<'a> Ctx<'a> {
 
     pub fn warn(&self, code: &str, message: impl Into<String>) {
         self.warnings.borrow_mut().push(Warning { code: code.into(), message: message.into() });
+    }
+
+    /// Emit a warning at most once per unique `dedup_key` for the lifetime of this `Service`.
+    pub fn warn_once(&self, dedup_key: String, code: &str, message: impl Into<String>) {
+        let should_emit = self.svc.warned_keys.lock().map(|mut s| s.insert(dedup_key)).unwrap_or(true);
+        if should_emit {
+            self.warn(code, message);
+        }
     }
 
     pub fn note_data(&self, id: impl Into<String>) {
@@ -268,7 +277,7 @@ fn normalize_seed_input(input: &types::SeedInput) -> Result<String> {
 impl Service {
     pub fn new(config: ServiceConfig) -> Service {
         let store = Store::with_options(config.artifact_root.clone(), config.cache_bytes, config.ephemeral);
-        Service { config, store }
+        Service { config, store, warned_keys: std::sync::Mutex::new(std::collections::HashSet::new()) }
     }
 
     fn resolve_execution(&self, spec: &ExecutionSpec) -> Result<Execution> {

@@ -439,10 +439,18 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
                 let (_, b1) = read_block(fhi, afe)?;
                 let (b, info) = mist::interpolate_feh(&b0, &b1, flo, fhi, req.feh)?;
                 if info.eep_mismatched_rows > 0 {
-                    ctx.warn("EEP_MISALIGNED", format!("{} rows have different EEPs at [Fe/H] {flo} and {fhi}; rows were interpolated by position.", info.eep_mismatched_rows));
+                    ctx.warn_once(
+                        format!("EEP_MISALIGNED:{}:{age_index}:feh:{flo}:{fhi}:{afe}", manifest.dataset_id),
+                        "EEP_MISALIGNED",
+                        format!("{} rows have different EEPs at [Fe/H] {flo} and {fhi}; rows were interpolated by position.", info.eep_mismatched_rows),
+                    );
                 }
                 if info.extrapolated_tail_rows > 0 {
-                    ctx.warn("EXTRAPOLATED_TAIL", format!("{} rows of the shorter table were extended with the longer table's tail increments.", info.extrapolated_tail_rows));
+                    ctx.warn_once(
+                        format!("EXTRAPOLATED_TAIL:{}:{age_index}:feh:{flo}:{fhi}:{afe}", manifest.dataset_id),
+                        "EXTRAPOLATED_TAIL",
+                        format!("{} rows of the shorter table were extended with the longer table's tail increments.", info.extrapolated_tail_rows),
+                    );
                 }
                 Ok((h0, b, serde_json::to_value(info).unwrap()))
             }
@@ -457,10 +465,18 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
             let (_, b1, fi1) = read_at_afe(ahi)?;
             let (b, ainfo) = mist::interpolate_feh(&b0, &b1, alo, ahi, req.alpha_enhancement)?;
             if ainfo.eep_mismatched_rows > 0 {
-                ctx.warn("EEP_MISALIGNED", format!("{} rows have different EEPs at [a/Fe] {alo} and {ahi}; rows were interpolated by position.", ainfo.eep_mismatched_rows));
+                ctx.warn_once(
+                    format!("EEP_MISALIGNED:{}:{age_index}:afe:{alo}:{ahi}", manifest.dataset_id),
+                    "EEP_MISALIGNED",
+                    format!("{} rows have different EEPs at [a/Fe] {alo} and {ahi}; rows were interpolated by position.", ainfo.eep_mismatched_rows),
+                );
             }
             if ainfo.extrapolated_tail_rows > 0 {
-                ctx.warn("EXTRAPOLATED_TAIL", format!("{} rows of the shorter table were extended across [a/Fe] interpolation.", ainfo.extrapolated_tail_rows));
+                ctx.warn_once(
+                    format!("EXTRAPOLATED_TAIL:{}:{age_index}:afe:{alo}:{ahi}", manifest.dataset_id),
+                    "EXTRAPOLATED_TAIL",
+                    format!("{} rows of the shorter table were extended across [a/Fe] interpolation.", ainfo.extrapolated_tail_rows),
+                );
             }
             (h0, b, json!({ "afe_low": fi0, "afe_high": fi1 }), serde_json::to_value(ainfo).unwrap())
         };

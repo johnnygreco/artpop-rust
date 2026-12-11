@@ -280,13 +280,41 @@ pub fn render_smooth(store: &crate::store::Store, s: &SourceData, band: &str, co
 
 /// Add explicit smooth components in `band` to `image` (shared by materialized
 /// and recipe-backed sources).
+///
+/// Evaluates every smooth component strictly inside its clipped support bounding
+/// box and accumulates across parallel 64-row strips directly into `image.data`
+/// (zero full-frame temporary allocations, deterministic pixel addition order
+/// and deterministic `captured_in_frame` totals).
 pub fn render_smooth_components(store: &crate::store::Store, smooth: &[crate::codec::SmoothComponent], geometry: &Geometry, band: &str, components: Option<&[u32]>, units: &SmoothUnits, image: &mut Image) -> Result<Vec<Value>> {
+    use rayon::prelude::*;
     let mut diag = Vec::new();
     if smooth.is_empty() {
         return Ok(diag);
     }
     let ps = geometry.pixel_scale("/source/geometry")?;
+    let (width, height) = (image.width, image.height);
     let frame = (geometry.width * geometry.height) as f64;
+    let zpt_val = match units {
+        SmoothUnits::Flux { zpt } | SmoothUnits::Counts { zpt, .. } => *zpt,
+    };
+
+    enum ItemKind {
+        Analytic { model: artpop_core::spatial::Model },
+        Grid { grid_idx: usize, scale: f64, dx_int: isize, dy_int: isize },
+    }
+    struct ActiveItem {
+        diag_idx: usize,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        kind: ItemKind,
+    }
+
+    let mut grid_cache: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut loaded_grids: Vec<artpop_core::spatial::WeightGrid> = Vec::new();
+    let mut items: Vec<ActiveItem> = Vec::new();
+
     for c in smooth {
         if components.is_some_and(|ids| !ids.contains(&c.component_id)) {
             continue;
@@ -301,88 +329,163 @@ pub fn render_smooth_components(store: &crate::store::Store, smooth: &[crate::co
             continue;
         };
         if let SmoothProfile::Grid { ref grid_artifact_id, offset_pixels } = c.profile {
-            let (wg, _) = crate::ops::spatial::load_grid_from_store(store, grid_artifact_id, "/smooth/grid_artifact_id")?;
+            let grid_idx = if let Some(&idx) = grid_cache.get(grid_artifact_id) {
+                idx
+            } else {
+                let (wg, _) = crate::ops::spatial::load_grid_from_store(store, grid_artifact_id, "/smooth/grid_artifact_id")?;
+                let idx = loaded_grids.len();
+                loaded_grids.push(wg);
+                grid_cache.insert(grid_artifact_id.clone(), idx);
+                idx
+            };
+            let wg = &loaded_grids[grid_idx];
             let intrinsic = match units {
                 SmoothUnits::Flux { zpt } => 10f64.powf(0.4 * (zpt - m)),
                 SmoothUnits::Counts { instrument, exposure_s, .. } => instrument.mag_to_counts(&[m], band, *exposure_s)?[0],
             };
             let scale = intrinsic / wg.total;
             let coords = geometry.coordinates;
-            let sx = artpop_core::spatial::grid_shift(coords, wg.width, image.width) - offset_pixels[0];
-            let sy = artpop_core::spatial::grid_shift(coords, wg.height, image.height) - offset_pixels[1];
-            let (x0, x1) = coords.frame(image.width);
-            let (y0, y1) = coords.frame(image.height);
-            let mut captured = 0.0;
-            for gy in 0..wg.height {
-                let y = gy as f64 - sy;
-                if y < y0 || y >= y1 {
-                    continue;
-                }
-                let iy = match coords {
-                    Coordinates::PixelCentersV1 => (y + 0.5).floor() as usize,
-                    Coordinates::ArtPop012 => y.floor() as usize,
-                };
-                if iy >= image.height {
-                    continue;
-                }
-                let src_row = &wg.weights[gy * wg.width..(gy + 1) * wg.width];
-                let dst_row = &mut image.data[iy * image.width..(iy + 1) * image.width];
-                for (gx, &w) in src_row.iter().enumerate() {
-                    if w <= 0.0 {
-                        continue;
-                    }
-                    let x = gx as f64 - sx;
-                    if x < x0 || x >= x1 {
-                        continue;
-                    }
-                    let ix = match coords {
-                        Coordinates::PixelCentersV1 => (x + 0.5).floor() as usize,
-                        Coordinates::ArtPop012 => x.floor() as usize,
-                    };
-                    if ix < image.width {
-                        let v = w * scale;
-                        dst_row[ix] += v;
-                        captured += v;
-                    }
-                }
-            }
-            let zpt_val = match units {
-                SmoothUnits::Flux { zpt } | SmoothUnits::Counts { zpt, .. } => *zpt,
+            let sx = artpop_core::spatial::grid_shift(coords, wg.width, width) - offset_pixels[0];
+            let sy = artpop_core::spatial::grid_shift(coords, wg.height, height) - offset_pixels[1];
+            let dx_int = match coords {
+                Coordinates::PixelCentersV1 => (0.5 - sx).floor() as isize,
+                Coordinates::ArtPop012 => (-sx).floor() as isize,
             };
+            let dy_int = match coords {
+                Coordinates::PixelCentersV1 => (0.5 - sy).floor() as isize,
+                Coordinates::ArtPop012 => (-sy).floor() as isize,
+            };
+            let x0 = dx_int.max(0).min(width as isize) as usize;
+            let x1 = (dx_int + wg.width as isize).max(0).min(width as isize) as usize;
+            let y0 = dy_int.max(0).min(height as isize) as usize;
+            let y1 = (dy_int + wg.height as isize).max(0).min(height as isize) as usize;
             let (sb, amp_flux) = smooth_amplitude(&c.profile, m, zpt_val, ps, frame)?;
-            diag.push(json!({ "component_id": c.component_id, "profile": "grid", "grid_artifact_id": grid_artifact_id, "total_mag": m, "surface_brightness_mag_arcsec2": sb, "amplitude": amp_flux, "intrinsic_total": intrinsic, "captured_in_frame": captured }));
+            let diag_idx = diag.len();
+            diag.push(json!({
+                "component_id": c.component_id,
+                "profile": "grid",
+                "grid_artifact_id": grid_artifact_id,
+                "total_mag": m,
+                "surface_brightness_mag_arcsec2": sb,
+                "amplitude": amp_flux,
+                "intrinsic_total": intrinsic,
+                "captured_in_frame": 0.0
+            }));
+            if x0 < x1 && y0 < y1 {
+                items.push(ActiveItem { diag_idx, x0, x1, y0, y1, kind: ItemKind::Grid { grid_idx, scale, dx_int, dy_int } });
+            }
             continue;
         }
-        let (sb, amp_flux) = smooth_amplitude(&c.profile, m, match units { SmoothUnits::Flux { zpt } | SmoothUnits::Counts { zpt, .. } => *zpt }, ps, frame)?;
+        let (sb, amp_flux) = smooth_amplitude(&c.profile, m, zpt_val, ps, frame)?;
         let (amp, intrinsic) = match units {
             SmoothUnits::Flux { zpt } => (amp_flux, 10f64.powf(0.4 * (zpt - m))),
             SmoothUnits::Counts { instrument, exposure_s, .. } => (instrument.sb_to_counts_per_pixel(sb, band, *exposure_s, ps)?, instrument.mag_to_counts(&[m], band, *exposure_s)?[0]),
         };
         let model = c.shape.scaled(amp);
         let prepared = model.prepare()?;
-        // Evaluate rows in parallel via hoisted `eval_row`, then accumulate in
-        // row-major order so the image and captured total remain deterministic.
-        let mut vals = artpop_core::mem::zeroed_f64(image.width * image.height);
-        {
-            use rayon::prelude::*;
-            vals.par_chunks_mut(image.width).enumerate().for_each(|(y, row)| {
-                prepared.eval_row(y as f64, row);
-            });
-        }
-        let mut captured = 0.0;
-        for (d, v) in image.data.iter_mut().zip(&vals) {
-            *d += v;
-            captured += v;
-        }
+        let bbox = prepared.support_bbox(width, height);
         let profile_name = match c.profile {
             SmoothProfile::Sersic { .. } => "sersic",
             SmoothProfile::Plummer { .. } => "plummer",
             SmoothProfile::King { .. } => "king",
+            SmoothProfile::Disk { .. } => "disk",
             SmoothProfile::Constant => "constant",
             SmoothProfile::Spiral { .. } => "spiral",
             SmoothProfile::Grid { .. } => "grid",
         };
-        diag.push(json!({ "component_id": c.component_id, "profile": profile_name, "total_mag": m, "surface_brightness_mag_arcsec2": sb, "amplitude": amp, "intrinsic_total": intrinsic, "captured_in_frame": captured }));
+        let diag_idx = diag.len();
+        diag.push(json!({
+            "component_id": c.component_id,
+            "profile": profile_name,
+            "total_mag": m,
+            "surface_brightness_mag_arcsec2": sb,
+            "amplitude": amp,
+            "intrinsic_total": intrinsic,
+            "captured_in_frame": 0.0
+        }));
+        if let Some((x0, x1, y0, y1)) = bbox {
+            items.push(ActiveItem { diag_idx, x0, x1, y0, y1, kind: ItemKind::Analytic { model } });
+        }
+    }
+
+    if items.is_empty() || width == 0 || height == 0 {
+        return Ok(diag);
+    }
+
+    // Prepare analytic models once (borrowing `items`), then render in parallel 64-row strips.
+    let prepared_models: Vec<Option<artpop_core::spatial::PreparedModel<'_>>> = items
+        .iter()
+        .map(|it| match &it.kind {
+            ItemKind::Analytic { model } => model.prepare().map(Some),
+            ItemKind::Grid { .. } => Ok(None),
+        })
+        .collect::<Result<_>>()?;
+
+    const STRIP_ROWS: usize = 64;
+    let strip_sums: Vec<Vec<f64>> = image
+        .data
+        .par_chunks_mut(width * STRIP_ROWS)
+        .enumerate()
+        .map(|(strip_idx, strip_data)| {
+            let sy0 = strip_idx * STRIP_ROWS;
+            let n_rows = strip_data.len() / width;
+            let sy1 = sy0 + n_rows;
+            let mut local_captured = vec![0.0f64; items.len()];
+            // Collect only components overlapping this horizontal strip `[sy0, sy1)`.
+            let active: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.y0 < sy1 && it.y1 > sy0)
+                .map(|(idx, _)| idx)
+                .collect();
+            if active.is_empty() {
+                return local_captured;
+            }
+            for (r_off, row) in strip_data.chunks_exact_mut(width).enumerate() {
+                let y = sy0 + r_off;
+                let yf = y as f64;
+                for &idx in &active {
+                    let it = &items[idx];
+                    if y < it.y0 || y >= it.y1 {
+                        continue;
+                    }
+                    match it.kind {
+                        ItemKind::Analytic { .. } => {
+                            let pm = prepared_models[idx].as_ref().unwrap();
+                            local_captured[idx] += pm.add_row_range(yf, it.x0, &mut row[it.x0..it.x1]);
+                        }
+                        ItemKind::Grid { grid_idx, scale, dx_int, dy_int } => {
+                            let wg = &loaded_grids[grid_idx];
+                            let gy = (y as isize - dy_int) as usize;
+                            let gx0 = (it.x0 as isize - dx_int) as usize;
+                            let len = it.x1 - it.x0;
+                            let src = &wg.weights[gy * wg.width + gx0..gy * wg.width + gx0 + len];
+                            let dst = &mut row[it.x0..it.x1];
+                            let mut s = 0.0;
+                            for (d, &w) in dst.iter_mut().zip(src) {
+                                if w > 0.0 {
+                                    let v = w * scale;
+                                    *d += v;
+                                    s += v;
+                                }
+                            }
+                            local_captured[idx] += s;
+                        }
+                    }
+                }
+            }
+            local_captured
+        })
+        .collect();
+
+    let mut totals = vec![0.0f64; items.len()];
+    for strip in strip_sums {
+        for (t, v) in totals.iter_mut().zip(strip) {
+            *t += v;
+        }
+    }
+    for (idx, it) in items.iter().enumerate() {
+        diag[it.diag_idx]["captured_in_frame"] = json!(totals[idx]);
     }
     Ok(diag)
 }
@@ -739,12 +842,15 @@ pub struct RgbRequest {
     pub hue_range: Option<[f64; 2]>,
     #[serde(default = "ones3")]
     pub scales: [f64; 3],
-    /// Lupton et al. (2004) asinh softening (Astropy make_lupton_rgb default Q=8).
+    /// Lupton et al. (2004) asinh softening `Q` (Astropy default `8`). Stretch maps luminance
+    /// `x = max(0, L - black_sigma * sigma_L)` where `L = sum_k w_k * (I_k * eff_scale_k - minimum)` via
+    /// `lum = asinh(x * Q / stretch) / Q`, then optional soft highlight roll-off (`knee + (1 - knee) * tanh((lum - knee)/(1 - knee))` for `lum > knee`), clamped to `[0, 1]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<f64>,
-    /// Asinh linear stretch scale (default 5; presets may choose a tailored value).
+    /// Asinh linear stretch scale (default 5; presets enable `auto_stretch` when omitted). Smaller `stretch` brightens faint emission (`display_sky_rms_dn ~= 255 / (stretch / sigma_L)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stretch: Option<f64>,
+    /// Flux floor subtracted from every scaled band before combining luminance (`I_k * eff_scale_k - minimum`; negative values e.g. `-1.8 * sigma_L` preserve two-sided sky grain).
     #[serde(default)]
     pub minimum: f64,
     /// Estimate and subtract per-band sky from the 2nd percentile of 16x16 block means on the full image.
@@ -754,7 +860,7 @@ pub struct RgbRequest {
     /// (default `true` for `cluster`, `galaxy`, and `wide_mosaic` presets when `stretch` is omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_stretch: Option<bool>,
-    /// Black-point offset in units of measured luminance sky sigma (`black = black_sigma * sigma_L`, e.g. `0.5`).
+    /// Black-point offset in units of measured luminance sky sigma (`black = black_sigma * sigma_L`, e.g. `0.5`; set `0.0` with negative `minimum` to preserve sky noise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub black_sigma: Option<f64>,
     #[serde(default = "lower")]
@@ -764,9 +870,12 @@ pub struct RgbRequest {
     /// PSF-match narrower bands to the broadest band for chroma ONLY (luminance keeps full sharpness).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psf_match_chroma: Option<bool>,
-    /// Optional automatic white balancing (`region` with optional `median_size`, `stars`, or `percentile`).
+    /// Optional white-balance strategy (`none`, `color` with per-band neutral `mags`, `region` with optional `median_size`, `stars`, or `percentile`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub white_balance: Option<artpop_io::preview::WhiteBalance>,
+    /// Set `true` to disable white balancing from a preset (equivalent to `white_balance: {"kind": "none"}`).
+    #[serde(default)]
+    pub disable_white_balance: bool,
     /// Optional Malin diffuse-light HDR compression strength (`0` = off, `0.5`–`0.8` resolves crowded cluster cores).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_diffuse_strength: Option<f64>,
@@ -776,7 +885,7 @@ pub struct RgbRequest {
     /// Percentile of the diffuse-light model above which HDR compression engages (default `99.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_diffuse_ref_percentile: Option<f64>,
-    /// Optional soft tanh highlight roll-off knee in `(0, 1)` (e.g. `0.70`) to prevent flat white cores.
+    /// Optional soft tanh highlight roll-off knee in `(0, 1)` (e.g. `0.70` or `0.80`) applied to asinh-stretched luminance before clamping to `[0, 1]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_highlight_rolloff: Option<f64>,
     /// Optional Gaussian sigma (in output pixels) for chroma-only smoothing while preserving sharp luminance.
@@ -797,6 +906,12 @@ pub struct RgbRequest {
     /// Optional bright-star halo desaturation for stars with filter-mismatched outer PSF wings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tame_halos: Option<artpop_io::preview::HaloTaming>,
+    /// Optional native-pixel crop region `{x0, y0, width, height}` applied after full-frame `auto_sky` and before downsampling/stretching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<artpop_io::preview::CropRegion>,
+    /// Output PNG channel bit depth: `8` (default) or `16` (48-bit RGB for downstream processing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
     /// Optional output PNG file path written directly alongside the preview artifact (no extra `artifact.export` step needed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
@@ -829,6 +944,8 @@ pub fn resolve_rgb_preset(preset: Option<RgbPreset>) -> (f64, f64, artpop_io::pr
                 neutral_shadows: Some(0.12),
                 desaturate_cores: Some(0.88),
                 tame_halos: None,
+                crop: None,
+                bit_depth: None,
             },
         ),
         Some(RgbPreset::Galaxy) => (
@@ -851,6 +968,8 @@ pub fn resolve_rgb_preset(preset: Option<RgbPreset>) -> (f64, f64, artpop_io::pr
                 neutral_shadows: Some(0.10),
                 desaturate_cores: None,
                 tame_halos: None,
+                crop: None,
+                bit_depth: None,
             },
         ),
         Some(RgbPreset::WideMosaic) => (
@@ -873,6 +992,8 @@ pub fn resolve_rgb_preset(preset: Option<RgbPreset>) -> (f64, f64, artpop_io::pr
                 neutral_shadows: Some(0.14),
                 desaturate_cores: Some(0.88),
                 tame_halos: Some(HaloTaming { threshold: 15.0, radius: 60.0, strength: 0.85 }),
+                crop: None,
+                bit_depth: None,
             },
         ),
         Some(RgbPreset::Lupton) | None => (q8(), stretch5(), RgbAdvancedOptions::default()),
@@ -893,6 +1014,30 @@ fn infer_wavelength_um(explicit: Option<f64>, bandpass: Option<&str>, meta: &Val
         .and_then(artpop_io::preview::filter_wavelength_um)
 }
 
+/// Exact native-pixel empty-sky 1σ noise from an artificial observation's metadata
+/// (`calibration * sqrt(sky_counts + read_noise^2)` for `"image"`, or `sqrt(...)` for `"raw_counts"`).
+fn infer_known_sky_sigma(loaded: &LoadedImage, plane: Option<&str>) -> Option<f64> {
+    if loaded.kind != "observation" || loaded.meta.get("kind").and_then(Value::as_str) != Some("artificial") {
+        return None;
+    }
+    let plane_name = plane.unwrap_or("image");
+    let sky = loaded.meta.get("sky_counts").and_then(Value::as_f64)?;
+    let rn = loaded.meta.get("read_noise").and_then(Value::as_f64)?;
+    let var_counts = sky + rn * rn;
+    if !(var_counts >= 0.0 && var_counts.is_finite()) {
+        return None;
+    }
+    match plane_name {
+        "image" => {
+            let cal = loaded.meta.get("calibration").and_then(Value::as_f64)?;
+            let sig = cal.abs() * var_counts.sqrt();
+            (sig.is_finite() && sig >= 0.0).then_some(sig)
+        }
+        "raw_counts" => Some(var_counts.sqrt()),
+        _ => None,
+    }
+}
+
 struct RenderedRgb {
     png: Vec<u8>,
     diag: artpop_io::preview::RgbDiagnostics,
@@ -910,7 +1055,7 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
         return Err(Error::invalid("/q", "q and stretch must be positive."));
     }
     let has_rgb = req.red.is_some() || req.green.is_some() || req.blue.is_some();
-    let (loaded, scales, wavelengths, hues, identity_3band, inputs, channels_meta) = match (&req.bands, has_rgb) {
+    let (loaded, scales, wavelengths, hues, known_sigs, identity_3band, inputs, channels_meta) = match (&req.bands, has_rgb) {
         (Some(_), true) => {
             return Err(Error::invalid("/bands", "Provide either `red`/`green`/`blue` OR `bands`, not both."));
         }
@@ -929,9 +1074,14 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
                 infer_wavelength_um(None, None, &g.meta),
                 infer_wavelength_um(None, None, &b.meta),
             ];
+            let ks = vec![
+                infer_known_sky_sigma(&r, r_ref.plane.as_deref()),
+                infer_known_sky_sigma(&g, g_ref.plane.as_deref()),
+                infer_known_sky_sigma(&b, b_ref.plane.as_deref()),
+            ];
             let inputs = vec![r_ref.artifact_id.clone(), g_ref.artifact_id.clone(), b_ref.artifact_id.clone()];
             let cmeta = json!([r_ref, g_ref, b_ref]);
-            (vec![r, g, b], req.scales.to_vec(), wls, vec![None; 3], true, inputs, cmeta)
+            (vec![r, g, b], req.scales.to_vec(), wls, vec![None; 3], ks, true, inputs, cmeta)
         }
         (Some(bands), false) => {
             if bands.len() < 2 {
@@ -944,10 +1094,12 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
             let mut scales = Vec::with_capacity(bands.len());
             let mut wls = Vec::with_capacity(bands.len());
             let mut hues = Vec::with_capacity(bands.len());
+            let mut ks = Vec::with_capacity(bands.len());
             let mut inputs = Vec::with_capacity(bands.len());
             for (i, b) in bands.iter().enumerate() {
                 let im = load_image_ref(ctx, &b.image, &format!("/bands/{i}/image"))?;
                 wls.push(infer_wavelength_um(b.wavelength_um, b.bandpass.as_deref(), &im.meta));
+                ks.push(infer_known_sky_sigma(&im, b.image.plane.as_deref()));
                 let mult = if bands.len() == 3 { req.scales[i] } else { 1.0 };
                 scales.push(b.scale * mult);
                 hues.push(b.hue_deg);
@@ -955,17 +1107,26 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
                 loaded.push(im);
             }
             let cmeta = serde_json::to_value(bands).unwrap_or(Value::Null);
-            (loaded, scales, wls, hues, false, inputs, cmeta)
+            (loaded, scales, wls, hues, ks, false, inputs, cmeta)
         }
     };
 
+    let resolved_wb = if req.disable_white_balance {
+        None
+    } else {
+        match req.white_balance.clone() {
+            Some(artpop_io::preview::WhiteBalance::None) => None,
+            Some(wb) => Some(wb),
+            None => base_adv.white_balance,
+        }
+    };
     let adv = artpop_io::preview::RgbAdvancedOptions {
         hue_range: req.hue_range.or(base_adv.hue_range),
         auto_sky: req.auto_sky.unwrap_or(base_adv.auto_sky),
         auto_stretch: req.auto_stretch.unwrap_or(if req.stretch.is_some() { false } else { base_adv.auto_stretch }),
         black_sigma: req.black_sigma.or(base_adv.black_sigma),
         psf_match_chroma: req.psf_match_chroma.unwrap_or(base_adv.psf_match_chroma),
-        white_balance: req.white_balance.clone().or(base_adv.white_balance),
+        white_balance: resolved_wb,
         hdr_diffuse_strength: req.hdr_diffuse_strength.or(base_adv.hdr_diffuse_strength),
         hdr_diffuse_scale: req.hdr_diffuse_scale.or(base_adv.hdr_diffuse_scale),
         hdr_diffuse_ref_percentile: req.hdr_diffuse_ref_percentile.or(base_adv.hdr_diffuse_ref_percentile),
@@ -976,6 +1137,8 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
         neutral_shadows: req.neutral_shadows.or(base_adv.neutral_shadows),
         desaturate_cores: req.desaturate_cores.or(base_adv.desaturate_cores),
         tame_halos: req.tame_halos.clone().or(base_adv.tame_halos),
+        crop: req.crop,
+        bit_depth: req.bit_depth,
     };
     let band_inputs: Vec<artpop_io::preview::BandInput<'_>> = loaded
         .iter()
@@ -985,6 +1148,7 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
             scale: scales[i],
             wavelength_um: wavelengths[i],
             hue_deg: hues[i],
+            known_sky_sigma: known_sigs[i],
         })
         .collect();
     let (png, diag) = artpop_io::preview::render_multiband_rgb(&band_inputs, identity_3band, q, stretch, req.minimum, req.origin, max_size, &adv)?;

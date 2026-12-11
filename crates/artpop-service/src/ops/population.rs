@@ -111,11 +111,15 @@ pub struct SamplingOptions {
     pub num_mass_edges: usize,
     /// Mass normalization only: `whole_batch` (ArtPop) or `nearest_target`.
     pub stopping: StoppingPolicy,
+    /// `artpop_012` (default, draws all stars with `initial_mass >= mass_limit`) or
+    /// `bright_intervals` (draws strictly from initial-mass intervals brighter than `mag_limit`,
+    /// avoiding ~90%+ wasted draws on faint post-AGB/WD tracks for massive galaxies).
+    pub mode: pop::SamplingMode,
 }
 
 impl Default for SamplingOptions {
     fn default() -> Self {
-        SamplingOptions { algorithm: SamplingAlgorithm::TabulatedInverse, num_mass_edges: DEFAULT_NUM_EDGES, stopping: StoppingPolicy::WholeBatch }
+        SamplingOptions { algorithm: SamplingAlgorithm::TabulatedInverse, num_mass_edges: DEFAULT_NUM_EDGES, stopping: StoppingPolicy::WholeBatch, mode: pop::SamplingMode::ArtPop012 }
     }
 }
 
@@ -134,6 +138,9 @@ pub struct BuildRequest {
     /// Sample only stars brighter than this; fainter light becomes unresolved moments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mag_limit: Option<MagLimitSpec>,
+    /// Sample discrete stars (`true`, default) or build an all-unresolved smooth-only population (`false`, no `mag_limit` or `ALL_UNRESOLVED` warning).
+    #[serde(default = "yes")]
+    pub resolved: bool,
     #[serde(default = "yes")]
     pub add_remnants: bool,
     #[serde(default)]
@@ -147,20 +154,46 @@ pub struct BuildRequest {
     pub label: Option<String>,
 }
 
+/// Resolve [`CountOrMass`] into core [`Normalization`] plus optional target-magnitude provenance.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_normalization(
+    norm: &CountOrMass,
+    iso: &Isochrone,
+    imf: &artpop_core::imf::Imf,
+    distance_pc: f64,
+    extinction: &[f64],
+    add_remnants: bool,
+    remnant_model: &RemnantModel,
+) -> Result<(Normalization, Option<Value>)> {
+    match norm {
+        CountOrMass::Count { value } => Ok((Normalization::Count { value: *value }, None)),
+        CountOrMass::CurrentMass { value, unit } => {
+            Ok((Normalization::CurrentMass { value: crate::units::mass_msun(&Quantity::new(*value, unit), "/normalization")? }, None))
+        }
+        CountOrMass::TotalMag { value, band, frame } => {
+            let eq_mass = pop::total_mag_to_current_mass(iso, imf, band, *value, *frame, distance_pc, extinction, add_remnants, remnant_model)?;
+            Ok((
+                Normalization::CurrentMass { value: eq_mass },
+                Some(json!({ "kind": "total_mag", "band": band, "value": value, "frame": frame, "equivalent_current_mass_msun": eq_mass })),
+            ))
+        }
+    }
+}
+
 pub fn build_recipe_population(ctx: &Ctx, req: &BuildRequest, stage_key: &str) -> Result<(crate::recipe::RecipePopulation, String, Option<crate::store::ArtifactRef>)> {
     build_recipe_population_opt(ctx, req, stage_key, true)
 }
 
 pub fn build_recipe_population_opt(ctx: &Ctx, req: &BuildRequest, stage_key: &str, persist_inline_iso: bool) -> Result<(crate::recipe::RecipePopulation, String, Option<crate::store::ArtifactRef>)> {
+    if !req.resolved && req.mag_limit.is_some() {
+        return Err(Error::invalid("/mag_limit", "Omit mag_limit when resolved is false (smooth-only mode)."));
+    }
     let (iso, iso_id, iso_ref) = resolve_isochrone_opt(ctx, &req.isochrone, "/isochrone", persist_inline_iso)?;
     let imf = req.imf.build()?;
     let distance_pc = crate::units::length_pc(&req.distance, "/distance")?;
     artpop_core::error::require_positive(distance_pc, "/distance/value", "Distance")?;
     let extinction = req.extinction_mag.resolve(&iso.filters, "/extinction_mag")?;
-    let normalization = match &req.normalization {
-        CountOrMass::Count { value } => Normalization::Count { value: *value },
-        CountOrMass::CurrentMass { value, unit } => Normalization::CurrentMass { value: crate::units::mass_msun(&Quantity::new(*value, unit), "/normalization")? },
-    };
+    let (normalization, norm_note) = resolve_normalization(&req.normalization, &iso, &imf, distance_pc, &extinction, req.add_remnants, &req.remnant_model)?;
     let mag_limit = match &req.mag_limit {
         Some(m) => {
             iso.filter_index(&m.band).map_err(|e| e.at("/mag_limit/band"))?;
@@ -180,18 +213,29 @@ pub fn build_recipe_population_opt(ctx: &Ctx, req: &BuildRequest, stage_key: &st
         distance_pc,
         extinction,
         mag_limit,
+        resolved: req.resolved,
         add_remnants: req.add_remnants,
         remnant_model: req.remnant_model,
         mass_tolerance: req.mass_tolerance,
         algorithm: req.sampling.algorithm,
         num_edges: req.sampling.num_mass_edges,
         stopping: req.sampling.stopping,
+        mode: req.sampling.mode,
         max_stars: ctx.exec.max_stars,
         label,
     };
-    let seed = ctx.seed()?;
-    let (comp, recipe) = pop::build_streaming(&spec, seed, stage_key)?;
-    if comp.sample_fraction.regime == pop::SamplingRegime::Unresolved {
+    // Purely smooth (`resolved: false`) populations perform zero RNG draws,
+    // so they work deterministically even without an explicit execution.seed.
+    let seed = if req.resolved || ctx.exec.seed.is_some() {
+        ctx.seed()?
+    } else {
+        artpop_core::rng::Seed(0)
+    };
+    let (mut comp, recipe) = pop::build_streaming(&spec, seed, stage_key)?;
+    if let Some(note) = norm_note {
+        comp.sampling["target_total_mag"] = note;
+    }
+    if req.resolved && comp.sample_fraction.regime == pop::SamplingRegime::Unresolved {
         ctx.warn("ALL_UNRESOLVED", "The magnitude limit is brighter than every isochrone star; the population is entirely unresolved light.");
     }
     let has_eep = iso.eep.is_some();
@@ -971,30 +1015,70 @@ pub struct SampleFractionRequest {
     pub isochrone: IsochroneInput,
     #[serde(default)]
     pub imf: ImfSpec,
-    pub mag_limit: MagLimitSpec,
+    /// Optional magnitude cutoff (if omitted with `normalization`, reports full-discrete counts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mag_limit: Option<MagLimitSpec>,
     #[serde(default = "ten_pc")]
     pub distance: Quantity,
     #[serde(default)]
     pub extinction_mag: Extinction,
+    /// Optional full `population.build` normalization to also predict expected drawn/kept/unresolved counts and `exceeds_max_stars`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalization: Option<CountOrMass>,
+    #[serde(default = "yes")]
+    pub resolved: bool,
+    #[serde(default = "yes")]
+    pub add_remnants: bool,
+    #[serde(default)]
+    pub remnant_model: RemnantModel,
+    #[serde(default = "tol")]
+    pub mass_tolerance: f64,
+    #[serde(default)]
+    pub sampling: SamplingOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 pub fn sample_fraction(ctx: &Ctx, req: SampleFractionRequest) -> Result<OpOutput> {
+    if req.mag_limit.is_none() && req.normalization.is_none() {
+        return Err(Error::invalid("/mag_limit", "Provide mag_limit (and optionally normalization to estimate drawn/kept star counts)."));
+    }
     let (iso, iso_id, iso_ref) = resolve_isochrone(ctx, &req.isochrone, "/isochrone")?;
     let imf = req.imf.build()?;
     let d = crate::units::length_pc(&req.distance, "/distance")?;
     let ext = req.extinction_mag.resolve(&iso.filters, "/extinction_mag")?;
-    let lim = MagLimit { magnitude: req.mag_limit.magnitude, band: req.mag_limit.band.clone(), frame: req.mag_limit.frame };
-    let f = pop::sample_fraction(&iso, &imf, Some(&lim), d, &ext)?;
-    let (brightest, faintest, frac_brighter) = pop::brighter_than_limit_stats(&iso, &imf, &lim, d, &ext)?;
-    let mut out = OpOutput::new(json!({
+    let lim = req.mag_limit.as_ref().map(|m| MagLimit { magnitude: m.magnitude, band: m.band.clone(), frame: m.frame });
+    let f = pop::sample_fraction(&iso, &imf, lim.as_ref(), d, &ext)?;
+    let (brightest, faintest, frac_brighter) = match &lim {
+        Some(l) => {
+            let (b, fn_, fb) = pop::brighter_than_limit_stats(&iso, &imf, l, d, &ext)?;
+            (Some(b), Some(fn_), fb)
+        }
+        None => (None, None, if req.resolved { 1.0 } else { 0.0 }),
+    };
+    let mut res = json!({
         "isochrone_artifact_id": iso_id,
         "sample_fraction": f,
         "distance_modulus": pop::distance_modulus(d),
         "brightest_apparent_mag": brightest,
         "faintest_apparent_mag": faintest,
         "frac_num_brighter_than_limit": frac_brighter,
-        "note": "sample_fraction follows ArtPop 0.1.2 (all live stars with initial_mass >= mass_limit, including faint post-AGB/WD tracks); frac_num_brighter_than_limit counts only live stars strictly brighter than mag_limit."
-    }));
+        "note": "sample_fraction follows ArtPop 0.1.2 (all live stars with initial_mass >= mass_limit, including faint post-AGB/WD tracks); frac_num_brighter_than_limit counts only live stars strictly brighter than mag_limit. Pass sampling.mode = \"bright_intervals\" in population.build to draw strictly from bright intervals."
+    });
+    if let Some(ref norm_spec) = req.normalization {
+        let (norm, norm_note) = resolve_normalization(norm_spec, &iso, &imf, d, &ext, req.add_remnants, &req.remnant_model)?;
+        let est = pop::estimate_population(&iso, &imf, norm, d, &ext, lim.as_ref(), req.resolved, req.add_remnants, &req.remnant_model, req.sampling.mode, ctx.exec.max_stars)?;
+        res["expected_draws"] = json!(est.expected_draws);
+        res["expected_kept_stars"] = json!(est.expected_kept_stars);
+        res["expected_unresolved_stars"] = json!(est.expected_unresolved_stars);
+        res["bright_intervals_expected_draws"] = json!(est.bright_intervals_expected_draws);
+        res["exceeds_max_stars"] = json!(est.exceeds_max_stars);
+        res["max_stars"] = json!(est.max_stars);
+        if let Some(note) = norm_note {
+            res["target_total_mag"] = note;
+        }
+    }
+    let mut out = OpOutput::new(res);
     if let Some(r) = iso_ref {
         out = out.with(r);
     }
