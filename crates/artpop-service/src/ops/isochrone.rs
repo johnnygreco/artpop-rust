@@ -422,9 +422,24 @@ pub fn mist_isochrone(ctx: &Ctx, req: &MistRequest) -> Result<Isochrone> {
                     "photometric_system": system,
                     "rotation": req.rotation,
                 });
-                let fetch_afes: Vec<f64> = if !missing_afes.is_empty() { missing_afes.clone() } else { needed_afes.clone() };
+                let mut missing_corner_afes: Vec<f64> = Vec::new();
+                for &(_f, a) in &missing_corners {
+                    if !missing_corner_afes.iter().any(|&ma| (ma - a).abs() < 1e-6) {
+                        missing_corner_afes.push(a);
+                    }
+                }
+                let fetch_afes: Vec<f64> = if !missing_corner_afes.is_empty() {
+                    missing_corner_afes
+                } else if !missing_afes.is_empty() {
+                    missing_afes.clone()
+                } else {
+                    needed_afes.clone()
+                };
                 fetch_req["alpha_enhancements"] = json!(fetch_afes);
-                if have_rot && missing_afes.is_empty() && !missing_fehs.is_empty() {
+                let has_missing_on_existing_afe = missing_corners
+                    .iter()
+                    .any(|&(_f, a)| !missing_afes.iter().any(|&ma| (ma - a).abs() < 1e-6));
+                if have_rot && has_missing_on_existing_afe && !missing_fehs.is_empty() {
                     fetch_req["feh_values"] = json!(missing_fehs);
                 }
                 return Err(Error::new(

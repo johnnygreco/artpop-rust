@@ -33,6 +33,8 @@ pub const FAST_MIRROR_SYSTEMS: &[&str] = &[
     "HSC",
     "UBVRIplus",
 ];
+pub const FAST_MIRROR_ROTATIONS: &[f64] = &[0.4];
+pub const FAST_MIRROR_AFES: &[f64] = &[0.0, 0.4];
 
 /// Canonical MIST v1.2 archive directory (`<base>/MIST_v1.2_vvcrit<rot>_<SYSTEM>.txz`).
 pub const DEFAULT_MIST_V1_2_BASE_URL: &str = "https://mist.science/data/tarballs_v1.2";
@@ -240,7 +242,7 @@ pub fn read_verified_parse<T: Send>(m: &DatasetManifest, name: &str, parse: impl
     })?;
     let p = m.root.join(name);
     let bytes = std::fs::read(&p).map_err(|e| Error::new(ErrorCode::DataMissing, format!("Cannot read {}: {e}", p.display())))?;
-    let corrupt = || Error::new(ErrorCode::DataCorrupt, format!("{} does not match its registered size/digest; re-run data.verify or data.import.", p.display()));
+    let corrupt = || Error::new(ErrorCode::DataCorrupt, format!("{} does not match its registered size/digest; re-run data.verify, data.import, or data.fetch with force=true.", p.display()));
     if bytes.len() as u64 != entry.bytes {
         return Err(corrupt());
     }
@@ -515,14 +517,20 @@ pub fn list(ctx: &Ctx, req: ListRequest) -> Result<OpOutput> {
         .iter()
         .filter(|s| req.photometric_system.as_deref().is_none_or(|q| matches_filter(s, q)))
         .map(|s| {
-            json!({
+            let mirrored = FAST_MIRROR_SYSTEMS.contains(s);
+            let mut item = json!({
                 "dataset_id": dataset_id_for(MistVersion::V2_5, 0.4, s),
                 "version": "2.5",
                 "photometric_system": s,
                 "rotations": mist::ROTATIONS,
                 "alpha_enhancements": mist::afe_grid_for(MistVersion::V2_5),
-                "fast_mirror": FAST_MIRROR_SYSTEMS.contains(s),
-            })
+                "fast_mirror": mirrored,
+            });
+            if mirrored {
+                item["fast_mirror_rotations"] = json!(FAST_MIRROR_ROTATIONS);
+                item["fast_mirror_alpha_enhancements"] = json!(FAST_MIRROR_AFES);
+            }
+            item
         })
         .collect();
     for s in &catalog.systems {
@@ -543,6 +551,8 @@ pub fn list(ctx: &Ctx, req: ListRequest) -> Result<OpOutput> {
         "default_mist_version": mist::DEFAULT_MIST_VERSION,
         "fast_mirror_index_url": resolve_mirror_index_url(&None),
         "fast_mirror_systems": FAST_MIRROR_SYSTEMS,
+        "fast_mirror_rotations": FAST_MIRROR_ROTATIONS,
+        "fast_mirror_alpha_enhancements": FAST_MIRROR_AFES,
         "registered": sets,
         "available_remote": remote,
     })))
@@ -646,10 +656,12 @@ pub struct FetchRequest {
     /// Override the fast-mirror `mist-v2.5-index.json` URL (also configurable via `ARTPOP_MIST_MIRROR_URL`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_index_url: Option<String>,
-    /// Pinned archive SHA-256 (for upstream `.txz` downloads); when absent on upstream fetches the computed digest is recorded and a warning issued.
+    /// Pinned archive SHA-256 for upstream `.txz` downloads (in `"auto"` mode, setting this targets
+    /// upstream directly; incompatible with `source: "mirror"`, which verifies per-file index digests).
     #[serde(default)]
     pub expected_sha256: Option<String>,
-    /// Override the upstream archive base URL (disables automatic mirror lookup unless `source: "mirror"`).
+    /// Override the upstream archive base URL (in `"auto"` mode, disables automatic mirror lookup
+    /// unless `mirror_index_url` is also given or `source: "mirror"`).
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
@@ -768,13 +780,14 @@ enum MirrorOutcome {
     Unavailable(String),
 }
 
-fn http_agent(recv_body_secs: u64) -> ureq::Agent {
-    let cfg = ureq::config::Config::builder()
-        .timeout_connect(Some(std::time::Duration::from_secs(15)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
-        .timeout_recv_body(Some(std::time::Duration::from_secs(recv_body_secs)))
-        .build();
-    ureq::Agent::new_with_config(cfg)
+fn http_agent(recv_body_secs: Option<u64>) -> ureq::Agent {
+    let mut b = ureq::config::Config::builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(60)));
+    if let Some(secs) = recv_body_secs {
+        b = b.timeout_recv_body(Some(std::time::Duration::from_secs(secs)));
+    }
+    ureq::Agent::new_with_config(b.build())
 }
 
 fn is_retryable_ureq_err(err: &ureq::Error) -> bool {
@@ -785,22 +798,30 @@ fn is_retryable_ureq_err(err: &ureq::Error) -> bool {
     }
 }
 
-fn read_existing_verified_v2_5(dir: &Path, id: &str, final_dir: &Path) -> std::collections::BTreeMap<String, FileEntry> {
+/// Read manifest entries whose files are currently present in `final_dir` with matching byte length.
+/// (Size-only fast check; full SHA-256 verification runs on every read or via `data.verify` / `force=true`.)
+fn read_existing_present_v2_5(dir: &Path, id: &str, final_dir: &Path) -> (std::collections::BTreeMap<String, FileEntry>, Option<PathBuf>) {
     let mut by_name = std::collections::BTreeMap::new();
-    if final_dir.is_dir()
-        && let Ok(existing_bytes) = std::fs::read(manifest_path(dir, id))
+    let mut replaced_import_root = None;
+    if let Ok(existing_bytes) = std::fs::read(manifest_path(dir, id))
         && let Ok(existing_manifest) = serde_json::from_slice::<DatasetManifest>(&existing_bytes)
     {
-        for f in existing_manifest.files {
-            if std::fs::metadata(final_dir.join(&f.name)).is_ok_and(|meta| meta.is_file() && meta.len() == f.bytes) {
-                by_name.insert(f.name.clone(), f);
+        if existing_manifest.root != final_dir {
+            replaced_import_root = Some(existing_manifest.root);
+        } else if final_dir.is_dir() {
+            for f in existing_manifest.files {
+                if std::fs::metadata(final_dir.join(&f.name)).is_ok_and(|meta| meta.is_file() && meta.len() == f.bytes) {
+                    by_name.insert(f.name.clone(), f);
+                }
             }
         }
     }
-    by_name
+    (by_name, replaced_import_root)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_v2_5_entries(
+    ctx: &Ctx,
     dir: &Path,
     id: &str,
     final_dir: &Path,
@@ -809,8 +830,18 @@ fn commit_v2_5_entries(
     system: String,
     new_entries: Vec<FileEntry>,
 ) -> Result<DatasetManifest> {
+    let (mut by_name, replaced_import_root) = read_existing_present_v2_5(dir, id, final_dir);
+    if let Some(old_root) = replaced_import_root {
+        ctx.warn(
+            "IMPORTED_ROOT_REPLACED",
+            format!(
+                "Existing manifest for {id} pointed to imported directory {}; data.fetch registered newly downloaded files under {}.",
+                old_root.display(),
+                final_dir.display()
+            ),
+        );
+    }
     let merged_entries = if final_dir.is_dir() {
-        let mut by_name = read_existing_verified_v2_5(dir, id, final_dir);
         for f in new_entries {
             let src = extract_dir.join(&f.name);
             let dst = final_dir.join(&f.name);
@@ -835,16 +866,35 @@ fn download_mirror_file(
     if item.name.contains('/') || item.name.contains('\\') || item.name.contains("..") {
         return Err(Error::new(ErrorCode::DataCorrupt, format!("Mirror entry has unsafe filename '{}'.", item.name)));
     }
-    let Some((_f_feh, _f_afe, _f_rot, file_sys)) = mist::parse_v2_5_filename(&item.name) else {
+    let Some((f_feh, f_afe, f_rot, file_sys)) = mist::parse_v2_5_filename(&item.name) else {
         return Err(Error::new(ErrorCode::DataCorrupt, format!("Mirror entry '{}' is not a valid MIST v2.5 filename.", item.name)));
     };
     let can_sys = mist::canonical_v2_5_system(&file_sys).unwrap_or(file_sys.as_str());
     if can_sys != expected_system {
         return Err(Error::new(ErrorCode::ModelAlignment, format!("Mirror file '{}' belongs to '{can_sys}', expected '{expected_system}'.", item.name)));
     }
+    let expected_name = mist::file_name_for(MistVersion::V2_5, f_feh, f_afe, f_rot, expected_system);
+    if item.name != expected_name {
+        return Err(Error::new(
+            ErrorCode::DataCorrupt,
+            format!("Mirror entry filename '{}' does not match canonical MIST v2.5 name '{expected_name}'.", item.name),
+        ));
+    }
+    if (f_feh - item.feh).abs() > 1e-6 || (f_afe - item.afe).abs() > 1e-6 || (f_rot - item.rotation).abs() > 1e-6 {
+        return Err(Error::new(
+            ErrorCode::DataCorrupt,
+            format!(
+                "Mirror index metadata for '{}' (feh={}, afe={}, rot={}) disagrees with filename (feh={f_feh}, afe={f_afe}, rot={f_rot}).",
+                item.name, item.feh, item.afe, item.rotation
+            ),
+        ));
+    }
 
     let url = format!("{}/{}", asset_base_url.trim_end_matches('/'), item.asset.trim_start_matches('/'));
-    let max_comp = item.compressed_bytes.saturating_add(1024).max(16 * 1024 * 1024);
+    // Allow reading up to compressed_bytes + 1 so an oversized body fails immediately as DataCorrupt
+    // instead of hitting ureq's body limit and retrying as a NetworkError.
+    let read_cap = item.compressed_bytes.saturating_add(1);
+    let body_limit = item.compressed_bytes.saturating_add(4096).max(16 * 1024 * 1024);
     let mut last_err: Option<Error> = None;
     let mut compressed = Vec::new();
     for attempt in 0..3u32 {
@@ -857,10 +907,16 @@ fn download_mirror_file(
                     last_err = Some(Error::new(ErrorCode::NetworkError, format!("Download of {url} returned HTTP {}.", resp.status())));
                     continue;
                 }
-                let mut reader = resp.into_body().into_with_config().limit(max_comp).reader();
+                let mut reader = resp.into_body().into_with_config().limit(body_limit).reader().take(read_cap);
                 compressed.clear();
                 match reader.read_to_end(&mut compressed) {
                     Ok(_) => {
+                        if compressed.len() as u64 > item.compressed_bytes {
+                            return Err(Error::new(
+                                ErrorCode::DataCorrupt,
+                                format!("Mirror asset '{}' exceeded declared size ({} bytes).", item.asset, item.compressed_bytes),
+                            ));
+                        }
                         last_err = None;
                         break;
                     }
@@ -946,7 +1002,16 @@ fn download_mirror_file(
     if !header_matches_system(&h.photometric_system, expected_system) {
         return Err(Error::new(ErrorCode::ModelAlignment, format!("{} header ({}) does not match system '{expected_system}'.", item.name, h.photometric_system)));
     }
-    Ok(FileEntry { name: item.name.clone(), bytes: written, sha256: file_sha, feh: h.feh, afe: h.afe, rotation: h.v_vcrit })
+    if (h.feh - f_feh).abs() > 1e-4 || (h.afe - f_afe).abs() > 1e-4 || (h.v_vcrit - f_rot).abs() > 1e-4 {
+        return Err(Error::new(
+            ErrorCode::ModelAlignment,
+            format!(
+                "{} header values (feh={}, afe={}, v/vcrit={}) disagree with filename (feh={f_feh}, afe={f_afe}, rot={f_rot}).",
+                item.name, h.feh, h.afe, h.v_vcrit
+            ),
+        ));
+    }
+    Ok(FileEntry { name: item.name.clone(), bytes: written, sha256: file_sha, feh: f_feh, afe: f_afe, rotation: f_rot })
 }
 
 fn try_fetch_v2_5_mirror(
@@ -962,7 +1027,7 @@ fn try_fetch_v2_5_mirror(
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     let index_url = resolve_mirror_index_url(mirror_override);
-    let idx_agent = http_agent(30);
+    let idx_agent = http_agent(Some(30));
     let index_resp = match idx_agent.get(&index_url).call() {
         Ok(r) if r.status() == 200 => r,
         Ok(r) => {
@@ -1050,7 +1115,11 @@ fn try_fetch_v2_5_mirror(
         total_uncompressed as f64 / (1024.0 * 1024.0),
     );
 
-    let agent = http_agent(120);
+    // Scale per-asset body timeout to the largest compressed asset (~64 KiB/s floor) so slow links
+    // sharing 6 workers do not trip a fixed 120 s total body timeout.
+    let max_asset_comp = matched.iter().map(|f| f.compressed_bytes).max().unwrap_or(0);
+    let body_timeout_secs = 60u64.saturating_add(max_asset_comp / (64 * 1024)).clamp(120, 3600);
+    let agent = http_agent(Some(body_timeout_secs));
     let next_idx = AtomicUsize::new(0);
     let done_files = AtomicUsize::new(0);
     let done_comp = AtomicU64::new(0);
@@ -1106,6 +1175,10 @@ fn try_fetch_v2_5_mirror(
     });
 
     if let Some(err) = first_err.into_inner().unwrap() {
+        // In auto mode, fall back to upstream on network/404 asset failures; keep integrity/limit errors fatal.
+        if !strict && err.code == ErrorCode::NetworkError {
+            return Ok(MirrorOutcome::Unavailable(err.message));
+        }
         return Err(err);
     }
     let entries = results.into_inner().unwrap();
@@ -1237,6 +1310,15 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     if req.source == FetchSource::Mirror && ver == MistVersion::V1_2 {
         return Err(Error::invalid("/source", "Fast mirror only hosts MIST v2.5; pass source=\"upstream\" or version=\"2.5\"."));
     }
+    if req.source == FetchSource::Mirror && req.expected_sha256.is_some() {
+        return Err(Error::invalid(
+            "/expected_sha256",
+            "expected_sha256 pins an upstream .txz archive and cannot be combined with source=\"mirror\" (mirror files are verified against pinned per-file SHA-256 digests in the mirror index).",
+        ));
+    }
+    if ver == MistVersion::V1_2 && req.mirror_index_url.is_some() {
+        return Err(Error::invalid("/mirror_index_url", "mirror_index_url is only supported for MIST v2.5."));
+    }
 
     let eff_rot = req.rotation.unwrap_or(0.4);
     let dir = data_dir(ctx, &req.data_dir, "/data_dir")?;
@@ -1298,7 +1380,7 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
         let existing_files = if req.force {
             std::collections::BTreeMap::new()
         } else {
-            read_existing_verified_v2_5(&dir, &id, &final_dir)
+            read_existing_present_v2_5(&dir, &id, &final_dir).0
         };
         let needed_targets: Vec<(f64, f64, f64)> = all_targets
             .into_iter()
@@ -1313,7 +1395,7 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
         match try_fetch_v2_5_mirror(&id, &system, &needed_targets, &extract_dir, limit, &req.mirror_index_url, req.source == FetchSource::Mirror)? {
             MirrorOutcome::Fetched { entries, index_url, compressed_bytes } => {
                 let downloaded_count = entries.len();
-                let mut m = commit_v2_5_entries(&dir, &id, &final_dir, &extract_dir, &grid_name, system, entries)?;
+                let mut m = commit_v2_5_entries(ctx, &dir, &id, &final_dir, &extract_dir, &grid_name, system, entries)?;
                 m.source_url = Some(index_url.clone());
                 m.archive_sha256 = None;
                 m.archive_bytes = Some(compressed_bytes);
@@ -1347,7 +1429,10 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     };
 
     eprintln!("[artpop-rust data.fetch] downloading {url} ...");
-    let resp = ureq::get(&url)
+    // Bound connect & response-header timeouts while leaving body transfer unbounded for multi-GB archives.
+    let upstream_agent = http_agent(None);
+    let resp = upstream_agent
+        .get(&url)
         .call()
         .map_err(|e| Error::new(ErrorCode::NetworkError, format!("Download of {url} failed: {e}")).with_details(json!({ "url": url })))?;
     if resp.status() != 200 {
@@ -1471,7 +1556,7 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
             let (hasher_bytes, digest) = dl_res?;
             let new_entries = extract_res?;
             verify_archive_digest(ctx, &id, &url, &digest, req.expected_sha256.as_deref())?;
-            let manifest = commit_v2_5_entries(&dir, &id, &final_dir, &extract_dir, &grid_name, system, new_entries)?;
+            let manifest = commit_v2_5_entries(ctx, &dir, &id, &final_dir, &extract_dir, &grid_name, system, new_entries)?;
             (manifest, hasher_bytes, digest)
         }
     };
@@ -1546,37 +1631,43 @@ fn extract_txz_v1_2(archive: &Path, dest: &Path, max_bytes: u64) -> Result<()> {
     let mut count = 0u64;
     let mut files_done = 0u64;
     let mut last_report = std::time::Instant::now();
-    for entry in tar.entries().map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Archive is not a valid tar.xz: {e}")))? {
-        let mut entry = entry.map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Corrupt archive entry: {e}")))?;
-        let path = entry.path().map_err(|e| Error::new(ErrorCode::DataCorrupt, e.to_string()))?.to_path_buf();
-        if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive entry escapes the destination: {}", path.display())));
-        }
-        count += 1;
-        if count > 100_000 {
-            return Err(Error::new(ErrorCode::ResourceLimit, "Archive has too many entries."));
-        }
-        let kind = entry.header().entry_type();
-        let out = dest.join(&path);
-        if kind.is_dir() {
-            std::fs::create_dir_all(&out).map_err(|e| Error::io(e.to_string()))?;
-        } else if kind.is_file() {
-            total += entry.header().size().unwrap_or(0);
-            if total > max_bytes {
-                return Err(Error::new(ErrorCode::ResourceLimit, "Archive expands beyond max_extracted_bytes.").with_details(json!({ "max_extracted_bytes": max_bytes })));
+    {
+        for entry in tar.entries().map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Archive is not a valid tar.xz: {e}")))? {
+            let mut entry = entry.map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Corrupt archive entry: {e}")))?;
+            let path = entry.path().map_err(|e| Error::new(ErrorCode::DataCorrupt, e.to_string()))?.to_path_buf();
+            if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive entry escapes the destination: {}", path.display())));
             }
-            if let Some(parent) = out.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| Error::io(e.to_string()))?;
+            count += 1;
+            if count > 100_000 {
+                return Err(Error::new(ErrorCode::ResourceLimit, "Archive has too many entries."));
             }
-            let mut w = std::fs::File::create(&out).map_err(|e| Error::io(e.to_string()))?;
-            std::io::copy(&mut entry, &mut w).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Extraction failed: {e}")))?;
-            files_done += 1;
-            if last_report.elapsed() >= std::time::Duration::from_secs(2) {
-                eprintln!("[artpop-rust data.fetch] extracting v1.2: {files_done} files ({:.1} MiB)", total as f64 / (1024.0 * 1024.0));
-                last_report = std::time::Instant::now();
+            let kind = entry.header().entry_type();
+            let out = dest.join(&path);
+            if kind.is_dir() {
+                std::fs::create_dir_all(&out).map_err(|e| Error::io(e.to_string()))?;
+            } else if kind.is_file() {
+                total += entry.header().size().unwrap_or(0);
+                if total > max_bytes {
+                    return Err(Error::new(ErrorCode::ResourceLimit, "Archive expands beyond max_extracted_bytes.").with_details(json!({ "max_extracted_bytes": max_bytes })));
+                }
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| Error::io(e.to_string()))?;
+                }
+                let mut w = std::fs::File::create(&out).map_err(|e| Error::io(e.to_string()))?;
+                std::io::copy(&mut entry, &mut w).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Extraction failed: {e}")))?;
+                files_done += 1;
+                if last_report.elapsed() >= std::time::Duration::from_secs(2) {
+                    eprintln!("[artpop-rust data.fetch] extracting v1.2: {files_done} files ({:.1} MiB)", total as f64 / (1024.0 * 1024.0));
+                    last_report = std::time::Instant::now();
+                }
             }
         }
     }
+    // Drain through the XZ decoder to verify the trailing block CRC and stream footer/index.
+    let mut xz = tar.into_inner();
+    std::io::copy(&mut xz, &mut std::io::sink())
+        .map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("XZ stream integrity check failed: {e}")))?;
     Ok(())
 }
 
@@ -1599,77 +1690,83 @@ fn extract_txz_v2_5_reader<R: Read>(
     let mut out_entries = Vec::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut last_report = std::time::Instant::now();
-    for entry in tar.entries().map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Archive is not a valid tar.xz: {e}")))? {
-        let mut entry = entry.map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Corrupt archive entry: {e}")))?;
-        let path = entry.path().map_err(|e| Error::new(ErrorCode::DataCorrupt, e.to_string()))?.to_path_buf();
-        if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive entry escapes the destination: {}", path.display())));
-        }
-        count += 1;
-        if count > 100_000 {
-            return Err(Error::new(ErrorCode::ResourceLimit, "Archive has too many entries."));
-        }
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()).map(String::from) else {
-            continue;
-        };
-        let Some((feh, afe, rot, file_sys)) = mist::parse_v2_5_filename(&fname) else {
-            continue;
-        };
-        if let Some(rf) = rot_filter
-            && (rot - rf).abs() > 1e-6
-        {
-            continue;
-        }
-        if let Some(afes) = afe_filter
-            && !afes.iter().any(|&a| (a - afe).abs() < 1e-6)
-        {
-            continue;
-        }
-        if let Some(fehs) = feh_filter
-            && !fehs.iter().any(|&f| (f - feh).abs() < 1e-6)
-        {
-            continue;
-        }
-        let can_sys = mist::canonical_v2_5_system(&file_sys).unwrap_or(file_sys.as_str());
-        if can_sys != expected_system {
-            return Err(Error::new(ErrorCode::ModelAlignment, format!("Archive file {fname} belongs to '{can_sys}', expected '{expected_system}'.")));
-        }
-        let sz = entry.header().size().unwrap_or(0);
-        total += sz;
-        if total > max_bytes {
-            return Err(Error::new(ErrorCode::ResourceLimit, "Archive expands beyond max_extracted_bytes; pass rotation/alpha_enhancements/feh_values to extract a subset or raise max_extracted_bytes.")
-                .with_details(json!({ "max_extracted_bytes": max_bytes })));
-        }
-        let out_path = dest.join(&fname);
-        let mut w = std::fs::File::create(&out_path).map_err(|e| Error::io(e.to_string()))?;
-        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-        let mut written = 0u64;
-        let mut head_buf = Vec::with_capacity(4096);
-        loop {
-            let n = entry.read(&mut buf).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Extraction failed for {fname}: {e}")))?;
-            if n == 0 {
-                break;
+    {
+        for entry in tar.entries().map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Archive is not a valid tar.xz: {e}")))? {
+            let mut entry = entry.map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Corrupt archive entry: {e}")))?;
+            let path = entry.path().map_err(|e| Error::new(ErrorCode::DataCorrupt, e.to_string()))?.to_path_buf();
+            if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive entry escapes the destination: {}", path.display())));
             }
-            if head_buf.len() < 4096 {
-                let take = (4096 - head_buf.len()).min(n);
-                head_buf.extend_from_slice(&buf[..take]);
+            count += 1;
+            if count > 100_000 {
+                return Err(Error::new(ErrorCode::ResourceLimit, "Archive has too many entries."));
             }
-            sha2::Digest::update(&mut hasher, &buf[..n]);
-            std::io::Write::write_all(&mut w, &buf[..n]).map_err(|e| Error::io(e.to_string()))?;
-            written += n as u64;
-        }
-        let head = std::str::from_utf8(&head_buf).map_err(|_| Error::new(ErrorCode::DataCorrupt, format!("{fname} is not UTF-8.")))?;
-        let h = mist::parse_header(head).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{fname}: {}", err.message)))?;
-        let file_sha: String = sha2::Digest::finalize(hasher).iter().map(|b| format!("{b:02x}")).collect();
-        out_entries.push(FileEntry { name: fname, bytes: written, sha256: file_sha, feh: h.feh, afe: h.afe, rotation: h.v_vcrit });
-        if last_report.elapsed() >= std::time::Duration::from_secs(2) {
-            eprintln!("[artpop-rust data.fetch] extracting v2.5 {expected_system}: {} files ({:.1} MiB)", out_entries.len(), total as f64 / (1024.0 * 1024.0));
-            last_report = std::time::Instant::now();
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()).map(String::from) else {
+                continue;
+            };
+            let Some((feh, afe, rot, file_sys)) = mist::parse_v2_5_filename(&fname) else {
+                continue;
+            };
+            if let Some(rf) = rot_filter
+                && (rot - rf).abs() > 1e-6
+            {
+                continue;
+            }
+            if let Some(afes) = afe_filter
+                && !afes.iter().any(|&a| (a - afe).abs() < 1e-6)
+            {
+                continue;
+            }
+            if let Some(fehs) = feh_filter
+                && !fehs.iter().any(|&f| (f - feh).abs() < 1e-6)
+            {
+                continue;
+            }
+            let can_sys = mist::canonical_v2_5_system(&file_sys).unwrap_or(file_sys.as_str());
+            if can_sys != expected_system {
+                return Err(Error::new(ErrorCode::ModelAlignment, format!("Archive file {fname} belongs to '{can_sys}', expected '{expected_system}'.")));
+            }
+            let sz = entry.header().size().unwrap_or(0);
+            total += sz;
+            if total > max_bytes {
+                return Err(Error::new(ErrorCode::ResourceLimit, "Archive expands beyond max_extracted_bytes; pass rotation/alpha_enhancements/feh_values to extract a subset or raise max_extracted_bytes.")
+                    .with_details(json!({ "max_extracted_bytes": max_bytes })));
+            }
+            let out_path = dest.join(&fname);
+            let mut w = std::fs::File::create(&out_path).map_err(|e| Error::io(e.to_string()))?;
+            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+            let mut written = 0u64;
+            let mut head_buf = Vec::with_capacity(4096);
+            loop {
+                let n = entry.read(&mut buf).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Extraction failed for {fname}: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                if head_buf.len() < 4096 {
+                    let take = (4096 - head_buf.len()).min(n);
+                    head_buf.extend_from_slice(&buf[..take]);
+                }
+                sha2::Digest::update(&mut hasher, &buf[..n]);
+                std::io::Write::write_all(&mut w, &buf[..n]).map_err(|e| Error::io(e.to_string()))?;
+                written += n as u64;
+            }
+            let head = std::str::from_utf8(&head_buf).map_err(|_| Error::new(ErrorCode::DataCorrupt, format!("{fname} is not UTF-8.")))?;
+            let h = mist::parse_header(head).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{fname}: {}", err.message)))?;
+            let file_sha: String = sha2::Digest::finalize(hasher).iter().map(|b| format!("{b:02x}")).collect();
+            out_entries.push(FileEntry { name: fname, bytes: written, sha256: file_sha, feh: h.feh, afe: h.afe, rotation: h.v_vcrit });
+            if last_report.elapsed() >= std::time::Duration::from_secs(2) {
+                eprintln!("[artpop-rust data.fetch] extracting v2.5 {expected_system}: {} files ({:.1} MiB)", out_entries.len(), total as f64 / (1024.0 * 1024.0));
+                last_report = std::time::Instant::now();
+            }
         }
     }
+    // Drain through the XZ decoder to verify the trailing block CRC and stream footer/index.
+    let mut xz = tar.into_inner();
+    std::io::copy(&mut xz, &mut std::io::sink())
+        .map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("XZ stream integrity check failed: {e}")))?;
     if out_entries.is_empty() {
         return Err(Error::new(ErrorCode::DataCorrupt, format!("Archive contained no matching MIST v2.5 files for '{expected_system}'.")));
     }

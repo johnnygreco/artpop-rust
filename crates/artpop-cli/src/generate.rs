@@ -582,7 +582,7 @@ pub fn render_brief(opts: &GenerateOptions) -> (String, Value) {
     if opts.installed_datasets.is_empty() {
         if out_of_scope_hint.is_none() {
             md.push_str(&format!(
-                "  - **Installed MIST grids:** none yet — fetch MIST v2.5 on demand via `{}` (hero telescopes `LSST`, `Roman`, `HST_ACS_WFC`, `JWST`, `HSC`, `UBVRIplus` pull per-composition `.zst` files from the fast mirror in seconds — pass `--set 'feh_values=[-1.5]'` to fetch only specific `[Fe/H]` points; other systems stream from `mist.science` with live progress on `stderr`).\n",
+                "  - **Installed MIST grids:** none yet — fetch MIST v2.5 on demand via `{}` (hero telescopes `LSST`, `Roman`, `HST_ACS_WFC`, `JWST`, `HSC`, `UBVRIplus` pull per-composition `.zst` files from the fast mirror in seconds — pass `--set 'feh_values=[-1.5]'` to fetch only specific `[Fe/H]` points; other systems stream from `mist.science` with live progress on `stderr` — allow a ~3–5 min shell timeout if falling back to upstream).\n",
                 mist_fetch_cmd(cmd, obs_sys)
             ));
         } else {
