@@ -533,6 +533,18 @@ pub fn sample_fraction(iso: &Isochrone, imf: &Imf, limit: Option<&MagLimit>, dis
     if limit.magnitude <= min + shift {
         return Ok(SampleFraction { regime: SamplingRegime::Unresolved, mass_limit: hi, frac_num_sampled: 0.0, frac_mass_sampled: 0.0 });
     }
+    if mags[0] + shift <= limit.magnitude {
+        // The lowest-mass star on the isochrone is already brighter than `mag_limit`,
+        // while faint post-AGB/WD tracks at higher mass still exceed `mag_limit`.
+        // Keep `mass_limit = lo` so all bright main-sequence/giant stars are sampled
+        // and only genuinely faint evolved stars transfer to the unresolved component.
+        return Ok(SampleFraction {
+            regime: SamplingRegime::Partial,
+            mass_limit: lo,
+            frac_num_sampled: 1.0,
+            frac_mass_sampled: 1.0,
+        });
+    }
     let roots = iso.mag_to_mass(limit.magnitude - shift, &limit.band)?;
     let m_lim = roots.iter().map(|c| c.initial_mass).fold(f64::INFINITY, f64::min);
     Ok(SampleFraction {
@@ -2184,5 +2196,55 @@ mod tests {
         let r_idx = iso.filter_index("LSST_r").unwrap();
         let sums = rec.band_sums_many(&iso, &comp, &[r_idx], true).unwrap();
         assert!((sums[0].total_mag() - target_mag).abs() < 1e-11, "got={} want={target_mag}", sums[0].total_mag());
+    }
+
+    #[test]
+    fn mag_limit_below_main_sequence_keeps_all_bright_stars() {
+        let mut iso = fixture();
+        let i_idx = iso.filter_index("LSST_i").unwrap();
+        // In NIR bands (e.g. Roman F106/F184), hot white dwarfs at the top end of
+        // the isochrone plunge far fainter than 0.1 Msun M dwarfs at mags[0].
+        let ms_bottom_abs = iso.mags[i_idx][0];
+        let tail_start = iso.len().saturating_sub(20);
+        for (j, mag) in iso.mags[i_idx][tail_start..].iter_mut().enumerate() {
+            *mag = ms_bottom_abs + 0.5 + 0.3 * j as f64;
+        }
+        let d_pc = 12_000.0; // 12 kpc globular cluster
+        let shift = distance_modulus(d_pc);
+        let ms_bottom = ms_bottom_abs + shift;
+        let faintest_wd = iso.mags[i_idx].iter().copied().fold(f64::NEG_INFINITY, f64::max) + shift;
+        assert!(faintest_wd > ms_bottom + 3.0);
+
+        // Place mag_limit fainter than the lowest-mass MS star, yet brighter than the faintest WD star.
+        let lim_mag = ms_bottom + 0.5 * (faintest_wd - ms_bottom);
+        let lim = MagLimit { magnitude: lim_mag, band: "LSST_i".into(), frame: CutoffFrame::Observed };
+        let ext = vec![0.0; iso.filters.len()];
+        let frac = sample_fraction(&iso, &Imf::kroupa(), Some(&lim), d_pc, &ext).unwrap();
+        assert_eq!(frac.regime, SamplingRegime::Partial);
+        assert_eq!(frac.mass_limit, iso.m_min(), "mass_limit must stay at m_min, not jump onto WD tail");
+        assert_eq!(frac.frac_num_sampled, 1.0);
+        assert_eq!(frac.frac_mass_sampled, 1.0);
+
+        let mut s_art = spec(&iso, Normalization::CurrentMass { value: 1.0e4 });
+        s_art.distance_pc = d_pc;
+        s_art.mag_limit = Some(lim.clone());
+        let p_art = build(&s_art, Seed(42), "c0").unwrap();
+        let (c_art, _) = build_streaming(&s_art, Seed(42), "c0").unwrap();
+
+        let mut s_bi = spec(&iso, Normalization::CurrentMass { value: 1.0e4 });
+        s_bi.distance_pc = d_pc;
+        s_bi.mag_limit = Some(lim);
+        s_bi.mode = SamplingMode::BrightIntervals;
+        let p_bi = build(&s_bi, Seed(42), "c0").unwrap();
+
+        assert_eq!(p_art.num_stars() as u64, c_art.num_discrete);
+        assert!(p_art.num_stars() > 15_000, "all main-sequence stars must be retained discretely, got {}", p_art.num_stars());
+        assert!(
+            ((p_art.num_stars() as f64 - p_bi.num_stars() as f64) / p_bi.num_stars() as f64).abs() < 0.05,
+            "ArtPop012 ({}) and BrightIntervals ({}) must agree when mag_limit is past MS bottom",
+            p_art.num_stars(),
+            p_bi.num_stars()
+        );
+        assert!(((p_art.components[0].total_mass - 1.0e4) / 1.0e4).abs() < 0.05);
     }
 }

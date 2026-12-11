@@ -101,7 +101,7 @@ pub fn feh_grid() -> Vec<f64> {
 
 /// `[Fe/H]` grid for a specific MIST version.
 /// - v1.2: 13 values (`-3.0, -2.5, -2.0..=+0.5` in 0.25 dex steps)
-/// - v2.5: 17 values (`-4.0, -3.5, -3.0..=+0.5` in 0.25 dex steps, including `-2.75` and `-2.25`)
+/// - v2.5: 15 values (`-4.0, -3.5, -3.0, -2.5, -2.0..=+0.5` in 0.25 dex steps)
 pub fn feh_grid_for(ver: MistVersion) -> Vec<f64> {
     match ver {
         MistVersion::V1_2 => {
@@ -112,9 +112,9 @@ pub fn feh_grid_for(ver: MistVersion) -> Vec<f64> {
             g
         }
         MistVersion::V2_5 => {
-            let mut g = vec![-4.0, -3.5];
-            for i in 0..15 {
-                g.push(-3.0 + 0.25 * i as f64);
+            let mut g = vec![-4.0, -3.5, -3.0, -2.5];
+            for i in 0..11 {
+                g.push(-2.0 + 0.25 * i as f64);
             }
             g
         }
@@ -523,7 +523,9 @@ mod tests {
 
     #[test]
     fn mist_v2_5_filenames_grids_and_header() {
-        assert_eq!(feh_grid_for(MistVersion::V2_5).len(), 17);
+        assert_eq!(feh_grid_for(MistVersion::V2_5).len(), 15);
+        assert!(!feh_grid_for(MistVersion::V2_5).contains(&-2.75));
+        assert!(!feh_grid_for(MistVersion::V2_5).contains(&-2.25));
         assert_eq!(afe_grid_for(MistVersion::V2_5), vec![-0.2, 0.0, 0.2, 0.4, 0.6]);
         assert!(!has_grid_point(MistVersion::V2_5, 0.5, 0.6));
         assert!(has_grid_point(MistVersion::V2_5, 0.5, 0.4));

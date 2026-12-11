@@ -130,7 +130,7 @@ pub fn example(id: &str) -> Value {
         "isochrone.integrated" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "imf": { "kind": "kroupa" }, "bands": ["LSST_g", "LSST_i"] }),
         "population.build" => json!({
             "schema_version": "1",
-            "isochrone": { "kind": "mist", "version": "1.2", "rotation": 0.4, "log_age_yr": 10.0, "feh": -1.0, "photometric_systems": ["LSST"], "magnitude_system": "AB" },
+            "isochrone": { "kind": "mist", "version": "2.5", "rotation": 0.4, "alpha_enhancement": 0.0, "log_age_yr": 10.0, "feh": -1.0, "photometric_systems": ["LSST"], "magnitude_system": "AB" },
             "normalization": { "kind": "count", "value": 100000 },
             "imf": { "kind": "kroupa" },
             "distance": { "value": 5, "unit": "Mpc" },
@@ -143,7 +143,7 @@ pub fn example(id: &str) -> Value {
         "population.update" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "distance": { "value": 10, "unit": "Mpc" }, "extinction_mag": 0.1 }),
         "population.sample-fraction" => json!({
             "schema_version": "1",
-            "isochrone": { "kind": "mist", "version": "1.2", "rotation": 0.4, "log_age_yr": 10.0, "feh": -1.0, "photometric_systems": ["LSST"], "magnitude_system": "AB" },
+            "isochrone": { "kind": "mist", "version": "2.5", "rotation": 0.4, "alpha_enhancement": 0.0, "log_age_yr": 10.0, "feh": -1.0, "photometric_systems": ["LSST"], "magnitude_system": "AB" },
             "mag_limit": { "magnitude": 28.0, "band": "LSST_i" },
             "distance": { "value": 5, "unit": "Mpc" }
         }),
@@ -214,7 +214,7 @@ pub fn example(id: &str) -> Value {
         "simulate.run" => json!({
             "schema_version": "1",
             "population": {
-                "isochrone": { "kind": "mist", "version": "1.2", "rotation": 0.4, "log_age_yr": 10.0, "feh": -1.2, "photometric_systems": ["LSST"], "magnitude_system": "AB" },
+                "isochrone": { "kind": "mist", "version": "2.5", "rotation": 0.4, "alpha_enhancement": 0.0, "log_age_yr": 10.0, "feh": -1.2, "photometric_systems": ["LSST"], "magnitude_system": "AB" },
                 "normalization": { "kind": "current_mass", "value": 1e6, "unit": "Msun" },
                 "imf": { "kind": "kroupa" },
                 "distance": { "value": 5, "unit": "Mpc" },
@@ -222,7 +222,7 @@ pub fn example(id: &str) -> Value {
             },
             "source": {
                 "spatial_model": { "kind": "sersic", "effective_radius": { "value": 250, "unit": "pc" }, "n": 0.8, "ellipticity": 0.3, "theta": { "value": 135, "unit": "deg" } },
-                "geometry": { "width": 801, "height": 801, "pixel_scale_arcsec": 0.2 }
+                "geometry": { "width": 800, "height": 800, "pixel_scale_arcsec": 0.2 }
             },
             "psf": { "kind": "moffat", "fwhm": { "value": 0.65, "unit": "arcsec" }, "width": 35, "height": 35 },
             "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 4.0 },

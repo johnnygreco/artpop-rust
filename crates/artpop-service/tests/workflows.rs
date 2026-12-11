@@ -150,6 +150,62 @@ fn mist_v2_5_roman_alpha_enhanced_and_2d_interpolation() {
     let bad_vega = e.err("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -1.5, "alpha_enhancement": 0.4, "photometric_systems": ["Roman"], "magnitude_system": "Vega" }));
     assert_eq!(bad_vega["code"], "MISSING_ZEROPOINT");
 
+    // 6b. Official 15-point MIST v2.5 [Fe/H] grid (no -2.75/-2.25) marks complete=true and interpolates at [Fe/H] = -2.3.
+    let full_dir = "MIST_v2.5_LSST";
+    for &feh in &[-4.0, -3.5, -3.0, -2.5, -2.0, -1.75, -1.5, -1.25, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5] {
+        for &afe in &[0.0, 0.4] {
+            let fname = artpop_core::mist::file_name_for(artpop_core::mist::MistVersion::V2_5, feh, afe, 0.4, "LSST");
+            let mut s = format!(
+                "# MIST version number  = 2.5\n\
+                 # MESA revision number =    11701\n\
+                 # photometric system   = LSST (AB)\n\
+                 # ----\n\
+                 #  Yinit        Zinit   [Fe/H]   [a/Fe]  v/vcrit\n\
+                 # 0.2582  7.07035E-03  {feh:7.2}  {afe:7.2}    0.40\n\
+                 # ----\n\
+                 # number of isochrones = 1\n\
+                 # extinction:   Av, Rv =  0.000 0.000\n\
+                 # ----\n\
+                 # number of EEPs, cols = 3 14\n\
+                 # 1 2 3 4 5 6 7 8 9 10 11 12 13 14\n\
+                 # EEP log10_isochrone_age_yr initial_mass star_mass log_Teff log_R log_g log_L [Fe/H]_init [Fe/H] LSST_g LSST_r LSST_i phase\n"
+            );
+            for (i, m) in [0.5, 0.8, 1.0].iter().enumerate() {
+                let base = 10.0 + feh * 2.0 + afe * 5.0 - *m;
+                s.push_str(&format!(
+                    "{} 10.0 {m} {m} 3.7 0.0 4.5 0.0 {feh} {feh} {} {} {} 0\n",
+                    200 + i,
+                    base + 0.3,
+                    base,
+                    base - 0.2
+                ));
+            }
+            e.write(&format!("grid/{full_dir}/{fname}"), &s);
+        }
+    }
+    let full_imp = e.ok("data.import", json!({ "path": e.path(&format!("grid/{full_dir}")) }));
+    assert_eq!(full_imp["result"]["complete"], true, "15-point MIST v2.5 slice must be complete: {full_imp}");
+    assert_eq!(full_imp["result"]["files"], 30);
+    // Warm `data.fetch` against that registered manifest must hit cache immediately (no network!).
+    let warm = e.ok("data.fetch", json!({ "version": "2.5", "photometric_system": "LSST", "rotation": 0.4, "alpha_enhancements": [0.0, 0.4] }));
+    assert_eq!(warm["result"]["already_registered"], true);
+    // Legacy v2.5 manifests saved with `complete: false` (phantom -2.75/-2.25) also upgrade cleanly on read.
+    let mpath = std::path::PathBuf::from(full_imp["result"]["manifest_path"].as_str().unwrap());
+    let mut mjson: Value = serde_json::from_slice(&std::fs::read(&mpath).unwrap()).unwrap();
+    mjson["complete"] = json!(false);
+    mjson["missing_artpop_grid_feh"] = json!([-2.75, -2.25]);
+    std::fs::write(&mpath, serde_json::to_vec_pretty(&mjson).unwrap()).unwrap();
+    let dl = e.ok("data.list", json!({ "photometric_system": "LSST" }));
+    let reg = dl["result"]["registered"].as_array().unwrap().iter().find(|r| r["dataset_id"] == "mist-v2.5-LSST").unwrap();
+    assert_eq!(reg["complete"], true);
+    let warm_legacy = e.ok("data.fetch", json!({ "version": "2.5", "photometric_system": "LSST", "rotation": 0.4, "alpha_enhancements": [0.0, 0.4] }));
+    assert_eq!(warm_legacy["result"]["already_registered"], true);
+    assert_eq!(warm_legacy["result"]["complete"], true);
+    assert_eq!(warm_legacy["result"]["missing_artpop_grid_feh"], json!([]));
+    // Interpolation at [Fe/H] = -2.3 brackets cleanly between -2.5 and -2.0 (never asks for nonexistent -2.25).
+    let low_z = e.ok("isochrone.mist", json!({ "log_age_yr": 10.0, "feh": -2.3, "alpha_enhancement": 0.4, "photometric_systems": ["LSST"], "magnitude_system": "AB" }));
+    assert_eq!(low_z["status"], "completed");
+
     // 7. Nested-parenthesis UBVRIplus `(Vega)` header, Sirius NIRISS `keep_native` label preservation,
     //    and mixed native-system join (`Roman (AB)` + `UBVRIplus (Vega)` -> `"mixed"`).
     let ubv_file = artpop_core::mist::file_name_for(artpop_core::mist::MistVersion::V2_5, -1.5, 0.4, 0.4, "UBVRIplus");
@@ -813,7 +869,7 @@ fn spiral_model_inline_pop_inline_psf_fits_wcs_numeric_version_and_zero_artifact
     assert!(sf["result"]["frac_num_brighter_than_limit"].as_f64().unwrap() <= sf["result"]["sample_fraction"]["frac_num_sampled"].as_f64().unwrap() + 1e-12);
 
     let est = e.ok("system.estimate", json!({ "operation": "simulate.run", "request": artpop_service::ops::system::example("simulate.run") }));
-    assert_eq!(est["result"]["image_pixels"], 801 * 801);
+    assert_eq!(est["result"]["image_pixels"], 800 * 800);
     assert_eq!(est["result"]["num_bands"], 3);
 
     let v_num = e.ok("system.validate", json!({ "operation": "data.fetch", "request": { "photometric_system": "LSST", "version": 1.2 } }));

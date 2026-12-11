@@ -258,13 +258,20 @@ where
     }
 }
 
-fn is_uvx_ephemeral_cache(s: &str) -> bool {
-    // Match uvx ephemeral archive directories (`.../archive-v0/...`, `.../cache/uv/...`, `.../uv-cache/...`)
+pub fn is_uvx_ephemeral_cache(s: &str) -> bool {
+    // Match uvx ephemeral cache directories (`.../archive-v0/...`, `.../environments-v2/...`,
+    // `.../cache/uv/...`, `.../Caches/uv/...`, `...\uv\cache\...`, `.../uv-cache/...`)
     // without false-matching unrelated directories like `~/archive-viewer/bin/`.
     let bytes = s.as_bytes();
-    for needle in [b"/archive-v".as_slice(), b"\\archive-v".as_slice()] {
+    for needle in [
+        b"/archive-v".as_slice(),
+        b"\\archive-v".as_slice(),
+        b"/environments-v".as_slice(),
+        b"\\environments-v".as_slice(),
+    ] {
+        let needle_str = std::str::from_utf8(needle).unwrap();
         let mut start = 0;
-        while let Some(pos) = s[start..].find(std::str::from_utf8(needle).unwrap()) {
+        while let Some(pos) = s[start..].find(needle_str) {
             let after = start + pos + needle.len();
             if bytes.get(after).is_some_and(u8::is_ascii_digit) {
                 return true;
@@ -272,7 +279,80 @@ fn is_uvx_ephemeral_cache(s: &str) -> bool {
             start = after;
         }
     }
-    s.contains("/cache/uv/") || s.contains("\\cache\\uv\\") || s.contains("/uv-cache/")
+    s.contains("/cache/uv/")
+        || s.contains("\\cache\\uv\\")
+        || s.contains("/Caches/uv/")
+        || s.contains("\\uv\\cache\\")
+        || s.contains("/uv-cache/")
+        || s.contains("\\uv-cache\\")
+}
+
+fn shell_quote_cli_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let is_safe = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '.' | '-' | '_' | ':')
+            || (cfg!(windows) && matches!(c, '\\' | '~'))
+    };
+    if !s.is_empty() && s.chars().all(is_safe) {
+        s.into_owned()
+    } else if cfg!(windows) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn find_on_path(bin_name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    let candidates: Vec<String> = if cfg!(windows) {
+        vec![format!("{bin_name}.exe"), bin_name.to_string()]
+    } else {
+        vec![bin_name.to_string()]
+    };
+    for dir in std::env::split_paths(path_var) {
+        for name in &candidates {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the CLI invocation prefix (`uvx artpop-rust`, `artpop-rust`, or an explicit
+/// binary path) along with whether the current process was launched from an ephemeral `uvx` cache.
+pub fn resolve_cli_command(current_exe: Option<&Path>) -> (String, bool) {
+    let path_var = std::env::var_os("PATH");
+    resolve_cli_command_with_path(current_exe, path_var.as_deref())
+}
+
+pub fn resolve_cli_command_with_path(current_exe: Option<&Path>, path_var: Option<&std::ffi::OsStr>) -> (String, bool) {
+    if let Some(exe) = current_exe
+        && is_uvx_ephemeral_cache(&exe.to_string_lossy())
+    {
+        return ("uvx artpop-rust".to_string(), true);
+    }
+    if let Some(path_bin) = find_on_path("artpop-rust", path_var) {
+        match current_exe {
+            None => return ("artpop-rust".to_string(), false),
+            Some(exe) => {
+                let same = exe == path_bin
+                    || fs::canonicalize(exe)
+                        .ok()
+                        .zip(fs::canonicalize(&path_bin).ok())
+                        .is_some_and(|(a, b)| a == b);
+                if same {
+                    return ("artpop-rust".to_string(), false);
+                }
+            }
+        }
+    }
+    match current_exe {
+        Some(exe) => (shell_quote_cli_path(exe), false),
+        None => ("artpop-rust".to_string(), false),
+    }
 }
 
 /// Choose the `(command, args)` pair written into MCP client configs.
@@ -626,17 +706,22 @@ where
     }
 
     let entry_skill_path = canonical_skills_dir.join(ENTRY_SKILL_NAME).join("SKILL.md");
+    let cli_prefix = if current_exe.is_some_and(|p| is_uvx_ephemeral_cache(&p.to_string_lossy())) {
+        "uvx artpop-rust"
+    } else {
+        "artpop-rust"
+    };
     let mut next_steps = Vec::new();
     next_steps.push(format!(
-        "Ready immediately via CLI (no client restart needed): read {} or run `artpop-rust skill {}`.",
+        "Ready immediately via CLI (no client restart needed): read {} or run `{cli_prefix} skill {}`.",
         entry_skill_path.display(),
         ENTRY_SKILL_NAME
     ));
     if mcp_modified {
         next_steps.push("For MCP tools in future sessions, restart or reload your AI client (CLI works right away).".into());
     }
-    next_steps.push("Fast MIST optical grid (~85 MB, ~15 s): artpop-rust data fetch --set photometric_system=LSST --set version=1.2".into());
-    next_steps.push("One-shot RGB PNG (no FITS clutter): pass `outputs.rgb` in `simulate.run` or run `artpop-rust rgb out.png ...`".into());
+    next_steps.push(format!("MIST v2.5 optical grid (cached once): {cli_prefix} data fetch --set photometric_system=LSST --set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'"));
+    next_steps.push(format!("One-shot RGB PNG (no FITS clutter): pass `outputs.rgb` in `simulate.run` or run `{cli_prefix} rgb out.png ...`"));
 
     Ok(json!({
         "dry_run": opts.dry_run,
@@ -800,6 +885,50 @@ mod tests {
         assert_eq!(res3["detection_source"], "home_fallback");
         assert_eq!(res3["harnesses"], json!(["cursor"]));
         assert!(fresh_proj2.join(".cursor/skills/simulate-astro-object/SKILL.md").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_cli_command_handles_uvx_path_and_local_binary() {
+        let tmp = std::env::temp_dir().join(format!("artpop-cli-cmd-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let bin_dir = tmp.join("bin");
+        let tool_dir = tmp.join("tool");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&tool_dir).unwrap();
+
+        // 1. uvx cache paths across Linux, macOS, and Windows resolve to `uvx artpop-rust`.
+        for p in [
+            "/home/me/.cache/uv/archive-v0/abc123/bin/artpop-rust",
+            "/Users/me/Library/Caches/uv/archive-v0/abc123/bin/artpop-rust",
+            "/tmp/custom/environments-v2/xyz/bin/artpop-rust",
+            r"C:\Users\me\AppData\Local\uv\cache\archive-v0\abc123\Scripts\artpop-rust.exe",
+        ] {
+            let (cmd, is_uvx) = resolve_cli_command_with_path(Some(Path::new(p)), None);
+            assert_eq!((cmd.as_str(), is_uvx), ("uvx artpop-rust", true), "path: {p}");
+        }
+
+        // 2. Installed binary matching PATH entry resolves cleanly to `artpop-rust`.
+        let bin_name = if cfg!(windows) { "artpop-rust.exe" } else { "artpop-rust" };
+        let path_bin = bin_dir.join(bin_name);
+        fs::write(&path_bin, b"stub").unwrap();
+        let path_env = std::env::join_paths([&bin_dir]).unwrap();
+        let (cmd, is_uvx) = resolve_cli_command_with_path(Some(&path_bin), Some(&path_env));
+        assert_eq!((cmd.as_str(), is_uvx), ("artpop-rust", false));
+
+        // 3. Local dev binary different from PATH resolves to its explicit path.
+        let dev_bin = tool_dir.join(bin_name);
+        fs::write(&dev_bin, b"dev").unwrap();
+        let (cmd, is_uvx) = resolve_cli_command_with_path(Some(&dev_bin), Some(&path_env));
+        assert_eq!(cmd, dev_bin.to_string_lossy());
+        assert!(!is_uvx);
+
+        // 4. Path containing spaces is safely quoted.
+        let spaced = tmp.join("my dir").join(bin_name);
+        let (cmd, is_uvx) = resolve_cli_command_with_path(Some(&spaced), None);
+        assert!(!is_uvx);
+        assert!(cmd.starts_with('\'') || cmd.starts_with('"'), "{cmd}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
