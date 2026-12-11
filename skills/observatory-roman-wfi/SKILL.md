@@ -55,7 +55,7 @@ In real drizzled Roman WFI coadds (e.g. Program 1055 M13 L3 coadds), `0.11"` pix
 
 ### C. MIST v2.5 Native `Roman` (Default) & Filter Naming
 - MIST v2.5 (default) ships native AB **Roman** isochrones (`photometric_system: "Roman"`) covering **all 8 WFI imaging filters** (`Roman_F062`, `Roman_F087`, `Roman_F106`, `Roman_F129`, `Roman_F146`, `Roman_F158`, `Roman_F184`, `Roman_F213`, plus `Roman_Grism`/`Roman_Prism`) and self-consistent α-enhanced models (`alpha_enhancement: -0.2..+0.6`, e.g. `+0.4` for metal-poor globular clusters like M13).
-- Recommended fetch slice: pass `rotation=0.4` and `alpha_enhancements=[0.0,0.4]` (cuts extracted disk usage from ~8.5 GB to ~1.7 GB while still downloading the ~956 MB `Roman.txz` archive once; give the shell command a ~3–5 min timeout — progress streams to `stderr`, and `--fetch-mist` in `fetch_roman_kit.py` uses this exact slice). Re-fetching with additional slices merges cleanly.
+- Recommended fetch slice: pass `rotation=0.4` and `alpha_enhancements=[0.0,0.4]` (downloads per-composition `.zst` files in parallel from the fast GitHub Releases mirror in seconds, or pass `feh_values=[-1.5]` for a single metallicity; `--fetch-mist` in `fetch_roman_kit.py` uses `rotation=0.4` and `alpha_enhancements=[0.0,0.4]`). Re-fetching with additional slices merges cleanly, and other rotations/`[a/Fe]` fall back automatically to `mist.science`.
 - `artpop-rust` resolves short names (`F062..F213`), MIST v2.5 (`Roman_F062..Roman_F213`), and legacy MIST v1.2 WFIRST (`R062..F184`) aliases transparently.
 - Pass `version: "1.2"` (`photometric_system: "WFIRST"`) only if you need a compact (~86 MB) low-bandwidth fallback or ArtPop 0.1.2 parity.
 

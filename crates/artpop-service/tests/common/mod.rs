@@ -23,6 +23,16 @@ impl Env {
         Env { svc: Service::new(cfg), dir }
     }
 
+    pub fn new_with_network(name: &str) -> Env {
+        let dir = std::env::temp_dir().join(format!("artpop-svc-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = ServiceConfig::new(dir.join("artifacts"));
+        cfg.data_dir = Some(dir.join("data"));
+        cfg.allow_network = true;
+        Env { svc: Service::new(cfg), dir }
+    }
+
     /// Execute and require success; returns the full envelope.
     pub fn ok(&self, op: &str, req: Value) -> Value {
         let env = serde_json::to_value(self.svc.execute(op, with_version(req))).unwrap();
