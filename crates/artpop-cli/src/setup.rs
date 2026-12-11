@@ -292,7 +292,7 @@ fn shell_quote_cli_path(p: &Path) -> String {
     let is_safe = |c: char| {
         c.is_ascii_alphanumeric()
             || matches!(c, '/' | '.' | '-' | '_' | ':')
-            || (cfg!(windows) && c == '\\')
+            || (cfg!(windows) && matches!(c, '\\' | '~'))
     };
     if !s.is_empty() && s.chars().all(is_safe) {
         s.into_owned()
