@@ -960,7 +960,7 @@ fn generate_cli_emits_self_contained_brief_and_json() {
     assert_eq!(val["outputs_snippet"]["export_formats"], json!(["fits"]));
     assert_eq!(val["outputs_snippet"]["fits_planes"], json!(["image"]));
 
-    // 2b. Out-of-scope requests emit an explicit scope warning up front.
+    // 2b. Out-of-scope requests emit an explicit scope warning up front and omit `<SYS>` fetch.
     let oos = Command::new(BIN)
         .current_dir(&work)
         .args(["--format", "json", "generate", "Jupiter and its moons"])
@@ -969,7 +969,35 @@ fn generate_cli_emits_self_contained_brief_and_json() {
     assert!(oos.status.success());
     let oos_val: Value = serde_json::from_slice(&oos.stdout).unwrap();
     assert!(oos_val["out_of_scope_hint"].as_str().is_some());
-    assert!(oos_val["instructions"].as_str().unwrap().contains("Scope check:"));
+    let oos_md = oos_val["instructions"].as_str().unwrap();
+    assert!(oos_md.contains("Scope check:"), "{oos_md}");
+    assert!(!oos_md.contains("photometric_system=<SYS>"), "{oos_md}");
+
+    // 2c. Non-PNG file extensions on `-o` fail with exit code 2, while versioned dir names work.
+    let bad_ext = Command::new(BIN)
+        .current_dir(&work)
+        .args(["generate", "M13", "-o", "renders/gc.jpg"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_ext.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_ext.stderr).contains("unsupported file extension"));
+
+    let dot_dir = Command::new(BIN)
+        .current_dir(&work)
+        .args(["generate", "M13", "-o", "./run-v2.5"])
+        .output()
+        .unwrap();
+    assert!(dot_dir.status.success());
+
+    // 2d. `--workspace` containing spaces is shell-quoted cleanly in generated commands.
+    let spaced_ws = Command::new(BIN)
+        .current_dir(&work)
+        .args(["generate", "M13", "--workspace", "./QA workspace"])
+        .output()
+        .unwrap();
+    assert!(spaced_ws.status.success());
+    let spaced_md = String::from_utf8(spaced_ws.stdout).unwrap();
+    assert!(spaced_md.contains("init './QA workspace'") || spaced_md.contains("init \"./QA workspace\""), "{spaced_md}");
 
     // 3. `--get` projects structured fields cleanly and exits 2 on missing pointers.
     let get_ok = Command::new(BIN)
@@ -1019,4 +1047,16 @@ fn generate_cli_emits_self_contained_brief_and_json() {
     let in_ws_out_md = String::from_utf8(in_ws_out.stdout).unwrap();
     assert!(in_ws_out_md.contains("do not re-run `init`"), "{in_ws_out_md}");
     assert!(!in_ws_out_md.contains("only run"), "{in_ws_out_md}");
+
+    // 7. Running `generate` from a subdirectory (`output/`) detects the enclosing workspace.
+    let from_sub = Command::new(BIN)
+        .current_dir(work.join("output"))
+        .args(["--format", "json", "generate", "M13 globular cluster"])
+        .output()
+        .unwrap();
+    assert!(from_sub.status.success());
+    let from_sub_val: Value = serde_json::from_slice(&from_sub.stdout).unwrap();
+    assert_eq!(from_sub_val["workspace"]["initialized"], true);
+    assert_eq!(from_sub_val["workspace"]["default_action"], "use_existing");
+    assert_eq!(PathBuf::from(from_sub_val["workspace"]["target"].as_str().unwrap()), work);
 }

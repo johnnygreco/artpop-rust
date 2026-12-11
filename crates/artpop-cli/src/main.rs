@@ -1439,6 +1439,12 @@ fn run_generate_cli(g: &Global, a: GenerateArgs) -> i32 {
         eprintln!("error: description must not be empty (example: uvx artpop-rust generate 'an ancient globular cluster observed with the Roman Space Telescope').");
         return 2;
     }
+    if let Some(ref out_p) = a.output
+        && let Err(e) = generate::validate_output_arg(out_p)
+    {
+        eprintln!("error: {e}");
+        return 2;
+    }
     let cfg = config(g);
     let data_dir = cfg.data_dir.clone();
     let artifact_dir = cfg.artifact_root.clone();
@@ -1474,6 +1480,7 @@ fn run_generate_cli(g: &Global, a: GenerateArgs) -> i32 {
         fits: a.fits,
         workspace: a.workspace,
         cwd,
+        home: user_home_dir().ok(),
         cli_cmd,
         is_uvx,
         data_dir,

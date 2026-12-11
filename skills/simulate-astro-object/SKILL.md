@@ -33,7 +33,7 @@ Use this skill as the **primary end-to-end playbook** whenever a user asks to si
 2. **Use MIST v2.5 by default (`version: "2.5"`):**
    - MIST **v2.5** is the engine default (25 photometric systems, native AB **Roman** `F062..F213`, and self-consistent α-enhanced models `alpha_enhancement: -0.2..+0.6` — e.g. `+0.4` for ancient globular clusters & dwarfs, `0.0` for solar-scaled populations).
    - **Recommended fetch slice:** always pass `--set rotation=0.4 --set 'alpha_enhancements=[0.0,0.4]'` to cut extracted disk usage ~5× (~1–2 GB instead of 8–24 GB; additional slices merge cleanly if ever needed).
-   - First download per telescope is ~0.8–1.6 GB (~1–3 min depending on network; progress streams live to `stderr` and caches permanently in your data dir — give the shell call a generous ~3–5 min timeout). `data.fetch` is idempotent and recovers automatically from stale locks; if a fetch fails with a DNS/network error inside a sandboxed shell, retry with network access enabled.
+   - First download per telescope is ~0.8–1.6 GB (~20 s download + ~1.5–2 min `xz` extraction depending on network/CPU; live progress streams to `stderr` and caches permanently in your data dir — give the shell call a generous ~3–5 min timeout). `data.fetch` is idempotent and recovers automatically from stale locks; if a fetch fails with a DNS/network error inside a sandboxed shell, retry with network access enabled.
    - *(Low-bandwidth / ArtPop 0.1.2 parity fallback only: pass `--set version=1.2` with legacy system names like `WFIRST` or `HST_ACSWF` for ~85 MB solar-scaled grids.)*
    ```bash
    # MIST v2.5 Rubin/LSST optical grid (cached once)
