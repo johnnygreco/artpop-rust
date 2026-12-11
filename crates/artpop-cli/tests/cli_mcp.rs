@@ -875,3 +875,123 @@ fn cli_issue7_parallel_batch_selective_clean_help_limits_and_skill_links() {
         .unwrap();
     assert!(sm_out.status.success(), "image.smooth failed after clean: {}", String::from_utf8_lossy(&sm_out.stderr));
 }
+
+#[test]
+fn generate_cli_emits_self_contained_brief_and_json() {
+    let d = Dir::new("generate-cli");
+    let work = d.0.join("fresh-cwd");
+    let data = d.0.join("data");
+    let art = d.0.join("art");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(data.join("manifests")).unwrap();
+
+    // Seed a synthetic MIST manifest so `generate` detects already-installed grids offline.
+    let manifest = json!({
+        "schema_version": "1",
+        "dataset_id": "mist-v1.2-vvcrit0.4-WFIRST",
+        "provider": "MIST",
+        "version": "1.2",
+        "rotation": 0.4,
+        "alpha_enhancement": 0.0,
+        "photometric_system": "WFIRST",
+        "root": data.join("MIST_v1.2_vvcrit0.4_WFIRST"),
+        "files": [],
+        "missing_artpop_grid_feh": [],
+        "complete": true,
+        "registered_by": "test",
+        "manifest_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    });
+    std::fs::write(data.join("manifests/mist-v1.2-vvcrit0.4-WFIRST.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    // 1. Default output is clean markdown even on piped (non-TTY) stdout, and does not mutate cwd.
+    let out = Command::new(BIN)
+        .current_dir(&work)
+        .args([
+            "--artifact-dir",
+            art.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "generate",
+            "an ancient globular cluster observed with the Roman Space Telescope",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let md = String::from_utf8(out.stdout).unwrap();
+    assert!(md.contains("# artpop-rust One-Shot Simulation Brief"), "{md}");
+    assert!(md.contains("an ancient globular cluster observed with the Roman Space Telescope"), "{md}");
+    assert!(md.contains("mist-v1.2-vvcrit0.4-WFIRST"), "{md}");
+    assert!(md.contains("observatory-roman-wfi"), "{md}");
+    assert!(md.contains("Simulating Stellar Populations & Astronomical Scenes"), "{md}");
+    assert!(!md.contains("name: simulate-astro-object"), "frontmatter should be stripped");
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0, "generate must be read-only by default");
+
+    // 2. Unquoted multi-word args + --fits + --output + --format json.
+    let json_out = Command::new(BIN)
+        .current_dir(&work)
+        .args([
+            "--artifact-dir",
+            art.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--format",
+            "json",
+            "generate",
+            "a",
+            "nearby",
+            "dwarf",
+            "galaxy",
+            "--fits",
+            "-o",
+            "./renders/dwarf.png",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "stderr: {}", String::from_utf8_lossy(&json_out.stderr));
+    let val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(val["command"], "generate");
+    assert_eq!(val["prompt"], "a nearby dwarf galaxy");
+    assert_eq!(val["fits"], true);
+    assert!(val["output"].as_str().unwrap().ends_with("renders/dwarf.png") || val["output"].as_str().unwrap().ends_with(r"renders\dwarf.png"));
+    assert_eq!(val["installed_datasets"].as_array().unwrap().len(), 1);
+    assert_eq!(val["workspace"]["initialized"], false);
+    assert_eq!(val["workspace"]["default_action"], "use_output_path");
+
+    // 3. `--get` projects structured fields cleanly and exits 2 on missing pointers.
+    let get_ok = Command::new(BIN)
+        .current_dir(&work)
+        .args(["generate", "an ultra-diffuse galaxy — keep the FITS files too", "--get", "/fits"])
+        .output()
+        .unwrap();
+    assert!(get_ok.status.success());
+    assert_eq!(String::from_utf8(get_ok.stdout).unwrap().trim(), "true");
+
+    let get_miss = Command::new(BIN)
+        .current_dir(&work)
+        .args(["generate", "M13", "--get", "/does_not_exist"])
+        .output()
+        .unwrap();
+    assert_eq!(get_miss.status.code(), Some(2));
+
+    // 4. Whitespace-only prompt fails with validation exit code 2.
+    let empty = Command::new(BIN).args(["generate", "   "]).output().unwrap();
+    assert_eq!(empty.status.code(), Some(2));
+
+    // 5. Inside an initialized workspace, `generate` reports `workspace.initialized == true`.
+    let fake_home = d.0.join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let mut init_cmd = Command::new(BIN);
+    scrub_harness_env(&mut init_cmd);
+    let init_res = init_cmd.env("HOME", &fake_home).args(["init", work.to_str().unwrap()]).output().unwrap();
+    assert!(init_res.status.success());
+
+    let in_ws = Command::new(BIN)
+        .current_dir(&work)
+        .args(["--format", "json", "generate", "M13 globular cluster"])
+        .output()
+        .unwrap();
+    assert!(in_ws.status.success());
+    let in_ws_val: Value = serde_json::from_slice(&in_ws.stdout).unwrap();
+    assert_eq!(in_ws_val["workspace"]["initialized"], true);
+    assert_eq!(in_ws_val["workspace"]["default_action"], "use_existing");
+}

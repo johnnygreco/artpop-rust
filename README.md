@@ -8,9 +8,11 @@ All eight scenes above (from a ~1,700-galaxy Hubble Ultra Deep Field and Virgo g
 
 ## Quick Start with a Coding Agent
 
-Paste this prompt into your **coding agent**, replacing `<object to simulate>` with whatever you want to render:
+Paste this into your **coding agent** (no install needed — `uvx` runs everything directly), replacing `<object to simulate>` with whatever you want to render:
 
-> Run `uv tool install artpop-rust` and `artpop-rust skill simulate-astro-object`, then follow the instructions to simulate **`<object to simulate>`**.
+> Run `uvx artpop-rust generate '<object to simulate>'`
+
+*(Add `--fits` or mention FITS if you also want calibrated FITS files, or pass `--output ./scene.png` to pin the output path.)*
 
 ### Ideas to try
 - `an ancient globular cluster observed with the Roman Space Telescope`
@@ -25,8 +27,8 @@ Paste this prompt into your **coding agent**, replacing `<object to simulate>` w
 - `a Hubble Ultra Deep Field with ~1,500 diverse galaxies across redshifts and 4-spoke Hubble diffraction spikes on foreground stars`
 
 ### What happens automatically
-1. **Workspace setup:** Following the built-in skill, the agent runs `artpop-rust init ./artpop-rust-simulation` to create a workspace, install all 5 bundled skills for your coding agent, and start simulating right away with no restart needed.
-2. **On-demand stellar models:** Downloads and caches verified MIST stellar evolution grids the first time you use a telescope system (~15 seconds for MIST v1.2 optical/NIR grids).
+1. **Zero-install agent brief & workspace:** `uvx artpop-rust generate` checks which MIST grids are already cached and emits a complete simulation playbook configured for `uvx artpop-rust` — no global install and no agent restart required. By default, the agent initializes `./artpop-rust-simulation` (or reuses an existing workspace or explicit `--output` path) with all 5 bundled skills and helper scripts.
+2. **On-demand stellar models:** Downloads and caches verified MIST stellar evolution grids the first time you use a telescope system (~15 seconds for MIST v1.2 optical/NIR grids, persisted in `~/.artpop-rust/data`).
 3. **Clean PNG output (FITS optional):** Renders an auto-stretched, color-balanced PNG directly from memory with no leftover intermediate files. Ask for FITS files if you also want calibrated science images with WCS headers.
 4. **Visual inspection:** Every render reports brightness and clipping stats alongside the PNG, so your coding agent can inspect the image and refine framing, stretch, and color before finishing.
 
@@ -53,6 +55,7 @@ uv tool install artpop-rust
 Or run it directly without installing:
 
 ```bash
+uvx artpop-rust generate 'an ancient globular cluster observed with the Roman Space Telescope'
 uvx artpop-rust init ./artpop-rust-simulation
 uvx artpop-rust rgb out.png F062=a.fits F106=b.fits F184=c.fits --preset cluster
 ```
@@ -78,6 +81,7 @@ cargo build --release
 ### 1. Create a workspace
 
 ```bash
+artpop-rust generate 'an ancient globular cluster observed with the Roman Space Telescope'
 artpop-rust init ./artpop-rust-simulation     # create a workspace and install project-level skills
 artpop-rust skill simulate-astro-object       # print the main simulation skill
 artpop-rust skills list                       # list all 5 bundled skills

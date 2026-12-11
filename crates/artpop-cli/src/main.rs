@@ -5,6 +5,7 @@
 //! contract: 0 ok, 2 validation, 3 missing data, 4 resource limit, 5 I/O/network,
 //! 6 numerical, 7 job conflict, 130 cancelled, 1 internal.
 
+mod generate;
 mod setup;
 
 use artpop_service::config::{FilePolicy, ServiceConfig};
@@ -22,6 +23,7 @@ use std::path::PathBuf;
     long_about = None,
     after_help = "\
 Quick start:
+  uvx artpop-rust generate 'an ancient globular cluster observed with the Roman Space Telescope'
   artpop-rust skill simulate-astro-object               Print the end-to-end simulation skill directly in this session
   artpop-rust init ./artpop-rust-simulation             Create a project workspace with bundled Agent Skills (zero restart needed)
   artpop-rust setup                                     Auto-detect AI harnesses, install skills, and register MCP
@@ -104,6 +106,8 @@ enum Command {
         /// Operation ID (e.g. `simulate.run`) or MCP tool name.
         operation: String,
     },
+    /// Print a self-contained one-shot simulation brief for a coding agent (`uvx artpop-rust generate '<object>'`).
+    Generate(GenerateArgs),
     /// Create/initialize a project simulation workspace with bundled Agent Skills (default: project scope, zero restart).
     Init(InitArgs),
     /// Auto-detect AI harnesses, install bundled skills, and configure MCP in one command.
@@ -247,6 +251,22 @@ enum McpCmdArg {
     Auto,
     Binary,
     Uvx,
+}
+
+#[derive(Args)]
+struct GenerateArgs {
+    /// Natural-language description of the astronomical object or scene to simulate.
+    #[arg(required = true, num_args = 1.., value_name = "DESCRIPTION")]
+    prompt: Vec<String>,
+    /// Target PNG path (or output directory) for the rendered image.
+    #[arg(short = 'o', long, value_name = "PATH")]
+    output: Option<PathBuf>,
+    /// Also export calibrated FITS science images (`<band>_image.fits` with WCS headers).
+    #[arg(long)]
+    fits: bool,
+    /// Project workspace directory (default: `./artpop-rust-simulation` unless already in an initialized workspace).
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -1190,6 +1210,7 @@ fn main() {
                 }
             }
         }
+        Command::Generate(a) => run_generate_cli(&g, a),
         Command::Init(a) => run_init_cli(&g, a),
         Command::Setup(a) => run_setup_cli(&g, a),
         Command::Skill { name } => print_bundled_skill(&name),
@@ -1409,6 +1430,83 @@ fn resolve_target_dir(raw: Option<PathBuf>) -> PathBuf {
             artpop_service::config::normalize(&abs)
         }
         None => artpop_service::config::normalize(&cwd),
+    }
+}
+
+fn run_generate_cli(g: &Global, a: GenerateArgs) -> i32 {
+    let prompt = a.prompt.join(" ").trim().to_string();
+    if prompt.is_empty() {
+        eprintln!("error: description must not be empty (example: uvx artpop-rust generate 'an ancient globular cluster observed with the Roman Space Telescope').");
+        return 2;
+    }
+    let cfg = config(g);
+    let data_dir = cfg.data_dir.clone();
+    let artifact_dir = cfg.artifact_root.clone();
+    let svc = Service::new(cfg);
+    let installed_datasets = svc
+        .execute("data.list", json!({ "schema_version": "1" }))
+        .result
+        .as_ref()
+        .and_then(|r| r.get("registered"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|d| generate::InstalledDataset {
+                    dataset_id: d["dataset_id"].as_str().unwrap_or("?").to_string(),
+                    version: d["version"].as_str().unwrap_or("?").to_string(),
+                    photometric_system: d["photometric_system"].as_str().unwrap_or("?").to_string(),
+                    files: d["files"].as_u64().unwrap_or(0),
+                    complete: d["complete"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let cwd = std::env::current_dir()
+        .map(|p| artpop_service::config::normalize(&p))
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let exe = std::env::current_exe().ok();
+    let (cli_cmd, is_uvx) = setup::resolve_cli_command(exe.as_deref());
+
+    let opts = generate::GenerateOptions {
+        prompt,
+        output: a.output,
+        fits: a.fits,
+        workspace: a.workspace,
+        cwd,
+        cli_cmd,
+        is_uvx,
+        data_dir,
+        artifact_dir,
+        installed_datasets,
+    };
+    let (md, payload) = generate::render_brief(&opts);
+
+    if let Some(ref ptr) = g.get {
+        match payload.pointer(ptr) {
+            Some(Value::String(s)) => {
+                println!("{s}");
+                0
+            }
+            Some(other) => {
+                println!("{other}");
+                0
+            }
+            None => {
+                eprintln!("--get: no value at {ptr}");
+                2
+            }
+        }
+    } else if g.format == Some(Format::Json) {
+        if g.pretty || std::io::stdout().is_terminal() {
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        } else {
+            println!("{}", serde_json::to_string(&payload).unwrap());
+        }
+        0
+    } else {
+        print!("{md}");
+        0
     }
 }
 
@@ -2115,4 +2213,15 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_command_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 }

@@ -15,12 +15,13 @@ Use this skill as the **primary end-to-end playbook** whenever a user asks to si
 
 ## 2. Workspace & Zero-Restart Execution
 
-- **Default to a project-level workspace** (e.g. `./artpop-rust-simulation`) unless the user requests a global skill install or you are already inside an `artpop-rust` simulation project:
+- **Default to a project-level workspace** (e.g. `./artpop-rust-simulation`) unless you are already inside an initialized `artpop-rust` simulation project, the user explicitly specified another output path / asked not to create a workspace directory (and no bundled helper scripts are needed), or the user requested global skills:
   ```bash
   artpop-rust init ./artpop-rust-simulation
   ```
   (Pass `--global` only if the user explicitly asks for global skills.)
 - **Run immediately via the CLI in the current session — do NOT ask the user to restart their agent** to load MCP or newly installed skills. Every operation works identically via `artpop-rust <domain> <action> --input req.json`.
+- **No global install required:** Every command in this skill works identically whether invoked as `artpop-rust` (installed) or `uvx artpop-rust` (zero-install).
 
 ## 3. Observatory & Fast MIST Isochrone Selection
 

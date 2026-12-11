@@ -14,10 +14,11 @@ Run the bundled stdlib script (`scripts/fetch_roman_kit.py`, located alongside t
 ```bash
 python3 <skill-dir>/scripts/fetch_roman_kit.py \
   --out ./roman-kit \
-  --artpop-bin artpop-rust \
   --sca 2 \
   --fetch-mist
 ```
+
+*(Auto-detects `artpop-rust` on `PATH` and falls back to `uvx artpop-rust` when not installed; pass `--artpop-bin "uvx artpop-rust"` or a binary path to override.)*
 
 It writes `roman_kit_manifest.json` and prints the imported `filters` catalog artifact ID and all 8 `psf` artifact IDs (`F062..F213`, odd pixel-centered `DET_SAMP` 63×63 @ `0.11"/px` and `OVERSAMP` 504×504 @ `0.01375"/px`).
 

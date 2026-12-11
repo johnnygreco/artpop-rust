@@ -7,6 +7,8 @@ Zero external Python dependencies (stdlib only).
 import argparse
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import urllib.request
 import zipfile
@@ -28,8 +30,21 @@ def download(url: str, dest: str) -> None:
     os.replace(tmp, dest)
 
 
-def run_artpop(bin_path: str, artifact_dir: str, args: list[str]) -> dict:
-    cmd = [bin_path, "--artifact-dir", artifact_dir] + args
+def resolve_artpop_cmd(bin_spec: str) -> list[str]:
+    if os.path.exists(bin_spec):
+        return [bin_spec]
+    parts = shlex.split(bin_spec, posix=(os.name != "nt"))
+    if not parts:
+        parts = ["artpop-rust"]
+    if parts == ["artpop-rust"] and shutil.which("artpop-rust") is None:
+        if shutil.which("uvx") is not None:
+            return ["uvx", "artpop-rust"]
+    return parts
+
+
+def run_artpop(bin_spec: str | list[str], artifact_dir: str, args: list[str]) -> dict:
+    prefix = bin_spec if isinstance(bin_spec, list) else resolve_artpop_cmd(bin_spec)
+    cmd = prefix + ["--artifact-dir", artifact_dir] + args
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"artpop-rust failed ({res.returncode}): {res.stdout}\n{res.stderr}")
@@ -75,7 +90,7 @@ def main() -> None:
     ap.add_argument("--out", default="./roman-kit", help="Output directory for downloaded NASA assets and manifest.")
     ap.add_argument("--artifact-dir", default=None, help="artpop-rust artifact store directory (default: $ARTPOP_ARTIFACT_DIR or ~/.artpop-rust/artifacts).")
     ap.add_argument("--data-dir", default=None, help="artpop-rust MIST data directory (default: $ARTPOP_DATA_DIR or ~/.artpop-rust/data).")
-    ap.add_argument("--artpop-bin", default="artpop-rust", help="Path to artpop-rust binary.")
+    ap.add_argument("--artpop-bin", default="artpop-rust", help="artpop-rust binary or command prefix (auto-falls back to 'uvx artpop-rust' if not on PATH).")
     ap.add_argument("--sca", type=int, default=2, choices=[2, 9, 18], help="SCA in basic GSFC PSF pack (2=center, 9/18=corners).")
     ap.add_argument("--fetch-mist", action="store_true", help="Also run `artpop-rust data fetch` for MIST v2.5 native AB Roman.")
     ap.add_argument("--skip-import", action="store_true", help="Download assets only; skip importing into artpop-rust.")
@@ -115,6 +130,7 @@ def main() -> None:
     summary = {"out_dir": out, "artifact_dir": art_dir, "data_dir": data_dir, "sca": sca_tag, "effective_area_ecsv": eff_ecsv, "zeropoints_ecsv": zp_ecsv, "psf_fits": psf_fits}
 
     if not args.skip_import:
+        artpop_cmd = resolve_artpop_cmd(args.artpop_bin)
         import_req = {
             "schema_version": "1",
             "magnitude_system": "AB",
@@ -131,19 +147,19 @@ def main() -> None:
         req_path = os.path.join(filt_dir, "import_filters.json")
         with open(req_path, "w", encoding="utf-8") as f:
             json.dump(import_req, f, indent=2)
-        filt_res = run_artpop(args.artpop_bin, art_dir, ["filters", "import", "--input", req_path])["result"]
+        filt_res = run_artpop(artpop_cmd, art_dir, ["filters", "import", "--input", req_path])["result"]
         summary["filter_catalog_artifact_id"] = filt_res["catalog_artifact_id"]
         summary["ab_zero_points"] = {e["name"]: round(e["ab_zero_point"], 4) for e in filt_res["filters"]}
 
         det_ids, ov_ids = {}, {}
         for flt, fp in psf_fits.items():
             det_ids[flt] = run_artpop(
-                args.artpop_bin,
+                artpop_cmd,
                 art_dir,
                 ["psf", "import", "--set", json.dumps({"path": fp, "extname": "DET_SAMP"}).replace('{"', 'fits={"'), "--set", "normalize=true"],
             )["result"]["psf_artifact_id"]
             ov_ids[flt] = run_artpop(
-                args.artpop_bin,
+                artpop_cmd,
                 art_dir,
                 ["psf", "import", "--set", json.dumps({"path": fp, "extname": "OVERSAMP"}).replace('{"', 'fits={"'), "--set", "normalize=true"],
             )["result"]["psf_artifact_id"]
@@ -152,7 +168,7 @@ def main() -> None:
 
         if args.fetch_mist:
             os.makedirs(data_dir, exist_ok=True)
-            mist_res = run_artpop(args.artpop_bin, art_dir, ["--data-dir", data_dir, "data", "fetch", "--set", "photometric_system=Roman", "--set", "rotation=0.4"])["result"]
+            mist_res = run_artpop(artpop_cmd, art_dir, ["--data-dir", data_dir, "data", "fetch", "--set", "photometric_system=Roman", "--set", "rotation=0.4"])["result"]
             summary["mist_dataset_id"] = mist_res["dataset_id"]
             summary["data_dir"] = data_dir
 
