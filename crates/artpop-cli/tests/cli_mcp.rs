@@ -129,7 +129,10 @@ fn killed_worker_is_reported_interrupted() {
     let job = sub["result"]["job_id"].as_str().unwrap().to_string();
     let st = wait_for(&d.0, &job, &["running"], Duration::from_secs(30));
     let pid = st["result"]["job"]["worker_pid"].as_u64().unwrap();
+    #[cfg(unix)]
     Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+    #[cfg(windows)]
+    Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status().unwrap();
     let st = wait_for(&d.0, &job, &["interrupted"], Duration::from_secs(30));
     assert_eq!(st["result"]["resumable"], false);
     let (code, r, _) = invoke(&d.0, "job.result", json!({ "schema_version": "1", "job_id": job }));

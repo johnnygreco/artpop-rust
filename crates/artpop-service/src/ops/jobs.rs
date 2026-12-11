@@ -62,13 +62,19 @@ pub fn write_state(dir: &Path, s: &JobState) -> Result<()> {
     std::fs::rename(&tmp, dir.join("state.json")).map_err(|e| Error::io(e.to_string()))
 }
 
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         Path::new(&format!("/proc/{pid}")).exists() && std::fs::read_to_string(format!("/proc/{pid}/stat")).map(|s| !s.contains(") Z ")).unwrap_or(false)
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
+        if pid > i32::MAX as u32 {
+            return false;
+        }
         // SAFETY: kill(pid, 0) only probes process existence without sending a signal.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         if rc == 0 {
@@ -76,7 +82,26 @@ fn pid_alive(pid: u32) -> bool {
         }
         std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe extern "system" {
+            fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+            fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+        // SAFETY: Win32 process-existence query; handle is always closed when non-null.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h == 0 {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        unsafe { CloseHandle(h) };
+        ok != 0 && code == STILL_ACTIVE
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
@@ -180,6 +205,29 @@ pub fn submit(ctx: &Ctx, req: SubmitRequest) -> Result<OpOutput> {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+        unsafe extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> isize;
+            fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+        }
+        // Prevent the detached worker from inheriting our piped stdout/stderr handles so
+        // callers reading stdout (e.g. `artpop-rust invoke job.submit`) reach EOF immediately.
+        for std_h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let h = unsafe { GetStdHandle(std_h) };
+            if h != 0 && h != -1 {
+                unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+            }
+        }
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     let child = cmd.spawn().map_err(|e| Error::internal(format!("Cannot start the job worker: {e}")))?;
     // The worker rewrites state.json (running, its own PID) as soon as it
