@@ -65,10 +65,10 @@ fn cdf() -> CategoricalMethod {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GridBuildRequest {
-    /// Row-major weights `weights_yx[y][x]` (small grids).
+    /// Row-major weights `weights_yx[y][x]` (up to `max_inline_values` cells; grids can be smaller than the target image frame and placed anywhere via `offset_pixels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights_yx: Option<Vec<Vec<f64>>>,
-    /// Weights from an image artifact (e.g. `spatial.evaluate` or an imported FITS).
+    /// Weights from an image artifact (e.g. `spatial.evaluate` or an imported FITS; can be a compact sub-frame cutout placed with `offset_pixels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights_image: Option<ArtifactInput>,
     /// Model in pixel units evaluated at integer pixels of the grid.
@@ -150,6 +150,9 @@ pub struct SampleRequest {
     pub distance: Option<Quantity>,
     pub count: u64,
     pub geometry: Geometry,
+    /// Shift `[dx, dy]` in pixels relative to the frame model center (`((width - 1)/2, (height - 1)/2)`
+    /// for `pixel-centers-v1`, or `(width/2, height/2)` for `artpop-0.1.2`); `+x` points right and `+y`
+    /// points upward in `origin: "lower"` images (increasing row index).
     #[serde(default)]
     pub offset_pixels: [f64; 2],
     #[serde(default = "error_outside")]

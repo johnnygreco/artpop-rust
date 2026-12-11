@@ -13,13 +13,16 @@ Paste this prompt into your **coding agent**, replacing `<object to simulate>` w
 > Run `uv tool install artpop-rust` and `artpop-rust skill simulate-astro-object`, then follow the instructions to simulate **`<object to simulate>`**.
 
 ### Ideas to try
-- `A Hubble Ultra Deep Field with ~1,500 diverse galaxies across redshifts and 4-spoke Hubble diffraction spikes on foreground stars`
-- `Markarian's Chain — a Virgo-like galaxy group with luminous ellipticals, spirals, globular cluster halos, and a deep Rubin/LSST background`
+- `an ancient globular cluster observed with the Roman Space Telescope`
+- `a nearby dwarf spheroidal galaxy with Rubin/LSST`
+- `an edge-on spiral galaxy with a glowing golden bulge and blue star-forming disk`
+- `an ultra-diffuse galaxy like NGC 1052-DF2 — keep the FITS files too`
 - `M13 globular cluster observed with the Roman Space Telescope`
-- `A giant elliptical galaxy with a globular cluster halo and surface brightness fluctuations in Hubble ACS/WFC`
-- `A Whirlpool-style interacting spiral galaxy pair with young star-forming clusters`
-- `An ultra-diffuse galaxy like NGC 1052-DF2 — keep the FITS files too`
-- `The Double Cluster (h & χ Persei) with Roman WFI`
+- `the Double Cluster (h & χ Persei) with Roman WFI`
+- `a giant elliptical galaxy with a globular cluster halo and surface brightness fluctuations in Hubble ACS/WFC`
+- `a Whirlpool-style interacting spiral galaxy pair with young star-forming clusters`
+- `Markarian's Chain — a Virgo-like galaxy group with luminous ellipticals, spirals, globular cluster halos, and a deep Rubin/LSST background`
+- `a Hubble Ultra Deep Field with ~1,500 diverse galaxies across redshifts and 4-spoke Hubble diffraction spikes on foreground stars`
 
 ### What happens automatically
 1. **Workspace setup:** Following the built-in skill, the agent runs `artpop-rust init ./artpop-rust-simulation` to create a workspace, install all 5 bundled skills for your coding agent, and start simulating right away with no restart needed.

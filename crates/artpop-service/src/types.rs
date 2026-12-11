@@ -234,6 +234,14 @@ pub enum CountOrMass {
         #[serde(default = "msun")]
         unit: String,
     },
+    /// Target integrated apparent magnitude in `band` (converted to exact equivalent stellar mass
+    /// using the isochrone's IMF-weighted `ssp_mag`, distance modulus, and extinction when `frame == observed`).
+    TotalMag {
+        value: f64,
+        band: String,
+        #[serde(default = "observed")]
+        frame: CutoffFrame,
+    },
 }
 
 fn msun() -> String {

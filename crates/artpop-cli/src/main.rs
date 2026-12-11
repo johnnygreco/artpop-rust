@@ -90,6 +90,9 @@ enum Command {
         /// Keep going after a failed request (default: stop).
         #[arg(long)]
         continue_on_error: bool,
+        /// Number of concurrent worker threads sharing one in-memory artifact cache (default: 1 serial streaming; 0 = CPU count).
+        #[arg(long, short = 'j', default_value_t = 1, value_name = "N")]
+        jobs: usize,
     },
     /// List operations (optionally filtered to one domain, e.g. `operations population`).
     Operations {
@@ -122,6 +125,15 @@ enum Command {
         /// Preview what would be removed without deleting files.
         #[arg(long)]
         dry_run: bool,
+        /// Only remove artifacts older than this duration (e.g. `30m`, `24h`, `7d`, `2w`).
+        #[arg(long, value_name = "DURATION")]
+        older_than: Option<String>,
+        /// Always keep the N most recently modified object artifacts (sorted by modification time).
+        #[arg(long, value_name = "N")]
+        keep_last: Option<usize>,
+        /// Only prune artifacts of this kind (e.g. `observation`, `source`, `preview`, `staging`).
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
     },
     /// Model Context Protocol server and client config helper.
     Mcp {
@@ -399,6 +411,12 @@ struct RgbCliArgs {
     /// Disable automatic full-frame 16x16 block sky subtraction.
     #[arg(long)]
     no_auto_sky: bool,
+    /// Native-pixel crop region `X0,Y0,WIDTH,HEIGHT` applied after full-frame sky estimation.
+    #[arg(long, value_name = "X0,Y0,W,H")]
+    crop: Option<String>,
+    /// Output PNG bit depth (`8` default, or `16` for 48-bit RGB).
+    #[arg(long, default_value_t = 8)]
+    bit_depth: u8,
     /// FITS HDU index to read (default: first image HDU).
     #[arg(long)]
     hdu: Option<usize>,
@@ -753,6 +771,39 @@ fn print_operation_help(d: &registry::OperationDef) {
         }
         println!();
     }
+    let lim = artpop_service::config::Limits::default();
+    let mut lim_parts: Vec<String> = Vec::new();
+    match d.id {
+        "population.build" | "population.sample-fraction" | "imf.sample" | "imf.build" | "spatial.sample" => {
+            lim_parts.push(format!("max_stars={}", lim.max_stars));
+            if d.id == "spatial.sample" {
+                lim_parts.push(format!("max_grid_pixels={}", lim.max_grid_pixels));
+            }
+        }
+        "source.build" | "simulate.run" => {
+            lim_parts.push(format!("max_stars={}", lim.max_stars));
+            lim_parts.push(format!("max_image_pixels={}", lim.max_image_pixels));
+            lim_parts.push(format!("max_grid_pixels={}", lim.max_grid_pixels));
+            lim_parts.push(format!("max_inline_values={}", lim.max_inline_values));
+        }
+        "spatial.grid-build" | "spatial.evaluate" => {
+            lim_parts.push(format!("max_grid_pixels={}", lim.max_grid_pixels));
+            lim_parts.push(format!("max_inline_values={}", lim.max_inline_values));
+        }
+        "population.query" | "source.query" | "isochrone.inspect" | "artifact.list" | "population.phases" => {
+            lim_parts.push(format!("max_page_rows={}", lim.max_page_rows));
+        }
+        "isochrone.import" | "isochrone.interpolate" | "isochrone.weights" | "psf.import" => {
+            lim_parts.push(format!("max_inline_values={}", lim.max_inline_values));
+        }
+        "observe.ideal" | "observe.artificial" | "image.histogram" | "image.smooth" | "image.convolve" | "image.rgb" => {
+            lim_parts.push(format!("max_image_pixels={}", lim.max_image_pixels));
+        }
+        _ => {}
+    }
+    if !lim_parts.is_empty() {
+        println!("Limits: {} (default service limits; inspect via `system.capabilities`, tighten via `execution.*`)\n", lim_parts.join(", "));
+    }
     println!("Example JSON (`artpop-rust example {}`):", d.id);
     let ex = artpop_service::ops::system::example(d.id);
     println!("{}", serde_json::to_string_pretty(&ex).unwrap());
@@ -864,6 +915,34 @@ fn parse_domain(args: &[String], g: &mut Global) -> Result<DomainParsed, String>
     Ok(DomainParsed::Run(op, ra))
 }
 
+fn execute_batch_line(svc: &Service, line_no: usize, line: &str) -> Value {
+    match serde_json::from_str::<Value>(line) {
+        Ok(mut v) => {
+            let op = v.get("operation").and_then(Value::as_str).map(String::from);
+            let req = v.get_mut("request").map(Value::take);
+            match (op, req) {
+                (Some(op), Some(mut req)) => {
+                    if let Value::Object(ref mut m) = req {
+                        m.entry("schema_version".to_string()).or_insert_with(|| json!("1"));
+                    }
+                    serde_json::to_value(svc.execute(&op, req)).unwrap()
+                }
+                _ => error_envelope("batch", "INVALID_PARAMETER", &format!("Line {} needs \"operation\" and \"request\".", line_no + 1), ""),
+            }
+        }
+        Err(e) => error_envelope("batch", "INVALID_PARAMETER", &format!("Line {} is not JSON: {e}", line_no + 1), ""),
+    }
+}
+
+fn emit_batch_line(g: &Global, out: &mut impl Write, env: &Value) {
+    if g.format == Some(Format::Text) {
+        let _ = writeln!(out, "{}", text_summary(env));
+    } else {
+        let _ = writeln!(out, "{}", serde_json::to_string(env).unwrap());
+    }
+    let _ = out.flush();
+}
+
 fn run_batch_lines<R: BufRead>(g: &Global, svc: &Service, reader: R, continue_on_error: bool) -> i32 {
     let mut out = std::io::stdout().lock();
     let mut worst = 0;
@@ -872,36 +951,15 @@ fn run_batch_lines<R: BufRead>(g: &Global, svc: &Service, reader: R, continue_on
             Ok(l) => l,
             Err(e) => {
                 let env = error_envelope("batch", "IO_ERROR", &format!("Cannot read batch input: {e}"), "");
-                let _ = writeln!(out, "{}", serde_json::to_string(&env).unwrap());
-                let _ = out.flush();
+                emit_batch_line(g, &mut out, &env);
                 return 5;
             }
         };
         if line.trim().is_empty() {
             continue;
         }
-        let env = match serde_json::from_str::<Value>(&line) {
-            Ok(mut v) => {
-                let op = v.get("operation").and_then(Value::as_str).map(String::from);
-                let req = v.get_mut("request").map(Value::take);
-                match (op, req) {
-                    (Some(op), Some(mut req)) => {
-                        if let Value::Object(ref mut m) = req {
-                            m.entry("schema_version".to_string()).or_insert_with(|| json!("1"));
-                        }
-                        serde_json::to_value(svc.execute(&op, req)).unwrap()
-                    }
-                    _ => error_envelope("batch", "INVALID_PARAMETER", &format!("Line {} needs \"operation\" and \"request\".", n + 1), ""),
-                }
-            }
-            Err(e) => error_envelope("batch", "INVALID_PARAMETER", &format!("Line {} is not JSON: {e}", n + 1), ""),
-        };
-        if g.format == Some(Format::Text) {
-            let _ = writeln!(out, "{}", text_summary(&env));
-        } else {
-            let _ = writeln!(out, "{}", serde_json::to_string(&env).unwrap());
-        }
-        let _ = out.flush();
+        let env = execute_batch_line(svc, n, &line);
+        emit_batch_line(g, &mut out, &env);
         if env["status"] == "error" {
             worst = 2;
             if !continue_on_error {
@@ -909,6 +967,128 @@ fn run_batch_lines<R: BufRead>(g: &Global, svc: &Service, reader: R, continue_on
             }
         }
     }
+    worst
+}
+
+/// Parallel streaming worker pool sharing one warm `Service` & in-memory artifact cache:
+/// a reader thread feeds a bounded channel line-by-line so interactive `--input -` streams
+/// results in strict input order as soon as each next index finishes (without waiting for EOF).
+/// Note: when `!continue_on_error`, in-flight jobs already started on other workers may finish
+/// before workers exit, while stdout stops at the first failing index.
+fn run_batch_parallel<R: BufRead + Send>(g: &Global, svc: &Service, reader: R, continue_on_error: bool, jobs: usize) -> i32 {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
+
+    let workers = if jobs == 0 {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    } else {
+        jobs
+    };
+    if workers <= 1 {
+        return run_batch_lines(g, svc, reader, continue_on_error);
+    }
+    if g.ephemeral {
+        eprintln!("warning: --ephemeral with `batch --jobs {workers}` keeps artifacts in memory only and discards them when `batch` exits; drop `--ephemeral` if later commands (e.g. `source.compose`) will consume the returned artifact IDs.");
+    }
+
+    let (work_tx, work_rx) = mpsc::sync_channel::<(usize, usize, String)>(workers.saturating_mul(2).max(2));
+    let work_rx = Mutex::new(work_rx);
+    let (res_tx, res_rx) = mpsc::channel::<Result<(usize, Value), Value>>();
+    let abort = AtomicBool::new(false);
+    let mut worst = 0;
+
+    std::thread::scope(|scope| {
+        // Streaming reader thread: dispatches lines immediately without waiting for EOF.
+        let r_err_tx = res_tx.clone();
+        let r_abort = &abort;
+        scope.spawn(move || {
+            let mut seq = 0usize;
+            for (line_no, line_res) in reader.lines().enumerate() {
+                if !continue_on_error && r_abort.load(Ordering::Relaxed) {
+                    break;
+                }
+                let line = match line_res {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = r_err_tx.send(Err(error_envelope("batch", "IO_ERROR", &format!("Cannot read batch input: {e}"), "")));
+                        break;
+                    }
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if work_tx.send((seq, line_no, line)).is_err() {
+                    break;
+                }
+                seq += 1;
+            }
+            drop(work_tx);
+        });
+
+        for _ in 0..workers {
+            let tx = res_tx.clone();
+            let rx = &work_rx;
+            let ab = &abort;
+            scope.spawn(move || loop {
+                if !continue_on_error && ab.load(Ordering::Relaxed) {
+                    break;
+                }
+                let next = rx.lock().ok().and_then(|g| g.recv().ok());
+                let Some((seq, line_no, line)) = next else {
+                    break;
+                };
+                if !continue_on_error && ab.load(Ordering::Relaxed) {
+                    break;
+                }
+                let env = execute_batch_line(svc, line_no, &line);
+                if env["status"] == "error" && !continue_on_error {
+                    ab.store(true, Ordering::Relaxed);
+                }
+                if tx.send(Ok((seq, env))).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(res_tx);
+
+        let mut out = std::io::stdout().lock();
+        let mut pending: BTreeMap<usize, Value> = BTreeMap::new();
+        let mut next_emit = 0usize;
+        let mut stop_emitting = false;
+        while let Ok(msg) = res_rx.recv() {
+            match msg {
+                Err(io_env) => {
+                    emit_batch_line(g, &mut out, &io_env);
+                    worst = 5;
+                    stop_emitting = true;
+                    abort.store(true, Ordering::Relaxed);
+                }
+                Ok((seq, env)) => {
+                    pending.insert(seq, env);
+                    while !stop_emitting && let Some(e) = pending.remove(&next_emit) {
+                        let is_err = e["status"] == "error";
+                        emit_batch_line(g, &mut out, &e);
+                        if is_err {
+                            worst = 2;
+                            if !continue_on_error {
+                                stop_emitting = true;
+                            }
+                        }
+                        next_emit += 1;
+                    }
+                }
+            }
+        }
+        if !stop_emitting {
+            for (_, e) in pending {
+                if e["status"] == "error" {
+                    worst = 2;
+                }
+                emit_batch_line(g, &mut out, &e);
+            }
+        }
+    });
     worst
 }
 
@@ -984,14 +1164,24 @@ fn main() {
                 2
             }
         },
-        Command::Batch { input, continue_on_error } => {
+        Command::Batch { input, continue_on_error, jobs } => {
             let svc = Service::new(config(&g));
             if input == "-" {
-                let stdin = std::io::stdin();
-                run_batch_lines(&g, &svc, stdin.lock(), continue_on_error)
+                if jobs == 1 {
+                    let stdin = std::io::stdin();
+                    run_batch_lines(&g, &svc, stdin.lock(), continue_on_error)
+                } else {
+                    run_batch_parallel(&g, &svc, std::io::BufReader::new(std::io::stdin()), continue_on_error, jobs)
+                }
             } else {
                 match std::fs::File::open(&input) {
-                    Ok(f) => run_batch_lines(&g, &svc, std::io::BufReader::new(f), continue_on_error),
+                    Ok(f) => {
+                        if jobs == 1 {
+                            run_batch_lines(&g, &svc, std::io::BufReader::new(f), continue_on_error)
+                        } else {
+                            run_batch_parallel(&g, &svc, std::io::BufReader::new(f), continue_on_error, jobs)
+                        }
+                    }
                     Err(e) => {
                         let env = error_envelope("batch", "IO_ERROR", &format!("Cannot open {input}: {e}"), "/input");
                         emit(&g, &env);
@@ -1005,7 +1195,7 @@ fn main() {
         Command::Skill { name } => print_bundled_skill(&name),
         Command::Skills { action } => run_skills_cli(&g, action),
         Command::Rgb(a) => run_rgb_cli(&g, a),
-        Command::Clean { dry_run } => run_clean_cli(&g, dry_run),
+        Command::Clean { dry_run, older_than, keep_last, kind } => run_clean_cli(&g, dry_run, older_than.as_deref(), keep_last, kind.as_deref()),
         Command::Mcp { action } => match action {
             McpAction::Serve { transport, profile, allow_path, unrestricted_paths } => {
                 if transport != "stdio" {
@@ -1438,40 +1628,215 @@ fn dir_size_recursive(path: &std::path::Path) -> u64 {
     sum
 }
 
-fn run_clean_cli(g: &Global, dry_run: bool) -> i32 {
+fn parse_duration_arg(raw: &str) -> Result<std::time::Duration, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("Duration must not be empty (examples: 30s, 15m, 24h, 7d, 2w).".into());
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+    let (num_str, unit) = s.split_at(split);
+    let val: f64 = num_str.parse().map_err(|_| format!("Invalid duration '{raw}' (expected e.g. 30s, 15m, 24h, 7d, 2w)."))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("Duration '{raw}' must be finite and nonnegative."));
+    }
+    let mult = match unit.to_ascii_lowercase().as_str() {
+        "" | "s" | "sec" | "secs" => 1.0,
+        "m" | "min" | "mins" => 60.0,
+        "h" | "hr" | "hrs" => 3600.0,
+        "d" | "day" | "days" => 86_400.0,
+        "w" | "wk" | "wks" => 7.0 * 86_400.0,
+        other => return Err(format!("Unknown duration unit '{other}' in '{raw}' (use s, m, h, d, or w).")),
+    };
+    let secs = val * mult;
+    if !secs.is_finite() || secs > u64::MAX as f64 {
+        return Err(format!("Duration '{raw}' overflows supported range."));
+    }
+    Ok(std::time::Duration::from_secs_f64(secs))
+}
+
+fn entry_mtime(path: &std::path::Path) -> std::time::SystemTime {
+    let manifest_mt = path.join("manifest.json").metadata().and_then(|m| m.modified()).ok();
+    manifest_mt
+        .or_else(|| path.metadata().and_then(|m| m.modified()).ok())
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
+
+fn is_artifact_id_str(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn collect_artifact_refs(v: &Value, self_id: &str, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            if s != self_id && is_artifact_id_str(s) {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_artifact_refs(item, self_id, out);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values() {
+                collect_artifact_refs(val, self_id, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn run_clean_cli(g: &Global, dry_run: bool, older_than: Option<&str>, keep_last: Option<usize>, kind_filter: Option<&str>) -> i32 {
+    let min_age = match older_than {
+        Some(raw) => match parse_duration_arg(raw) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("error: --older-than: {e}");
+                return 2;
+            }
+        },
+        None => None,
+    };
     let cfg = config(g);
     let objects_dir = cfg.artifact_root.join("objects");
     let staging_dir = cfg.artifact_root.join("staging");
-    let mut removed_objects = 0usize;
-    let mut reclaimed_bytes = 0u64;
-    let mut by_kind: std::collections::BTreeMap<String, (usize, u64)> = std::collections::BTreeMap::new();
+    let now = std::time::SystemTime::now();
+
+    struct CleanEntry {
+        path: PathBuf,
+        is_dir: bool,
+        is_staging: bool,
+        artifact_id: Option<String>,
+        kind: String,
+        bytes: u64,
+        mtime: std::time::SystemTime,
+        refs: Vec<String>,
+    }
+
+    let mut entries: Vec<CleanEntry> = Vec::new();
     for (sub_name, sub) in [("objects", &objects_dir), ("staging", &staging_dir)] {
         if let Ok(rd) = std::fs::read_dir(sub) {
             for e in rd.flatten() {
                 let p = e.path();
-                let sz = if p.is_dir() { dir_size_recursive(&p) } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
-                let kind = if sub_name == "staging" {
-                    "staging".to_string()
+                let is_dir = p.is_dir();
+                let bytes = if is_dir { dir_size_recursive(&p) } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
+                let is_staging = sub_name == "staging";
+                let (artifact_id, kind, refs) = if is_staging {
+                    (None, "staging".to_string(), Vec::new())
                 } else {
-                    std::fs::read(p.join("manifest.json"))
+                    let fallback_id = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| format!("sha256:{n}"));
+                    let manifest_val = std::fs::read(p.join("manifest.json"))
                         .ok()
-                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                    let id = manifest_val
+                        .as_ref()
+                        .and_then(|v| v.get("artifact_id").and_then(Value::as_str).map(String::from))
+                        .or(fallback_id);
+                    let kind = manifest_val
+                        .as_ref()
                         .and_then(|v| v.get("kind").and_then(Value::as_str).map(String::from))
-                        .unwrap_or_else(|| "unknown".to_string())
-                };
-                let entry = by_kind.entry(kind).or_insert((0, 0));
-                entry.0 += 1;
-                entry.1 = entry.1.saturating_add(sz);
-                reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
-                removed_objects += 1;
-                if !dry_run {
-                    if p.is_dir() {
-                        let _ = std::fs::remove_dir_all(&p);
-                    } else {
-                        let _ = std::fs::remove_file(&p);
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let mut refs = Vec::new();
+                    if let Some(ref mv) = manifest_val {
+                        let self_id = id.as_deref().unwrap_or("");
+                        if let Some(inputs) = mv.get("inputs") {
+                            collect_artifact_refs(inputs, self_id, &mut refs);
+                        }
+                        if let Some(meta) = mv.get("metadata") {
+                            collect_artifact_refs(meta, self_id, &mut refs);
+                        }
+                        refs.sort();
+                        refs.dedup();
                     }
+                    (id, kind, refs)
+                };
+                let mtime = entry_mtime(&p);
+                entries.push(CleanEntry { path: p, is_dir, is_staging, artifact_id, kind, bytes, mtime, refs });
+            }
+        }
+    }
+
+    // Sort newest-first so `--keep-last N` deterministically protects the N most recent matching object artifacts.
+    entries.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.cmp(&b.path)));
+
+    let mut kept_by_limit = 0usize;
+    let mut remove_flags: Vec<bool> = Vec::with_capacity(entries.len());
+    for e in &entries {
+        let kind_matches = kind_filter.is_none_or(|k| e.kind.eq_ignore_ascii_case(k));
+        let protected_by_keep_last = if !e.is_staging && kind_matches {
+            if let Some(n) = keep_last
+                && kept_by_limit < n
+            {
+                kept_by_limit += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let age_matches = match min_age {
+            None => true,
+            Some(d) => now.duration_since(e.mtime).unwrap_or(std::time::Duration::ZERO) >= d,
+        };
+        remove_flags.push(kind_matches && !protected_by_keep_last && age_matches);
+    }
+
+    // Protect the transitive closure of artifacts referenced by any kept artifact
+    // (via `inputs` or `metadata`, such as `SmoothProfile::Grid.grid_artifact_id`) so
+    // selective pruning never breaks kept sources or observations.
+    let mut id_to_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for (idx, e) in entries.iter().enumerate() {
+        if let Some(ref id) = e.artifact_id {
+            id_to_idx.insert(id.clone(), idx);
+        }
+        if !remove_flags[idx] && !e.is_staging {
+            queue.push_back(idx);
+        }
+    }
+    let mut protected_referenced = 0usize;
+    while let Some(idx) = queue.pop_front() {
+        for r in &entries[idx].refs {
+            if let Some(&dep_idx) = id_to_idx.get(r)
+                && remove_flags[dep_idx]
+            {
+                remove_flags[dep_idx] = false;
+                protected_referenced += 1;
+                queue.push_back(dep_idx);
+            }
+        }
+    }
+
+    let mut removed_objects = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    let mut kept_entries = 0usize;
+    let mut kept_bytes = 0u64;
+    let mut by_kind: std::collections::BTreeMap<String, (usize, u64)> = std::collections::BTreeMap::new();
+
+    for (e, remove) in entries.into_iter().zip(remove_flags) {
+        if remove {
+            let slot = by_kind.entry(e.kind).or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 = slot.1.saturating_add(e.bytes);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(e.bytes);
+            removed_objects += 1;
+            if !dry_run {
+                if e.is_dir {
+                    let _ = std::fs::remove_dir_all(&e.path);
+                } else {
+                    let _ = std::fs::remove_file(&e.path);
                 }
             }
+        } else {
+            kept_entries += 1;
+            kept_bytes = kept_bytes.saturating_add(e.bytes);
         }
     }
     let by_kind_json: serde_json::Map<String, Value> = by_kind
@@ -1481,17 +1846,24 @@ fn run_clean_cli(g: &Global, dry_run: bool) -> i32 {
     let summary = json!({
         "dry_run": dry_run,
         "artifact_root": cfg.artifact_root,
+        "filters": { "older_than": older_than, "keep_last": keep_last, "kind": kind_filter },
         "removed_entries": removed_objects,
         "reclaimed_bytes": reclaimed_bytes,
+        "kept_entries": kept_entries,
+        "kept_bytes": kept_bytes,
+        "protected_referenced_entries": protected_referenced,
         "by_kind": by_kind_json,
     });
     let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && g.get.is_none() && !g.pretty);
     if want_text {
         println!(
-            "{}artpop-rust clean: {} entries ({}) in {}",
+            "{}artpop-rust clean: {} removed ({}), {} kept ({}{} ) in {}",
             if dry_run { "[dry-run] " } else { "" },
             removed_objects,
             fmt_bytes(reclaimed_bytes),
+            kept_entries,
+            fmt_bytes(kept_bytes),
+            if protected_referenced > 0 { format!(", {protected_referenced} protected by references") } else { String::new() },
             cfg.artifact_root.display()
         );
         for (kind, (count, bytes)) in &by_kind {
@@ -1590,10 +1962,31 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
     if a.no_auto_sky {
         adv.auto_sky = false;
     }
+    if let Some(ref cr) = a.crop {
+        let parts: Vec<&str> = cr.split(',').collect();
+        if parts.len() != 4 {
+            eprintln!("error: --crop expects X0,Y0,WIDTH,HEIGHT (e.g. 100,200,512,512)");
+            return 2;
+        }
+        let nums: Result<Vec<usize>, _> = parts.iter().map(|p| p.trim().parse::<usize>()).collect();
+        match nums {
+            Ok(v) => adv.crop = Some(artpop_io::preview::CropRegion { x0: v[0], y0: v[1], width: v[2], height: v[3] }),
+            Err(_) => {
+                eprintln!("error: invalid integers in --crop '{cr}'");
+                return 2;
+            }
+        }
+    }
+    if a.bit_depth != 8 && a.bit_depth != 16 {
+        eprintln!("error: --bit-depth must be 8 or 16");
+        return 2;
+    }
+    adv.bit_depth = Some(a.bit_depth);
 
     let mut loaded = Vec::with_capacity(a.bands.len());
     let mut labels = Vec::with_capacity(a.bands.len());
     let mut wavelengths = Vec::with_capacity(a.bands.len());
+    let mut known_sigs = Vec::with_capacity(a.bands.len());
     let mut svc_opt: Option<Service> = None;
     for raw in &a.bands {
         let (explicit_band, spec_str) = match raw.split_once('=') {
@@ -1622,6 +2015,18 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
                     return 5;
                 }
             };
+            let known_sig = if l.manifest.kind == "observation" && l.manifest.metadata.get("kind").and_then(Value::as_str) == Some("artificial") {
+                match (
+                    l.manifest.metadata.get("sky_counts").and_then(Value::as_f64),
+                    l.manifest.metadata.get("read_noise").and_then(Value::as_f64),
+                    l.manifest.metadata.get("calibration").and_then(Value::as_f64),
+                ) {
+                    (Some(sky), Some(rn), Some(cal)) if sky + rn * rn >= 0.0 => Some(cal.abs() * (sky + rn * rn).sqrt()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let meta_bp = l.manifest.metadata.get("bandpass").and_then(Value::as_str);
             let (label, wl) = if let Some(bp) = explicit_band {
                 (bp.to_string(), filter_wavelength_um(bp))
@@ -1633,6 +2038,7 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
             loaded.push(img);
             labels.push(label);
             wavelengths.push(wl);
+            known_sigs.push(known_sig);
             continue;
         }
         let path = PathBuf::from(spec_str);
@@ -1653,12 +2059,13 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
         loaded.push(fits.image);
         labels.push(label);
         wavelengths.push(wl);
+        known_sigs.push(None);
     }
 
     let band_inputs: Vec<BandInput<'_>> = loaded
         .iter()
         .enumerate()
-        .map(|(i, img)| BandInput { image: img, scale: 1.0, wavelength_um: wavelengths[i], hue_deg: None })
+        .map(|(i, img)| BandInput { image: img, scale: 1.0, wavelength_um: wavelengths[i], hue_deg: None, known_sky_sigma: known_sigs[i], label: Some(labels[i].as_str()) })
         .collect();
     let identity_3band = matches!(preset, RgbPreset::Lupton) && band_inputs.len() == 3 && adv.hue_range.is_none();
     let (png, diag) = match render_multiband_rgb(&band_inputs, identity_3band, q, stretch, 0.0, Origin::Lower, a.max_size.clamp(16, 8192), &adv) {

@@ -18,7 +18,7 @@ description: Operate artpop-rust to simulate astronomical images and stellar pop
 - **Inspect schemas & examples before guessing field names:**
   - MCP: `artpop_system_schema` (`{"operation": "simulate.run"}`) or read resource `artpop://schemas/{operation}/1`.
   - CLI: `artpop-rust <domain> <action> --help` or `artpop-rust example <operation>`.
-- **Warm multi-step CLI sessions:** Prefer `artpop-rust --ephemeral batch --input -` (one warm process with in-memory LRU cache, JSONL in/out) or `--get /result/<field>` for scripting. Clean cached artifacts anytime with `artpop-rust clean`.
+- **Warm multi-step & parallel CLI sessions:** Prefer `artpop-rust --ephemeral batch --input -` for serial pipelines or `artpop-rust batch --jobs 8 --input jobs.jsonl` for parallel multi-component builds sharing one in-memory artifact cache (emits ordered JSONL envelopes). Check limits in `artpop-rust <domain> <action> --help`, pre-flight massive populations with `population.sample-fraction` / `system.estimate`, and prune cached artifacts selectively with `artpop-rust clean --older-than 7d --keep-last 20`.
 
 ## 2. Core Contract Rules
 

@@ -521,8 +521,14 @@ impl Store {
         };
         let dest = self.objects().join(&hex);
         if let Some(ref st) = staging {
-            if dest.join("manifest.json").is_file() {
+            let existing_manifest = dest.join("manifest.json");
+            if existing_manifest.is_file() {
                 let _ = std::fs::remove_dir_all(st);
+                // Refresh mtime on content-addressed reuse so `clean --older-than`
+                // and `--keep-last` treat actively reused artifacts as recent.
+                if let Ok(f) = std::fs::File::options().write(true).open(&existing_manifest) {
+                    let _ = f.set_modified(std::time::SystemTime::now());
+                }
             } else {
                 let mp = st.join("manifest.json");
                 if let Err(e) = std::fs::write(&mp, serde_json::to_vec_pretty(&manifest).unwrap()) {

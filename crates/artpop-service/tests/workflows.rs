@@ -725,6 +725,8 @@ fn spiral_model_inline_pop_inline_psf_fits_wcs_numeric_version_and_zero_artifact
         inner_taper: 0.15,
         clumpiness: 0.5,
         outer_radius: 4.0,
+        arm_start_radius: 0.0,
+        flocculence: 0.0,
     }
     .prepare()
     .unwrap();
@@ -816,4 +818,365 @@ fn spiral_model_inline_pop_inline_psf_fits_wcs_numeric_version_and_zero_artifact
 
     let v_num = e.ok("system.validate", json!({ "operation": "data.fetch", "request": { "photometric_system": "LSST", "version": 1.2 } }));
     assert_eq!(v_num["result"]["resolved_request"]["version"], "1.2");
+}
+
+#[test]
+fn issue7_bright_intervals_total_mag_smooth_only_estimate_and_sample_fraction() {
+    let e = Env::new("issue7-pop");
+    let iso = e.fixture_isochrone();
+
+    // 1. `population.sample-fraction` accepts full `normalization` and predicts drawn/kept/bright_intervals counts.
+    let sf = e.ok(
+        "population.sample-fraction",
+        json!({
+            "isochrone": { "artifact_id": iso },
+            "normalization": { "kind": "current_mass", "value": 1.0e9, "unit": "Msun" },
+            "mag_limit": { "magnitude": 29.0, "band": "LSST_i" },
+            "distance": { "value": 16.5, "unit": "Mpc" }
+        }),
+    );
+    let artpop_draws = sf["result"]["expected_draws"].as_u64().unwrap();
+    let bright_draws = sf["result"]["bright_intervals_expected_draws"].as_u64().unwrap();
+    let kept_est = sf["result"]["expected_kept_stars"].as_u64().unwrap();
+    assert!(artpop_draws > bright_draws * 5, "artpop={artpop_draws} bright={bright_draws}");
+    assert_eq!(bright_draws, kept_est);
+
+    // 2. `system.estimate` defaults missing nested `schema_version`, respects `mag_limit`, and flags `exceeds_max_stars`.
+    let cap = bright_draws * 2;
+    let est = e.ok(
+        "system.estimate",
+        json!({
+            "operation": "population.build",
+            "request": {
+                "isochrone": { "artifact_id": iso },
+                "normalization": { "kind": "current_mass", "value": 1.0e9, "unit": "Msun" },
+                "mag_limit": { "magnitude": 29.0, "band": "LSST_i" },
+                "distance": { "value": 16.5, "unit": "Mpc" },
+                "execution": { "max_stars": cap }
+            }
+        }),
+    );
+    assert_eq!(est["result"]["exceeds_max_stars"], true);
+    assert!(est["result"]["stars"]["expected_draws"].as_u64().unwrap() > cap);
+    assert!(est["result"]["stars"]["bright_intervals_expected_draws"].as_u64().unwrap() < cap);
+    assert!(est["result"]["stars"]["hint"].as_str().unwrap().contains("bright_intervals"));
+
+    // 3. `population.build` hits actionable RESOURCE_LIMIT under artpop_012, but succeeds cleanly under `bright_intervals`!
+    let err = e.err(
+        "population.build",
+        json!({
+            "isochrone": { "artifact_id": iso },
+            "normalization": { "kind": "current_mass", "value": 1.0e9, "unit": "Msun" },
+            "mag_limit": { "magnitude": 29.0, "band": "LSST_i" },
+            "distance": { "value": 16.5, "unit": "Mpc" },
+            "sampling": { "mode": "artpop_012" },
+            "execution": { "seed": 42, "max_stars": cap }
+        }),
+    );
+    assert_eq!(err["code"], "RESOURCE_LIMIT");
+    assert!(err["message"].as_str().unwrap().contains("bright_intervals"));
+    assert!(err["details"]["suggestions"].as_array().unwrap().len() >= 2);
+
+    let bi = e.ok(
+        "population.build",
+        json!({
+            "isochrone": { "artifact_id": iso },
+            "normalization": { "kind": "current_mass", "value": 1.0e9, "unit": "Msun" },
+            "mag_limit": { "magnitude": 29.0, "band": "LSST_i" },
+            "distance": { "value": 16.5, "unit": "Mpc" },
+            "sampling": { "mode": "bright_intervals" },
+            "execution": { "seed": 42, "max_stars": cap }
+        }),
+    );
+    assert_eq!(bi["result"]["components"][0]["sampling"]["evolved_faint_transferred"], 0);
+    let m_bi = bi["result"]["total_mass_msun"].as_f64().unwrap();
+    assert!(((m_bi - 1.0e9) / 1.0e9).abs() < 0.03, "m_bi={m_bi}");
+
+    // 4. `resolved: false` + `normalization: {"kind": "total_mag", ...}` needs no seed, emits zero ALL_UNRESOLVED warnings,
+    //    and hits the exact requested apparent magnitude!
+    let smooth_only = e.ok(
+        "population.build",
+        json!({
+            "isochrone": { "artifact_id": iso },
+            "normalization": { "kind": "total_mag", "band": "LSST_r", "value": 22.3 },
+            "distance": { "value": 16.5, "unit": "Mpc" },
+            "extinction_mag": { "LSST_g": 0.4, "LSST_r": 0.3, "LSST_i": 0.2 },
+            "resolved": false
+        }),
+    );
+    assert_eq!(smooth_only["result"]["num_stars_discrete"], 0);
+    assert!(!smooth_only["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "ALL_UNRESOLVED"));
+    let pid = id(&smooth_only, "population_artifact_id");
+    let phot = e.ok("population.photometry", json!({ "artifact_id": pid, "bands": ["LSST_r"] }));
+    let got_r = phot["result"]["total_mag"]["LSST_r"].as_f64().unwrap();
+    assert!((got_r - 22.3).abs() < 1e-10, "got_r={got_r}");
+
+    // Reject conflicting `resolved: false` + `mag_limit`.
+    let conflict = e.err(
+        "population.build",
+        json!({
+            "isochrone": { "artifact_id": iso },
+            "normalization": { "kind": "total_mag", "band": "LSST_r", "value": 22.3 },
+            "mag_limit": { "magnitude": 28.0, "band": "LSST_r" },
+            "resolved": false
+        }),
+    );
+    assert_eq!(conflict["code"], "INVALID_PARAMETER");
+    assert_eq!(conflict["path"], "/mag_limit");
+}
+
+#[test]
+fn issue7_disk_model_subframe_grid_spiral_rgb_and_warning_dedup() {
+    let e = Env::new("issue7-spatial-rgb");
+    let iso = e.fixture_isochrone();
+
+    // 1. Native edge-on `disk` spatial model (both discrete stars and smooth light).
+    let disk_src = e.ok(
+        "source.build",
+        json!({
+            "population": {
+                "isochrone": { "artifact_id": iso },
+                "normalization": { "kind": "total_mag", "band": "LSST_i", "value": 14.5 },
+                "distance": { "value": 16.5, "unit": "Mpc" },
+                "mag_limit": { "magnitude": 28.5, "band": "LSST_i" },
+                "sampling": { "mode": "bright_intervals" }
+            },
+            "spatial_model": {
+                "kind": "disk",
+                "scale_radius": { "value": 4.0, "unit": "arcsec" },
+                "scale_height": { "value": 0.6, "unit": "arcsec" },
+                "inclination_deg": 90.0,
+                "theta": { "value": 0.0, "unit": "deg" },
+                "vertical_profile": "sech2"
+            },
+            "geometry": { "width": 121, "height": 121, "pixel_scale_arcsec": 0.2 },
+            "smooth_light": true,
+            "execution": seed("000000000000e101")
+        }),
+    );
+    let disk_id = id(&disk_src, "source_artifact_id");
+    let disk_smooth = e.ok("image.smooth", json!({ "source": disk_id, "bandpass": "LSST_i", "zpt": 27.0 }));
+    assert_eq!(disk_smooth["result"]["smooth_components"][0]["profile"], "disk");
+    let cap = disk_smooth["result"]["smooth_components"][0]["captured_in_frame"].as_f64().unwrap();
+    let intr = disk_smooth["result"]["smooth_components"][0]["intrinsic_total"].as_f64().unwrap();
+    assert!(cap > 0.85 * intr && cap <= intr * 1.02, "disk flux cap={cap} intr={intr}");
+
+    // 2. Compact sub-frame `Grid` (21x21) placed with `offset_pixels: [30, -20]` on a 121x121 frame!
+    let mut stamp = vec![vec![0.0; 21]; 21];
+    stamp[10][10] = 100.0; // hot center cell at (10, 10) -> should land at (60 + 30, 60 - 20) = (90, 40)
+    let grid_id = id(&e.ok("spatial.grid-build", json!({ "width": 21, "height": 21, "weights_yx": stamp })), "spatial_grid_artifact_id");
+    let sub_src = id(
+        &e.ok(
+            "source.build",
+            json!({
+                "population": {
+                    "isochrone": { "artifact_id": iso },
+                    "normalization": { "kind": "total_mag", "band": "LSST_i", "value": 18.0 },
+                    "distance": { "value": 10.0, "unit": "Mpc" },
+                    "resolved": false
+                },
+                "spatial_model": { "kind": "grid", "grid": grid_id },
+                "geometry": { "width": 121, "height": 121, "pixel_scale_arcsec": 0.2 },
+                "offset_pixels": [30.0, -20.0],
+                "smooth_light": true
+            }),
+        ),
+        "source_artifact_id",
+    );
+    let sub_obs = e.ok("observe.ideal", json!({ "source": sub_src, "bandpass": "LSST_i", "output_zpt": 27.0 }));
+    let sub_oid = id(&sub_obs, "observation_artifact_id");
+    let cut = e.ok("observation.inspect", json!({ "artifact_id": sub_oid, "cutout": { "x0": 89, "y0": 39, "width": 3, "height": 3 } }));
+    let vals = cut["result"]["cutout"]["values_yx"].as_array().unwrap();
+    let center_flux = vals[1][1].as_f64().unwrap();
+    let expected_flux = 10f64.powf(0.4 * (27.0 - 18.0));
+    assert!((center_flux / expected_flux - 1.0).abs() < 1e-10, "sub-frame grid missed target pixel: {center_flux} vs {expected_flux}");
+
+    // 3. Improved `spiral` with `arm_start_radius` and `flocculence` + fast parallel `source.compose`.
+    let spiral_src = id(
+        &e.ok(
+            "source.build",
+            json!({
+                "population": {
+                    "isochrone": { "artifact_id": iso },
+                    "normalization": { "kind": "total_mag", "band": "LSST_r", "value": 17.0 },
+                    "distance": { "value": 16.5, "unit": "Mpc" },
+                    "resolved": false
+                },
+                "spatial_model": {
+                    "kind": "spiral",
+                    "scale_radius": { "value": 3.0, "unit": "arcsec" },
+                    "arms": 2,
+                    "arm_start_radius": 0.5,
+                    "flocculence": 0.35
+                },
+                "geometry": { "width": 121, "height": 121, "pixel_scale_arcsec": 0.2 },
+                "offset_pixels": [-20.0, 20.0],
+                "smooth_light": true
+            }),
+        ),
+        "source_artifact_id",
+    );
+    let scene_id = id(&e.ok("source.compose", json!({ "sources": [disk_id, sub_src, spiral_src] })), "source_artifact_id");
+
+    // 4. Observe artificially in g, r, i -> verify exact halo-immune `sky_sigmas`, `white_balance: none`,
+    //    `disable_white_balance: true`, `white_balance: color`, `crop`, and 16-bit PNG!
+    let mut obs_ids = Vec::new();
+    let mut expected_sigs = Vec::new();
+    for (idx, (bp, sky_sb)) in [("LSST_g", 22.2), ("LSST_r", 21.2), ("LSST_i", 20.4)].iter().enumerate() {
+        let obs = e.ok(
+            "observe.artificial",
+            json!({
+                "source": scene_id,
+                "instrument": { "kind": "physical", "photometric_systems": ["LSST"], "diameter": { "value": 6.4, "unit": "m" }, "read_noise_electrons": 5.0 },
+                "bandpass": bp,
+                "exposure_s": 180.0,
+                "sky_sb_mag_arcsec2": sky_sb,
+                "psf": { "kind": "moffat", "fwhm": { "value": 0.65, "unit": "arcsec" }, "width": 21, "height": 21 },
+                "boundary": "fill",
+                "execution": seed(&format!("000000000000e20{idx}"))
+            }),
+        );
+        let sky = obs["result"]["sky_counts"].as_f64().unwrap();
+        let cal = obs["result"]["calibration"].as_f64().unwrap();
+        expected_sigs.push(cal * (sky + 25.0).sqrt());
+        obs_ids.push(id(&obs, "observation_artifact_id"));
+    }
+
+    let rgb_none = e.ok(
+        "image.rgb",
+        json!({
+            "bands": [
+                { "image": obs_ids[0], "bandpass": "LSST_g" },
+                { "image": obs_ids[1], "bandpass": "LSST_r" },
+                { "image": obs_ids[2], "bandpass": "LSST_i" }
+            ],
+            "preset": "galaxy",
+            "white_balance": { "kind": "none" }
+        }),
+    );
+    assert_eq!(rgb_none["result"]["diagnostics"]["white_balance_applied"], false);
+    assert!(!rgb_none["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "WHITE_BALANCE_SKIPPED"));
+    for (k, &want) in expected_sigs.iter().enumerate() {
+        let got = rgb_none["result"]["diagnostics"]["sky_sigmas"][k].as_f64().unwrap();
+        assert!((got - want).abs() / want < 1e-12, "band {k} sky_sigma got={got} want={want}");
+    }
+
+    let rgb_dis = e.ok(
+        "image.rgb",
+        json!({
+            "bands": [
+                { "image": obs_ids[0], "bandpass": "LSST_g" },
+                { "image": obs_ids[1], "bandpass": "LSST_r" },
+                { "image": obs_ids[2], "bandpass": "LSST_i" }
+            ],
+            "preset": "galaxy",
+            "disable_white_balance": true
+        }),
+    );
+    assert_eq!(rgb_dis["result"]["diagnostics"]["white_balance_applied"], false);
+    assert!(!rgb_dis["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "WHITE_BALANCE_SKIPPED"));
+
+    let rgb_color_crop16 = e.ok(
+        "image.rgb",
+        json!({
+            "bands": [
+                { "image": obs_ids[0], "bandpass": "LSST_g" },
+                { "image": obs_ids[1], "bandpass": "LSST_r" },
+                { "image": obs_ids[2], "bandpass": "LSST_i" }
+            ],
+            "preset": "galaxy",
+            "white_balance": { "kind": "color", "mags": [0.95, 0.35, 0.0] },
+            "crop": { "x0": 30, "y0": 30, "width": 60, "height": 50 },
+            "bit_depth": 16
+        }),
+    );
+    assert_eq!(rgb_color_crop16["result"]["width"], 60);
+    assert_eq!(rgb_color_crop16["result"]["height"], 50);
+    assert_eq!(rgb_color_crop16["result"]["diagnostics"]["bit_depth"], 16);
+    assert_eq!(rgb_color_crop16["result"]["diagnostics"]["white_balance_applied"], true);
+
+    // 5. `artifact.list` reports `total_bytes`.
+    let listed = e.ok("artifact.list", json!({}));
+    assert!(listed["result"]["total_bytes"].as_u64().unwrap() > 0);
+
+    // 6. Verify `source.compose` preserves per-child `star_index` ([0,1,0,1,2], not global [0,1,2,3,4])
+    //    and named `white_balance: {"kind": "color", "mags": {...}}` is order-independent in 3-band mode!
+    let inl_a = id(
+        &e.ok(
+            "source.build",
+            json!({
+                "inline_stars": [
+                    { "x": 10.0, "y": 10.0, "mags": { "LSST_i": 20.0 } },
+                    { "x": 11.0, "y": 11.0, "mags": { "LSST_i": 21.0 } }
+                ],
+                "geometry": { "width": 31, "height": 31 }
+            }),
+        ),
+        "source_artifact_id",
+    );
+    let inl_b = id(
+        &e.ok(
+            "source.build",
+            json!({
+                "inline_stars": [
+                    { "x": 12.0, "y": 12.0, "mags": { "LSST_i": 22.0 } },
+                    { "x": 13.0, "y": 13.0, "mags": { "LSST_i": 23.0 } },
+                    { "x": 14.0, "y": 14.0, "mags": { "LSST_i": 24.0 } }
+                ],
+                "geometry": { "width": 31, "height": 31 }
+            }),
+        ),
+        "source_artifact_id",
+    );
+    let comp_ab = id(&e.ok("source.compose", json!({ "sources": [inl_a, inl_b] })), "source_artifact_id");
+    let q_ab = e.ok("source.query", json!({ "artifact_id": comp_ab, "columns": ["component", "star_index"] }));
+    assert_eq!(q_ab["result"]["rows"], json!([[0, 0], [0, 1], [1, 0], [1, 1], [1, 2]]));
+
+    let rgb_named_3band = e.ok(
+        "image.rgb",
+        json!({
+            "red": obs_ids[2],
+            "green": obs_ids[1],
+            "blue": obs_ids[0],
+            "preset": "galaxy",
+            "white_balance": { "kind": "color", "mags": { "LSST_g": 0.95, "LSST_r": 0.35, "LSST_i": 0.0 } }
+        }),
+    );
+    let eff = &rgb_named_3band["result"]["diagnostics"]["effective_scales"];
+    let b_over_r = eff[2].as_f64().unwrap() / eff[0].as_f64().unwrap();
+    assert!((b_over_r - 10f64.powf(0.4 * 0.95)).abs() < 1e-10, "3-band named color WB b/r={b_over_r}");
+
+    // `system.estimate` emits ESTIMATE_FALLBACK warning when isochrone cannot be resolved.
+    let est_fb = e.ok(
+        "system.estimate",
+        json!({
+            "operation": "population.build",
+            "request": {
+                "isochrone": { "artifact_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000" },
+                "normalization": { "kind": "current_mass", "value": 1e6 }
+            }
+        }),
+    );
+    assert!(est_fb["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "ESTIMATE_FALLBACK"));
+
+    // 7. MIST off-grid interpolation warnings (`EXTRAPOLATED_TAIL` / `EEP_MISALIGNED`) are deduplicated per process.
+    let dir = "MIST_v1.2_vvcrit0.4_LSST";
+    for feh in artpop_core::mist::feh_grid() {
+        let mut txt = synthetic_mist(feh, 0.4, &[10.0], feh * 0.1);
+        if (feh - (-1.0)).abs() < 1e-6 {
+            // Add an extra tail row and shifted EEP at [Fe/H] = -1.0 to trigger both warnings on [-1.25, -1.0].
+            txt = txt.replace("# number of EEPs, cols =     4   13", "# number of EEPs, cols =     5   13");
+            txt = txt.replace("500 1.0000000000000000E1", "505 1.0000000000000000E1");
+            txt = txt.trim_end().to_string();
+            txt.push_str("\n600 1.0000000000000000E1 9.0000000000000000E-1 8.9000000000000000E-1 3.600000 -0.100000 5.000000 4.000000 3.500000 3.000000 2.700000 2.500000 4.0\n\n\n");
+        }
+        e.write(&format!("grid/{dir}/{}", artpop_core::mist::file_name(feh, 0.4, "LSST")), &txt);
+    }
+    e.ok("data.import", json!({ "path": e.path(&format!("grid/{dir}")) }));
+    let first = e.ok("isochrone.mist", json!({ "version": "1.2", "log_age_yr": 10.0, "feh": -1.1, "photometric_systems": ["LSST"] }));
+    assert!(first["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "EXTRAPOLATED_TAIL"));
+    assert!(first["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "EEP_MISALIGNED"));
+    let second = e.ok("isochrone.mist", json!({ "version": "1.2", "log_age_yr": 10.0, "feh": -1.15, "photometric_systems": ["LSST"] }));
+    assert!(!second["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "EXTRAPOLATED_TAIL"), "should deduplicate per bracket in the same Service");
+    assert!(!second["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "EEP_MISALIGNED"), "should deduplicate per bracket in the same Service");
 }

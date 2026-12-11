@@ -42,6 +42,9 @@ fn yes() -> bool {
 pub struct SourceSpec {
     pub spatial_model: SpatialModelSpec,
     pub geometry: Geometry,
+    /// Shift `[dx, dy]` in pixels relative to the frame model center (`((width - 1)/2, (height - 1)/2)`
+    /// for `pixel-centers-v1`, or `(width/2, height/2)` for `artpop-0.1.2`); `+x` points right and `+y`
+    /// points upward in `origin: "lower"` images (increasing row index).
     #[serde(default)]
     pub offset_pixels: [f64; 2],
     #[serde(default = "retain_outside")]
@@ -195,6 +198,12 @@ pub struct SimulateRgbSpec {
     /// Optional bright-star halo taming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tame_halos: Option<artpop_io::preview::HaloTaming>,
+    /// Optional native-pixel crop region `{x0, y0, width, height}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<artpop_io::preview::CropRegion>,
+    /// Output PNG channel bit depth: `8` (default) or `16`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
@@ -668,7 +677,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
 
     let inline_meta_ref = inline_meta.as_ref();
     let fits_planes_ref = req.outputs.fits_planes.as_deref();
-    type BandOutput = (Value, Vec<crate::store::ArtifactRef>, Option<(String, Image)>);
+    type BandOutput = (Value, Vec<crate::store::ArtifactRef>, Option<(String, Image, Option<f64>)>);
     let band_outputs: Result<Vec<BandOutput>> = req
         .observations
         .par_iter()
@@ -938,19 +947,20 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                 entry["exports"] = json!(files);
             }
             let rgb_plane = if want_rgb {
-                let cal_img = match render_kind {
+                let (cal_img, known_sig) = match render_kind {
                     RenderKind::Ideal => {
                         let (w, h, ref data) = *ideal_opt.as_ref().unwrap();
-                        Image { width: w, height: h, data: data.as_ref().clone() }
+                        (Image { width: w, height: h, data: data.as_ref().clone() }, None)
                     }
                     RenderKind::Artificial => {
                         let (w, h, ref rc) = *raw_opt.as_ref().unwrap();
                         let mut data = rc.as_ref().clone();
                         AffineTransform { add1: -sky, add2: 0.0, mul: cal }.apply_slice_in_place(&mut data);
-                        Image { width: w, height: h, data }
+                        let sig = cal.abs() * (sky + rn2).max(0.0).sqrt();
+                        (Image { width: w, height: h, data }, Some(sig))
                     }
                 };
-                Some((obs.bandpass.clone(), cal_img))
+                Some((obs.bandpass.clone(), cal_img, known_sig))
             } else {
                 None
             };
@@ -959,7 +969,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         .collect();
 
     let mut observations = Vec::with_capacity(req.observations.len());
-    let mut rgb_planes: Vec<Option<(String, Image)>> = Vec::with_capacity(req.observations.len());
+    let mut rgb_planes: Vec<Option<(String, Image, Option<f64>)>> = Vec::with_capacity(req.observations.len());
     for (entry, band_arts, rgb_plane) in band_outputs? {
         observations.push(entry);
         artifacts.extend(band_arts);
@@ -1001,7 +1011,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         if let Some(pm) = rgb_spec.psf_match_chroma {
             adv.psf_match_chroma = pm;
         }
-        if rgb_spec.disable_white_balance {
+        if rgb_spec.disable_white_balance || matches!(rgb_spec.white_balance, Some(artpop_io::preview::WhiteBalance::None)) {
             adv.white_balance = None;
         } else if let Some(ref wb) = rgb_spec.white_balance {
             adv.white_balance = Some(wb.clone());
@@ -1021,6 +1031,8 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         if let Some(ref th) = rgb_spec.tame_halos {
             adv.tame_halos = Some(th.clone());
         }
+        adv.crop = rgb_spec.crop;
+        adv.bit_depth = rgb_spec.bit_depth;
         if let Some(ref sc) = rgb_spec.scales
             && sc.len() != indices.len()
         {
@@ -1029,13 +1041,15 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
         let mut band_names = Vec::with_capacity(indices.len());
         let mut band_inputs = Vec::with_capacity(indices.len());
         for (bi, &idx) in indices.iter().enumerate() {
-            let (bp, img) = rgb_planes[idx].as_ref().unwrap();
+            let (bp, img, known_sig) = rgb_planes[idx].as_ref().unwrap();
             band_names.push(bp.clone());
             band_inputs.push(artpop_io::preview::BandInput {
                 image: img,
                 scale: rgb_spec.scales.as_ref().map_or(1.0, |sc| sc[bi]),
                 wavelength_um: artpop_io::preview::filter_wavelength_um(bp),
                 hue_deg: None,
+                known_sky_sigma: *known_sig,
+                label: Some(bp.as_str()),
             });
         }
         let identity_3band = matches!(rgb_spec.preset, RgbPreset::Lupton) && band_inputs.len() == 3 && adv.hue_range.is_none();

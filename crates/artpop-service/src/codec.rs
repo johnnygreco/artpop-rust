@@ -336,6 +336,14 @@ pub enum SmoothProfile {
     Sersic { r_eff_arcsec: f64, n: f64, ellip: f64, theta_rad: f64 },
     Plummer { scale_radius_arcsec: f64 },
     King { core_radius_arcsec: f64, tidal_radius_arcsec: f64, ellip: f64, theta_rad: f64 },
+    Disk {
+        scale_radius_arcsec: f64,
+        scale_height_arcsec: f64,
+        inclination_deg: f64,
+        theta_rad: f64,
+        #[serde(default)]
+        vertical_profile: artpop_core::spatial::VerticalProfile,
+    },
     Constant,
     Spiral { scale_radius_arcsec: f64, total_weight: f64 },
     Grid {
@@ -475,11 +483,11 @@ pub fn load_source(ctx: &Ctx, id: &str, pointer: &str) -> Result<SourceData> {
     load_source_with(ctx, id, pointer, &SourceLoad::all())
 }
 
-/// Load a source reading only the requested columns.
-pub fn load_source_with(ctx: &Ctx, id: &str, pointer: &str, load: &SourceLoad) -> Result<SourceData> {
-    let l = ctx.store().load(id, pointer, &["source"])?;
+/// Load a source reading only the requested columns (shared by `Ctx` and parallel loaders).
+pub fn load_source_from_store(store: &crate::store::Store, id: &str, pointer: &str, load: &SourceLoad, max_grid_pixels: u64) -> Result<SourceData> {
+    let l = store.load(id, pointer, &["source"])?;
     if let Some(rs) = crate::recipe::RecipeSource::try_load(&l)? {
-        return rs.materialize(load, ctx.exec.max_grid_pixels);
+        return rs.materialize(load, max_grid_pixels);
     }
     let bands: Vec<String> = l.meta("bands")?;
     let labels: Option<Labels> = l.meta("labels")?;
@@ -518,6 +526,11 @@ pub fn load_source_with(ctx: &Ctx, id: &str, pointer: &str, load: &SourceLoad) -
         return Err(Error::new(ErrorCode::DataCorrupt, "Source columns have inconsistent lengths."));
     }
     Ok(s)
+}
+
+/// Load a source reading only the requested columns.
+pub fn load_source_with(ctx: &Ctx, id: &str, pointer: &str, load: &SourceLoad) -> Result<SourceData> {
+    load_source_from_store(ctx.store(), id, pointer, load, ctx.exec.max_grid_pixels)
 }
 
 /// Label value as JSON (category name or number).
