@@ -1516,28 +1516,48 @@ pub fn compose(ctx: &Ctx, req: ComposeRequest) -> Result<OpOutput> {
     if metas.iter().any(|m| m.bands.len() != bands.len()) {
         ctx.warn("BANDS_INTERSECTED", format!("Only bands common to every source were kept: {bands:?}."));
     }
-    let keep_star_index = metas.iter().any(|m| m.has_stored_star_index);
-    let load_spec = SourceLoad { bands: Some(bands.clone()), component: true, star_index: keep_star_index, labels: false };
-
-    // 2. Load/materialize every source in parallel (only common bands, no child labels).
+    // 2. Load/materialize every source in parallel (only common bands, no child labels;
+    //    only load `star_index` for children that actually stored a non-identity index).
     let srcs: Vec<SourceData> = req
         .sources
         .par_iter()
         .enumerate()
-        .map(|(i, s)| load_source_from_store(store, &s.artifact_id, &format!("/sources/{i}/artifact_id"), &load_spec, max_grid_pixels))
+        .map(|(i, s)| {
+            let load_spec = SourceLoad {
+                bands: Some(bands.clone()),
+                component: true,
+                star_index: metas[i].has_stored_star_index,
+                labels: false,
+            };
+            load_source_from_store(store, &s.artifact_id, &format!("/sources/{i}/artifact_id"), &load_spec, max_grid_pixels)
+        })
         .collect::<Result<_>>()?;
 
-    // 3. Pre-compute disjoint star offsets & component bases, pre-allocate exact output buffers
-    //    once, and copy star arrays in parallel (zero reallocations).
+    // 3. Validate all column lengths upfront (soundness guard before parallel copy),
+    //    pre-compute disjoint star offsets & component bases, pre-allocate exact output buffers
+    //    once, and copy star arrays in parallel (preserving per-child `star_index` semantics).
+    let band_indices: Vec<Vec<usize>> = srcs
+        .iter()
+        .map(|s| bands.iter().map(|b| s.band_index(b)).collect::<Result<Vec<_>>>())
+        .collect::<Result<_>>()?;
     let mut star_offsets = Vec::with_capacity(srcs.len());
     let mut comp_bases = Vec::with_capacity(srcs.len());
     let mut total_stars = 0usize;
     let mut comp_base = 0u32;
     let mut any_outside = false;
-    for s in &srcs {
+    for (si, s) in srcs.iter().enumerate() {
+        let len = s.len();
+        if s.y.len() != len
+            || s.inside.len() != len
+            || s.component.len() != len
+            || (metas[si].has_stored_star_index && s.star_index.len() != len)
+            || band_indices[si].iter().any(|&bi| s.mags[bi].len() != len)
+        {
+            return Err(Error::new(ErrorCode::DataCorrupt, format!("Source {si} columns have inconsistent lengths.")));
+        }
         star_offsets.push(total_stars);
         comp_bases.push(comp_base);
-        total_stars += s.len();
+        total_stars += len;
         comp_base += s.components.len().max(1) as u32;
         if s.inside.iter().any(|v| !*v) {
             any_outside = true;
@@ -1549,11 +1569,12 @@ pub fn compose(ctx: &Ctx, req: ComposeRequest) -> Result<OpOutput> {
     let mut inside = vec![true; total_stars];
     let mut mags: Vec<Vec<f64>> = (0..bands.len()).map(|_| artpop_core::mem::zeroed_f64(total_stars)).collect();
     let mut component = vec![0u32; total_stars];
-    let mut star_index = if keep_star_index { vec![0u64; total_stars] } else { Vec::new() };
+    let mut star_index = vec![0u64; total_stars];
     let mut label_vals = artpop_core::mem::zeroed_f64(total_stars);
 
     if total_stars > 0 {
-        // SAFETY: each source `si` writes strictly to its disjoint slice `[star_offsets[si]..+len]`.
+        // SAFETY: all column lengths were verified above, and each source `si` writes strictly
+        // to its disjoint slice `[star_offsets[si]..star_offsets[si] + len]`.
         struct SendPtr<T>(*mut T);
         unsafe impl<T> Sync for SendPtr<T> {}
         unsafe impl<T> Send for SendPtr<T> {}
@@ -1568,13 +1589,9 @@ pub fn compose(ctx: &Ctx, req: ComposeRequest) -> Result<OpOutput> {
         let y_ptr = SendPtr(y.as_mut_ptr());
         let ins_ptr = SendPtr(inside.as_mut_ptr());
         let comp_ptr = SendPtr(component.as_mut_ptr());
-        let si_ptr = keep_star_index.then_some(SendPtr(star_index.as_mut_ptr()));
+        let si_ptr = SendPtr(star_index.as_mut_ptr());
         let lab_ptr = SendPtr(label_vals.as_mut_ptr());
         let mag_ptrs: Vec<SendPtr<f64>> = mags.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
-        let band_indices: Vec<Vec<usize>> = srcs
-            .iter()
-            .map(|s| bands.iter().map(|b| s.band_index(b)).collect::<Result<Vec<_>>>())
-            .collect::<Result<_>>()?;
 
         srcs.par_iter().enumerate().for_each(|(si, s)| {
             let len = s.len();
@@ -1593,8 +1610,13 @@ pub fn compose(ctx: &Ctx, req: ComposeRequest) -> Result<OpOutput> {
                 for (d, &c) in cdst.iter_mut().zip(&s.component) {
                     *d = c + cb;
                 }
-                if let Some(ref p) = si_ptr {
-                    std::ptr::copy_nonoverlapping(s.star_index.as_ptr(), p.ptr().add(off), len);
+                let sdst = std::slice::from_raw_parts_mut(si_ptr.ptr().add(off), len);
+                if metas[si].has_stored_star_index {
+                    std::ptr::copy_nonoverlapping(s.star_index.as_ptr(), sdst.as_mut_ptr(), len);
+                } else {
+                    for (r, d) in sdst.iter_mut().enumerate() {
+                        *d = r as u64;
+                    }
                 }
                 let ldst = std::slice::from_raw_parts_mut(lab_ptr.ptr().add(off), len);
                 ldst.fill((si + 1) as f64);

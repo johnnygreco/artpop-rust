@@ -588,6 +588,40 @@ fn gl16_integrate(a: f64, b: f64, f: &impl Fn(f64) -> f64) -> f64 {
 }
 
 #[inline]
+fn gl16_panels(lo: f64, hi: f64, cuts: &[f64], f: &impl Fn(f64) -> f64) -> f64 {
+    let mut pts = [0.0f64; 10];
+    let mut n = 0usize;
+    pts[n] = lo;
+    n += 1;
+    for &c in cuts {
+        if c.is_finite() && c > lo && c < hi && n + 1 < pts.len() {
+            pts[n] = c;
+            n += 1;
+        }
+    }
+    pts[n] = hi;
+    n += 1;
+    for i in 1..n {
+        let key = pts[i];
+        let mut j = i;
+        while j > 0 && pts[j - 1] > key {
+            pts[j] = pts[j - 1];
+            j -= 1;
+        }
+        pts[j] = key;
+    }
+    let mut sum = 0.0;
+    for i in 0..n - 1 {
+        let a = pts[i];
+        let b = pts[i + 1];
+        if b - a > 1e-13 * (1.0 + a.abs() + b.abs()) {
+            sum += gl16_integrate(a, b, f);
+        }
+    }
+    sum
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_disk_local(
     xm: f64,
@@ -613,7 +647,7 @@ fn eval_disk_local(
             amplitude * (scale_radius * inv_hz) * crate::special::x_bessel_k1(xr) * fz
         }
         DiskProjection::InclinedLow { inv_cos, shift, norm } => {
-            let y0 = ym * inv_cos;
+            let y0 = (ym * inv_cos).abs();
             let xm2 = xm * xm;
             let integrand = |u: f64| -> f64 {
                 let fz = eval_vertical_profile(u, vp);
@@ -624,10 +658,15 @@ fn eval_disk_local(
                 fz * (e1 + e2)
             };
             let u_hi = match vp {
-                VerticalProfile::Sech2 => 16.0,
-                VerticalProfile::Exponential => 26.0,
+                VerticalProfile::Sech2 => 18.0,
+                VerticalProfile::Exponential => 30.0,
             };
-            norm * (gl16_integrate(0.0, 5.0, &integrand) + gl16_integrate(5.0, u_hi, &integrand))
+            // Split right at `u_star = |y0| / shift` (exact cusp of `|y0 - u*shift|` on minor axis `xm = 0`)
+            // and bracket its radial width so GL16 achieves full precision everywhere.
+            let u_star = y0 / shift;
+            let w_u = (2.0 * scale_radius / shift).max(0.25);
+            let cuts = [1.5, 5.0, u_star - w_u, u_star, u_star + w_u];
+            norm * gl16_panels(0.0, u_hi, &cuts, &integrand)
         }
         DiskProjection::InclinedHigh { inv_sin, z_slope, norm } => {
             let xr = xm.abs() * inv_hr;
@@ -636,29 +675,18 @@ fn eval_disk_local(
             }
             let xr2 = xr * xr;
             let z_base = ym * inv_hz * inv_sin;
-            let v_max = (28.0 * (28.0 + 2.0 * xr)).sqrt();
+            let v_max = (32.0 * (32.0 + 2.0 * xr)).sqrt();
             let integrand = |v: f64| -> f64 {
                 let rad = fastmath::exp_f64(-(xr2 + v * v).sqrt());
                 let fz = eval_vertical_profile(z_base - v * z_slope, vp);
                 rad * fz
             };
-            let integral = if matches!(vp, VerticalProfile::Exponential) && z_slope > 1e-12 {
-                let v0 = z_base / z_slope;
-                if v0 > -v_max && v0 < v_max {
-                    if v0 < 0.0 {
-                        gl16_integrate(-v_max, v0, &integrand) + gl16_integrate(v0, 0.0, &integrand) + gl16_integrate(0.0, v_max, &integrand)
-                    } else if v0 > 0.0 {
-                        gl16_integrate(-v_max, 0.0, &integrand) + gl16_integrate(0.0, v0, &integrand) + gl16_integrate(v0, v_max, &integrand)
-                    } else {
-                        gl16_integrate(-v_max, 0.0, &integrand) + gl16_integrate(0.0, v_max, &integrand)
-                    }
-                } else {
-                    gl16_integrate(-v_max, 0.0, &integrand) + gl16_integrate(0.0, v_max, &integrand)
-                }
-            } else {
-                gl16_integrate(-v_max, 0.0, &integrand) + gl16_integrate(0.0, v_max, &integrand)
-            };
-            norm * integral
+            // Resolve both the radial peak around `v = 0` and the vertical peak/cusp around `v0 = z_base / z_slope`.
+            let w_r = (2.0 + xr.sqrt()).min(v_max);
+            let v0 = if z_slope > 1e-12 { z_base / z_slope } else { f64::NAN };
+            let w_v = if z_slope > 1e-12 { (3.0 / z_slope).min(v_max) } else { f64::NAN };
+            let cuts = [-w_r, 0.0, w_r, v0 - w_v, v0, v0 + w_v];
+            norm * gl16_panels(-v_max, v_max, &cuts, &integrand)
         }
     }
 }
@@ -749,8 +777,9 @@ fn clip_bbox(x0: f64, y0: f64, half_x: f64, half_y: f64, width: usize, height: u
 
 impl PreparedModel<'_> {
     /// Tight pixel bounding box `(x0, x1, y0, y1)` clipped to `[0, width) × [0, height)`
-    /// outside which this model is zero (exact for compact-support models: King, Spiral, Ring;
-    /// `< 1e-8` total flux tail for Sérsic, Gaussian, Disk; `< 1e-6` tail for Plummer).
+    /// outside which this model is zero or negligible (exact for King, Ring, and Spiral with
+    /// `outer_radius > 0`; `< 1e-8` total flux tail for Sérsic, Gaussian, Disk, and untapered
+    /// Spiral `outer_radius == 0` at `24 * scale_radius`; `< 1e-6` tail for Plummer).
     /// Returns `None` if the support does not intersect the frame.
     pub fn support_bbox(&self, width: usize, height: usize) -> Option<(usize, usize, usize, usize)> {
         match self.kind {
@@ -1863,6 +1892,53 @@ mod tests {
         let mean_abs_x: f64 = pos.x.iter().map(|&x| (x - 150.0).abs()).sum::<f64>() / pos.len() as f64;
         let expected_abs_x = (4.0 / std::f64::consts::PI) * hr;
         assert!((mean_abs_x - expected_abs_x).abs() < 0.15, "got={mean_abs_x} want={expected_abs_x}");
+
+        // Verify inclined quadrature accuracy against adaptive Gauss-Kronrod brute-force
+        // line-of-sight integration on BOTH sides of the InclinedLow / InclinedHigh switch,
+        // right on the minor axis (x = 0) and out in the faint wings!
+        for &(hr_t, hz_t, inc_t, vp) in &[
+            (20.0, 1.0, 86.0, VerticalProfile::Sech2),
+            (20.0, 1.0, 88.0, VerticalProfile::Exponential),
+            (10.0, 1.0, 84.0, VerticalProfile::Sech2),
+            (10.0, 1.0, 86.0, VerticalProfile::Exponential),
+            (15.0, 4.0, 80.0, VerticalProfile::Sech2),
+            (15.0, 4.0, 80.0, VerticalProfile::Exponential),
+        ] {
+            let m = Model::Disk { x0: 0.0, y0: 0.0, amplitude: 1.0, scale_radius: hr_t, scale_height: hz_t, inclination_deg: inc_t, theta: 0.0, vertical_profile: vp };
+            let pm = m.prepare().unwrap();
+            let (sin_i, cos_i) = inc_t.to_radians().sin_cos();
+            let i0 = pm.eval(0.0, 0.0);
+            for &(xm, ym) in &[(0.0, 0.0), (0.0, 2.0), (0.0, 6.0), (2.0, 3.0), (4.0, 5.0), (20.0, 4.0)] {
+                let got = pm.eval(xm, ym);
+                if got < 1e-5 * i0 {
+                    continue;
+                }
+                let s0 = -ym * sin_i / cos_i;
+                let span = (25.0 * hr_t / sin_i).max(25.0 * hz_t / cos_i).min(2000.0);
+                let los = |s: f64| -> f64 {
+                    let y3 = ym * cos_i - s * sin_i;
+                    let z3 = ym * sin_i + s * cos_i;
+                    let r = xm.hypot(y3);
+                    let fz = eval_vertical_profile(z3 / hz_t, vp);
+                    (-r / hr_t).exp() * fz / (2.0 * hz_t)
+                };
+                // Split at s = s0 (Z = 0) and s = ym * cos_i / sin_i (Y = 0) so adaptive GK15 is exact to ~1e-12.
+                let s_y0 = ym * cos_i / sin_i;
+                let mut pts = vec![s0 - span, s0, s0 + span];
+                if s_y0 > s0 - span && s_y0 < s0 + span {
+                    pts.push(s_y0);
+                }
+                pts.sort_by(f64::total_cmp);
+                let mut want = 0.0;
+                for w in pts.windows(2) {
+                    if w[1] - w[0] > 1e-12 {
+                        want += crate::special::integrate_gk15(&los, w[0], w[1], 1e-13 * i0, 1e-11, 25).unwrap();
+                    }
+                }
+                let rel = ((got - want) / want).abs();
+                assert!(rel < 1e-6, "hr={hr_t} hz={hz_t} inc={inc_t} vp={vp:?} ({xm},{ym}): got={got} want={want} rel={rel}");
+            }
+        }
     }
 
     #[test]

@@ -802,7 +802,7 @@ fn print_operation_help(d: &registry::OperationDef) {
         _ => {}
     }
     if !lim_parts.is_empty() {
-        println!("Limits: {} (override via `system.capabilities` / `execution` where supported)\n", lim_parts.join(", "));
+        println!("Limits: {} (default service limits; inspect via `system.capabilities`, tighten via `execution.*`)\n", lim_parts.join(", "));
     }
     println!("Example JSON (`artpop-rust example {}`):", d.id);
     let ex = artpop_service::ops::system::example(d.id);
@@ -970,10 +970,13 @@ fn run_batch_lines<R: BufRead>(g: &Global, svc: &Service, reader: R, continue_on
     worst
 }
 
-/// Parallel worker pool sharing one warm `Service` & in-memory artifact cache;
-/// emits envelopes in strict input order as soon as each sequential index finishes.
-fn run_batch_parallel<R: BufRead>(g: &Global, svc: &Service, reader: R, continue_on_error: bool, jobs: usize) -> i32 {
-    use std::collections::{BTreeMap, VecDeque};
+/// Parallel streaming worker pool sharing one warm `Service` & in-memory artifact cache:
+/// a reader thread feeds a bounded channel line-by-line so interactive `--input -` streams
+/// results in strict input order as soon as each next index finishes (without waiting for EOF).
+/// Note: when `!continue_on_error`, in-flight jobs already started on other workers may finish
+/// before workers exit, while stdout stops at the first failing index.
+fn run_batch_parallel<R: BufRead + Send>(g: &Global, svc: &Service, reader: R, continue_on_error: bool, jobs: usize) -> i32 {
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, mpsc};
 
@@ -985,45 +988,53 @@ fn run_batch_parallel<R: BufRead>(g: &Global, svc: &Service, reader: R, continue
     if workers <= 1 {
         return run_batch_lines(g, svc, reader, continue_on_error);
     }
-
-    let mut tasks: VecDeque<(usize, usize, String)> = VecDeque::new();
-    let mut out = std::io::stdout().lock();
-    for (line_no, line_res) in reader.lines().enumerate() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(e) => {
-                let env = error_envelope("batch", "IO_ERROR", &format!("Cannot read batch input: {e}"), "");
-                emit_batch_line(g, &mut out, &env);
-                return 5;
-            }
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let seq = tasks.len();
-        tasks.push_back((seq, line_no, line));
-    }
-    let total = tasks.len();
-    if total == 0 {
-        return 0;
+    if g.ephemeral {
+        eprintln!("warning: --ephemeral with `batch --jobs {workers}` keeps artifacts in memory only and discards them when `batch` exits; drop `--ephemeral` if later commands (e.g. `source.compose`) will consume the returned artifact IDs.");
     }
 
-    let queue = Mutex::new(tasks);
+    let (work_tx, work_rx) = mpsc::sync_channel::<(usize, usize, String)>(workers.saturating_mul(2).max(2));
+    let work_rx = Mutex::new(work_rx);
+    let (res_tx, res_rx) = mpsc::channel::<Result<(usize, Value), Value>>();
     let abort = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel::<(usize, Value)>();
     let mut worst = 0;
 
     std::thread::scope(|scope| {
-        let n_threads = workers.min(total);
-        for _ in 0..n_threads {
-            let tx = tx.clone();
-            let q = &queue;
+        // Streaming reader thread: dispatches lines immediately without waiting for EOF.
+        let r_err_tx = res_tx.clone();
+        let r_abort = &abort;
+        scope.spawn(move || {
+            let mut seq = 0usize;
+            for (line_no, line_res) in reader.lines().enumerate() {
+                if !continue_on_error && r_abort.load(Ordering::Relaxed) {
+                    break;
+                }
+                let line = match line_res {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = r_err_tx.send(Err(error_envelope("batch", "IO_ERROR", &format!("Cannot read batch input: {e}"), "")));
+                        break;
+                    }
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if work_tx.send((seq, line_no, line)).is_err() {
+                    break;
+                }
+                seq += 1;
+            }
+            drop(work_tx);
+        });
+
+        for _ in 0..workers {
+            let tx = res_tx.clone();
+            let rx = &work_rx;
             let ab = &abort;
             scope.spawn(move || loop {
                 if !continue_on_error && ab.load(Ordering::Relaxed) {
                     break;
                 }
-                let next = q.lock().ok().and_then(|mut g| g.pop_front());
+                let next = rx.lock().ok().and_then(|g| g.recv().ok());
                 let Some((seq, line_no, line)) = next else {
                     break;
                 };
@@ -1034,28 +1045,39 @@ fn run_batch_parallel<R: BufRead>(g: &Global, svc: &Service, reader: R, continue
                 if env["status"] == "error" && !continue_on_error {
                     ab.store(true, Ordering::Relaxed);
                 }
-                if tx.send((seq, env)).is_err() {
+                if tx.send(Ok((seq, env))).is_err() {
                     break;
                 }
             });
         }
-        drop(tx);
+        drop(res_tx);
 
+        let mut out = std::io::stdout().lock();
         let mut pending: BTreeMap<usize, Value> = BTreeMap::new();
         let mut next_emit = 0usize;
         let mut stop_emitting = false;
-        while let Ok((seq, env)) = rx.recv() {
-            pending.insert(seq, env);
-            while !stop_emitting && let Some(e) = pending.remove(&next_emit) {
-                let is_err = e["status"] == "error";
-                emit_batch_line(g, &mut out, &e);
-                if is_err {
-                    worst = 2;
-                    if !continue_on_error {
-                        stop_emitting = true;
+        while let Ok(msg) = res_rx.recv() {
+            match msg {
+                Err(io_env) => {
+                    emit_batch_line(g, &mut out, &io_env);
+                    worst = 5;
+                    stop_emitting = true;
+                    abort.store(true, Ordering::Relaxed);
+                }
+                Ok((seq, env)) => {
+                    pending.insert(seq, env);
+                    while !stop_emitting && let Some(e) = pending.remove(&next_emit) {
+                        let is_err = e["status"] == "error";
+                        emit_batch_line(g, &mut out, &e);
+                        if is_err {
+                            worst = 2;
+                            if !continue_on_error {
+                                stop_emitting = true;
+                            }
+                        }
+                        next_emit += 1;
                     }
                 }
-                next_emit += 1;
             }
         }
         if !stop_emitting {
@@ -1145,11 +1167,11 @@ fn main() {
         Command::Batch { input, continue_on_error, jobs } => {
             let svc = Service::new(config(&g));
             if input == "-" {
-                let stdin = std::io::stdin();
                 if jobs == 1 {
+                    let stdin = std::io::stdin();
                     run_batch_lines(&g, &svc, stdin.lock(), continue_on_error)
                 } else {
-                    run_batch_parallel(&g, &svc, stdin.lock(), continue_on_error, jobs)
+                    run_batch_parallel(&g, &svc, std::io::BufReader::new(std::io::stdin()), continue_on_error, jobs)
                 }
             } else {
                 match std::fs::File::open(&input) {
@@ -1639,6 +1661,34 @@ fn entry_mtime(path: &std::path::Path) -> std::time::SystemTime {
         .unwrap_or(std::time::UNIX_EPOCH)
 }
 
+fn is_artifact_id_str(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn collect_artifact_refs(v: &Value, self_id: &str, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            if s != self_id && is_artifact_id_str(s) {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_artifact_refs(item, self_id, out);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values() {
+                collect_artifact_refs(val, self_id, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn run_clean_cli(g: &Global, dry_run: bool, older_than: Option<&str>, keep_last: Option<usize>, kind_filter: Option<&str>) -> i32 {
     let min_age = match older_than {
         Some(raw) => match parse_duration_arg(raw) {
@@ -1659,9 +1709,11 @@ fn run_clean_cli(g: &Global, dry_run: bool, older_than: Option<&str>, keep_last:
         path: PathBuf,
         is_dir: bool,
         is_staging: bool,
+        artifact_id: Option<String>,
         kind: String,
         bytes: u64,
         mtime: std::time::SystemTime,
+        refs: Vec<String>,
     }
 
     let mut entries: Vec<CleanEntry> = Vec::new();
@@ -1672,17 +1724,40 @@ fn run_clean_cli(g: &Global, dry_run: bool, older_than: Option<&str>, keep_last:
                 let is_dir = p.is_dir();
                 let bytes = if is_dir { dir_size_recursive(&p) } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
                 let is_staging = sub_name == "staging";
-                let kind = if is_staging {
-                    "staging".to_string()
+                let (artifact_id, kind, refs) = if is_staging {
+                    (None, "staging".to_string(), Vec::new())
                 } else {
-                    std::fs::read(p.join("manifest.json"))
+                    let fallback_id = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| format!("sha256:{n}"));
+                    let manifest_val = std::fs::read(p.join("manifest.json"))
                         .ok()
-                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                    let id = manifest_val
+                        .as_ref()
+                        .and_then(|v| v.get("artifact_id").and_then(Value::as_str).map(String::from))
+                        .or(fallback_id);
+                    let kind = manifest_val
+                        .as_ref()
                         .and_then(|v| v.get("kind").and_then(Value::as_str).map(String::from))
-                        .unwrap_or_else(|| "unknown".to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let mut refs = Vec::new();
+                    if let Some(ref mv) = manifest_val {
+                        let self_id = id.as_deref().unwrap_or("");
+                        if let Some(inputs) = mv.get("inputs") {
+                            collect_artifact_refs(inputs, self_id, &mut refs);
+                        }
+                        if let Some(meta) = mv.get("metadata") {
+                            collect_artifact_refs(meta, self_id, &mut refs);
+                        }
+                        refs.sort();
+                        refs.dedup();
+                    }
+                    (id, kind, refs)
                 };
                 let mtime = entry_mtime(&p);
-                entries.push(CleanEntry { path: p, is_dir, is_staging, kind, bytes, mtime });
+                entries.push(CleanEntry { path: p, is_dir, is_staging, artifact_id, kind, bytes, mtime, refs });
             }
         }
     }
@@ -1690,14 +1765,9 @@ fn run_clean_cli(g: &Global, dry_run: bool, older_than: Option<&str>, keep_last:
     // Sort newest-first so `--keep-last N` deterministically protects the N most recent matching object artifacts.
     entries.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.cmp(&b.path)));
 
-    let mut removed_objects = 0usize;
-    let mut reclaimed_bytes = 0u64;
-    let mut kept_entries = 0usize;
-    let mut kept_bytes = 0u64;
     let mut kept_by_limit = 0usize;
-    let mut by_kind: std::collections::BTreeMap<String, (usize, u64)> = std::collections::BTreeMap::new();
-
-    for e in entries {
+    let mut remove_flags: Vec<bool> = Vec::with_capacity(entries.len());
+    for e in &entries {
         let kind_matches = kind_filter.is_none_or(|k| e.kind.eq_ignore_ascii_case(k));
         let protected_by_keep_last = if !e.is_staging && kind_matches {
             if let Some(n) = keep_last
@@ -1715,7 +1785,42 @@ fn run_clean_cli(g: &Global, dry_run: bool, older_than: Option<&str>, keep_last:
             None => true,
             Some(d) => now.duration_since(e.mtime).unwrap_or(std::time::Duration::ZERO) >= d,
         };
-        let remove = kind_matches && !protected_by_keep_last && age_matches;
+        remove_flags.push(kind_matches && !protected_by_keep_last && age_matches);
+    }
+
+    // Protect the transitive closure of artifacts referenced by any kept artifact
+    // (via `inputs` or `metadata`, such as `SmoothProfile::Grid.grid_artifact_id`) so
+    // selective pruning never breaks kept sources or observations.
+    let mut id_to_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for (idx, e) in entries.iter().enumerate() {
+        if let Some(ref id) = e.artifact_id {
+            id_to_idx.insert(id.clone(), idx);
+        }
+        if !remove_flags[idx] && !e.is_staging {
+            queue.push_back(idx);
+        }
+    }
+    let mut protected_referenced = 0usize;
+    while let Some(idx) = queue.pop_front() {
+        for r in &entries[idx].refs {
+            if let Some(&dep_idx) = id_to_idx.get(r)
+                && remove_flags[dep_idx]
+            {
+                remove_flags[dep_idx] = false;
+                protected_referenced += 1;
+                queue.push_back(dep_idx);
+            }
+        }
+    }
+
+    let mut removed_objects = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    let mut kept_entries = 0usize;
+    let mut kept_bytes = 0u64;
+    let mut by_kind: std::collections::BTreeMap<String, (usize, u64)> = std::collections::BTreeMap::new();
+
+    for (e, remove) in entries.into_iter().zip(remove_flags) {
         if remove {
             let slot = by_kind.entry(e.kind).or_insert((0, 0));
             slot.0 += 1;
@@ -1746,17 +1851,19 @@ fn run_clean_cli(g: &Global, dry_run: bool, older_than: Option<&str>, keep_last:
         "reclaimed_bytes": reclaimed_bytes,
         "kept_entries": kept_entries,
         "kept_bytes": kept_bytes,
+        "protected_referenced_entries": protected_referenced,
         "by_kind": by_kind_json,
     });
     let want_text = matches!(g.format, Some(Format::Text)) || (g.format.is_none() && std::io::stdout().is_terminal() && g.get.is_none() && !g.pretty);
     if want_text {
         println!(
-            "{}artpop-rust clean: {} removed ({}), {} kept ({}) in {}",
+            "{}artpop-rust clean: {} removed ({}), {} kept ({}{} ) in {}",
             if dry_run { "[dry-run] " } else { "" },
             removed_objects,
             fmt_bytes(reclaimed_bytes),
             kept_entries,
             fmt_bytes(kept_bytes),
+            if protected_referenced > 0 { format!(", {protected_referenced} protected by references") } else { String::new() },
             cfg.artifact_root.display()
         );
         for (kind, (count, bytes)) in &by_kind {
@@ -1958,7 +2065,7 @@ fn run_rgb_cli(g: &Global, a: RgbCliArgs) -> i32 {
     let band_inputs: Vec<BandInput<'_>> = loaded
         .iter()
         .enumerate()
-        .map(|(i, img)| BandInput { image: img, scale: 1.0, wavelength_um: wavelengths[i], hue_deg: None, known_sky_sigma: known_sigs[i] })
+        .map(|(i, img)| BandInput { image: img, scale: 1.0, wavelength_um: wavelengths[i], hue_deg: None, known_sky_sigma: known_sigs[i], label: Some(labels[i].as_str()) })
         .collect();
     let identity_3band = matches!(preset, RgbPreset::Lupton) && band_inputs.len() == 3 && adv.hue_range.is_none();
     let (png, diag) = match render_multiband_rgb(&band_inputs, identity_3band, q, stretch, 0.0, Origin::Lower, a.max_size.clamp(16, 8192), &adv) {

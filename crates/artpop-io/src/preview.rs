@@ -319,6 +319,19 @@ fn tame_strength_default() -> f64 {
     0.85
 }
 
+/// Target neutral magnitudes for [`WhiteBalance::Color`]: either keyed by bandpass or
+/// channel role name (recommended, order-independent) or positional in input band order.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ColorMags {
+    /// Bandpass or channel-role map (order-independent; recommended): e.g.
+    /// `{"LSST_g": 0.95, "LSST_r": 0.35, "LSST_i": 0.0}` or `{"blue": 0.95, "green": 0.35, "red": 0.0}`.
+    ByName(std::collections::BTreeMap<String, f64>),
+    /// Positional magnitudes in input band order (`[red, green, blue]` in 3-band `{red, green, blue}` mode;
+    /// `bands` array order in N-band `bands` mode).
+    Positional(Vec<f64>),
+}
+
 /// Optional automatic white-balance strategy for `render_rgb_advanced` / `render_multiband_rgb`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -326,9 +339,10 @@ pub enum WhiteBalance {
     /// Explicitly disable white balancing (overrides any preset's default white balance).
     None,
     /// Anchor neutral white at an explicit physical SED: pass target neutral magnitudes (or relative
-    /// color offsets in mag, e.g. `[0.95, 0.35, 0.0]` for `[g, r, i]` so `g - i = 0.95` renders
-    /// neutral white) in input band order. Each band is scaled proportionally to `10^(+0.4 * mag)`.
-    Color { mags: Vec<f64> },
+    /// color offsets in mag). Prefer a bandpass/channel map (`{"LSST_g": 0.95, "LSST_r": 0.35, "LSST_i": 0.0}`
+    /// or `{"blue": 0.95, "green": 0.35, "red": 0.0}`) so band order is never ambiguous; positional arrays
+    /// follow `[red, green, blue]` in 3-band mode or `bands` order in N-band mode.
+    Color { mags: ColorMags },
     /// Balance channels so the unresolved/typical light inside a circular region (native pixel coords) is neutral.
     Region {
         x: f64,
@@ -387,6 +401,8 @@ pub struct BandInput<'a> {
     /// Optional exact native-pixel empty-sky 1σ noise (e.g. `calibration * sqrt(sky_counts + read_noise^2)`
     /// from an artificial observation manifest), immune to extended galaxy halos.
     pub known_sky_sigma: Option<f64>,
+    /// Optional bandpass name (e.g. `"LSST_g"`, `"F062"`) used to resolve named [`ColorMags::ByName`] white balance.
+    pub label: Option<&'a str>,
 }
 
 /// Diagnostics returned by `render_multiband_rgb`.
@@ -1092,9 +1108,9 @@ pub fn render_rgb_advanced(
     adv: &RgbAdvancedOptions,
 ) -> Result<(Vec<u8>, PreviewInfo)> {
     let inputs = [
-        BandInput { image: planes[0], scale: scales[0], wavelength_um: None, hue_deg: None, known_sky_sigma: None },
-        BandInput { image: planes[1], scale: scales[1], wavelength_um: None, hue_deg: None, known_sky_sigma: None },
-        BandInput { image: planes[2], scale: scales[2], wavelength_um: None, hue_deg: None, known_sky_sigma: None },
+        BandInput { image: planes[0], scale: scales[0], wavelength_um: None, hue_deg: None, known_sky_sigma: None, label: None },
+        BandInput { image: planes[1], scale: scales[1], wavelength_um: None, hue_deg: None, known_sky_sigma: None, label: None },
+        BandInput { image: planes[2], scale: scales[2], wavelength_um: None, hue_deg: None, known_sky_sigma: None, label: None },
     ];
     let (png, diag) = render_multiband_rgb(&inputs, true, q, stretch_value, minimum, origin, max_size, adv)?;
     Ok((
@@ -1107,6 +1123,73 @@ pub fn render_rgb_advanced(
             vmax: if diag.white_balance_applied { f64::NAN } else { 0.0 },
         },
     ))
+}
+
+/// Resolve [`ColorMags`] into one finite magnitude per input band in `bands_in` order.
+fn resolve_color_mags(mags: &ColorMags, bands_in: &[BandInput<'_>], identity_3band: bool) -> Result<Vec<f64>> {
+    let nb = bands_in.len();
+    match mags {
+        ColorMags::Positional(v) => {
+            if v.len() != nb {
+                return Err(Error::invalid(
+                    "/white_balance/mags",
+                    format!("Color white_balance mags length ({}) must match band count ({nb}).", v.len()),
+                ));
+            }
+            if v.iter().any(|m| !m.is_finite()) {
+                return Err(Error::invalid("/white_balance/mags", "Color white_balance mags must be finite."));
+            }
+            Ok(v.clone())
+        }
+        ColorMags::ByName(map) => {
+            if map.len() != nb {
+                return Err(Error::invalid(
+                    "/white_balance/mags",
+                    format!("Color white_balance map has {} entries; expected {nb} (one per input band).", map.len()),
+                ));
+            }
+            for (k, &v) in map {
+                if !v.is_finite() {
+                    return Err(Error::invalid(&format!("/white_balance/mags/{k}"), "Color white_balance mags must be finite."));
+                }
+            }
+            let roles = ["red", "green", "blue"];
+            let mut out = Vec::with_capacity(nb);
+            let mut used_keys: Vec<String> = Vec::with_capacity(nb);
+            for (k, b) in bands_in.iter().enumerate() {
+                let role_match = if identity_3band && nb == 3 {
+                    map.iter().find(|(mk, _)| mk.eq_ignore_ascii_case(roles[k]))
+                } else {
+                    None
+                };
+                let label_match = b.label.and_then(|lbl| {
+                    map.get_key_value(lbl)
+                        .or_else(|| map.iter().find(|(mk, _)| artpop_core::filters::bands_match(mk, lbl)))
+                });
+                let Some((mk, &val)) = label_match.or(role_match) else {
+                    let expected: Vec<String> = bands_in
+                        .iter()
+                        .enumerate()
+                        .map(|(i, bi)| {
+                            bi.label
+                                .map(String::from)
+                                .unwrap_or_else(|| if identity_3band && nb == 3 { roles[i].to_string() } else { format!("band_{i}") })
+                        })
+                        .collect();
+                    return Err(Error::invalid(
+                        "/white_balance/mags",
+                        format!("Color white_balance map is missing an entry for band {k}; expected keys matching {expected:?}."),
+                    ));
+                };
+                if used_keys.iter().any(|u| u == mk) {
+                    return Err(Error::invalid("/white_balance/mags", format!("Key '{mk}' matched multiple input bands ambiguously.")));
+                }
+                used_keys.push(mk.clone());
+                out.push(val);
+            }
+            Ok(out)
+        }
+    }
 }
 
 /// Presentation-grade multi-band (or 3-band) RGB composite implementing Rector et al. (2007, 2017),
@@ -1225,17 +1308,10 @@ pub fn render_multiband_rgb(
     {
         return Err(Error::invalid("/crop", format!("Crop [{}, {}..{}, {}] must be nonempty and lie inside {}x{}.", c.x0, c.y0, c.x0.saturating_add(c.width), c.y0.saturating_add(c.height), w, h)));
     }
-    if let Some(ref wb) = adv.white_balance {
+    let resolved_color_mags: Option<Vec<f64>> = if let Some(ref wb) = adv.white_balance {
         match *wb {
-            WhiteBalance::None => {}
-            WhiteBalance::Color { ref mags } => {
-                if mags.len() != bands_in.len() {
-                    return Err(Error::invalid("/white_balance/mags", format!("Color white_balance mags length ({}) must match band count ({}).", mags.len(), bands_in.len())));
-                }
-                if mags.iter().any(|m| !m.is_finite()) {
-                    return Err(Error::invalid("/white_balance/mags", "Color white_balance mags must be finite."));
-                }
-            }
+            WhiteBalance::None => None,
+            WhiteBalance::Color { ref mags } => Some(resolve_color_mags(mags, bands_in, identity_3band)?),
             WhiteBalance::Region { x, y, radius, median_size } => {
                 if !(radius > 0.0) || !x.is_finite() || !y.is_finite() || !radius.is_finite() {
                     return Err(Error::invalid("/white_balance", "Region white_balance requires finite x, y and positive radius."));
@@ -1245,6 +1321,7 @@ pub fn render_multiband_rgb(
                 {
                     return Err(Error::invalid("/white_balance/median_size", "median_size must be an odd integer in 1..=101."));
                 }
+                None
             }
             WhiteBalance::Stars { percentile_low, percentile_high } => {
                 if !(percentile_low.is_finite()
@@ -1255,14 +1332,18 @@ pub fn render_multiband_rgb(
                 {
                     return Err(Error::invalid("/white_balance", "Stars white_balance requires 0 <= percentile_low < percentile_high <= 100."));
                 }
+                None
             }
             WhiteBalance::Percentile { q: pq } => {
                 if !(pq.is_finite() && 0.0 < pq && pq <= 100.0) {
                     return Err(Error::invalid("/white_balance/q", "Percentile white_balance q must be in (0, 100]."));
                 }
+                None
             }
         }
-    }
+    } else {
+        None
+    };
 
     let cols = compute_chromatic_weights(bands_in, adv.hue_range, identity_3band)?;
     let nb = bands_in.len();
@@ -1348,9 +1429,10 @@ pub fn render_multiband_rgb(
             let mut meds = [0.0f64; 3];
             match *wb {
                 WhiteBalance::None => unreachable!(),
-                WhiteBalance::Color { ref mags } => {
+                WhiteBalance::Color { .. } => {
+                    let ms = resolved_color_mags.as_ref().unwrap();
                     for ch in 0..3 {
-                        meds[ch] = 10f64.powf(-0.4 * mags[ch]);
+                        meds[ch] = 10f64.powf(-0.4 * ms[ch]);
                     }
                 }
                 WhiteBalance::Region { x, y, radius, .. } => {
@@ -1598,8 +1680,8 @@ pub fn render_multiband_rgb(
     {
         let ratios: Option<Vec<f64>> = match *wb {
             WhiteBalance::None => unreachable!(),
-            WhiteBalance::Color { ref mags } => {
-                let rats: Vec<f64> = mags.iter().map(|&m| 10f64.powf(-0.4 * m)).collect();
+            WhiteBalance::Color { .. } => {
+                let rats: Vec<f64> = resolved_color_mags.as_ref().unwrap().iter().map(|&m| 10f64.powf(-0.4 * m)).collect();
                 if rats.iter().all(|&r| r > 0.0 && r.is_finite()) { Some(rats) } else { None }
             }
             WhiteBalance::Region { x, y, radius, median_size } => {
@@ -2362,7 +2444,7 @@ mod tests {
         let filters = ["F062", "F087", "F106", "F129", "F158", "F184"];
         let bands: Vec<BandInput<'_>> = filters
             .iter()
-            .map(|f| BandInput { image: &dummy, scale: 1.0, wavelength_um: filter_wavelength_um(f), hue_deg: None, known_sky_sigma: None })
+            .map(|f| BandInput { image: &dummy, scale: 1.0, wavelength_um: filter_wavelength_um(f), hue_deg: None, known_sky_sigma: None, label: Some(f) })
             .collect();
         let wts = compute_chromatic_weights(&bands, Some([240.0, 15.0]), false).unwrap();
         assert_eq!(wts.len(), 6);
@@ -2430,10 +2512,10 @@ mod tests {
         let b2 = mk_band(20.0, 1.6, 1.8, 1.5);
         let b3 = mk_band(25.0, 2.0, 2.0, 2.2);
         let bands = [
-            BandInput { image: &b0, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &b1, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &b2, scale: 1.0, wavelength_um: filter_wavelength_um("F158"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &b3, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b0, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None, label: Some("F062") },
+            BandInput { image: &b1, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None, label: Some("F106") },
+            BandInput { image: &b2, scale: 1.0, wavelength_um: filter_wavelength_um("F158"), hue_deg: None, known_sky_sigma: None, label: Some("F158") },
+            BandInput { image: &b3, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None, known_sky_sigma: None, label: Some("F184") },
         ];
         let adv = RgbAdvancedOptions {
             hue_range: Some([240.0, 15.0]),
@@ -2473,9 +2555,9 @@ mod tests {
 
         // Also test median-filtered Region white balance + artistic scale tint preservation.
         let tinted_bands = [
-            BandInput { image: &b0, scale: 0.90, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &b1, scale: 1.00, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &b2, scale: 1.10, wavelength_um: filter_wavelength_um("F158"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b0, scale: 0.90, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None, label: Some("F062") },
+            BandInput { image: &b1, scale: 1.00, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None, label: Some("F106") },
+            BandInput { image: &b2, scale: 1.10, wavelength_um: filter_wavelength_um("F158"), hue_deg: None, known_sky_sigma: None, label: Some("F158") },
         ];
         let adv_reg = RgbAdvancedOptions {
             auto_sky: true,
@@ -2511,14 +2593,14 @@ mod tests {
             ..Default::default()
         };
         let bands_lo = [
-            BandInput { image: &b0_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &b1_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &b2_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b0_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None, label: Some("F062") },
+            BandInput { image: &b1_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None, label: Some("F106") },
+            BandInput { image: &b2_lo, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None, known_sky_sigma: None, label: Some("F184") },
         ];
         let bands_hi = [
-            BandInput { image: &b0_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &b1_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &b2_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &b0_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F062"), hue_deg: None, known_sky_sigma: None, label: Some("F062") },
+            BandInput { image: &b1_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F106"), hue_deg: None, known_sky_sigma: None, label: Some("F106") },
+            BandInput { image: &b2_hi, scale: 1.0, wavelength_um: filter_wavelength_um("F184"), hue_deg: None, known_sky_sigma: None, label: Some("F184") },
         ];
         let (png_lo, d_lo) = render_multiband_rgb(&bands_lo, false, 10.0, 5.0, 0.0, Origin::Lower, 256, &adv_auto).unwrap();
         let (png_hi, d_hi) = render_multiband_rgb(&bands_hi, false, 10.0, 5.0, 0.0, Origin::Lower, 256, &adv_auto).unwrap();
@@ -2559,9 +2641,9 @@ mod tests {
             }
         }
         let sparse_bands = [
-            BandInput { image: &s_b, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_g"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &s_g, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_r"), hue_deg: None, known_sky_sigma: None },
-            BandInput { image: &s_r, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_i"), hue_deg: None, known_sky_sigma: None },
+            BandInput { image: &s_b, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_g"), hue_deg: None, known_sky_sigma: None, label: Some("LSST_g") },
+            BandInput { image: &s_g, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_r"), hue_deg: None, known_sky_sigma: None, label: Some("LSST_r") },
+            BandInput { image: &s_r, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_i"), hue_deg: None, known_sky_sigma: None, label: Some("LSST_i") },
         ];
         let adv_sparse = RgbAdvancedOptions {
             auto_sky: true,
@@ -2630,9 +2712,9 @@ mod tests {
 
         // Exact known_sky_sigma scales cleanly with block_factor = 2.
         let bands = [
-            BandInput { image: &b, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_g"), hue_deg: None, known_sky_sigma: Some(true_sigma) },
-            BandInput { image: &g, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_r"), hue_deg: None, known_sky_sigma: Some(true_sigma) },
-            BandInput { image: &r, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_i"), hue_deg: None, known_sky_sigma: Some(true_sigma) },
+            BandInput { image: &b, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_g"), hue_deg: None, known_sky_sigma: Some(true_sigma), label: Some("LSST_g") },
+            BandInput { image: &g, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_r"), hue_deg: None, known_sky_sigma: Some(true_sigma), label: Some("LSST_r") },
+            BandInput { image: &r, scale: 1.0, wavelength_um: filter_wavelength_um("LSST_i"), hue_deg: None, known_sky_sigma: Some(true_sigma), label: Some("LSST_i") },
         ];
         let adv_none = RgbAdvancedOptions {
             white_balance: Some(WhiteBalance::None),
@@ -2646,9 +2728,10 @@ mod tests {
         assert_eq!(d_none.effective_scales, vec![1.0, 1.0, 1.0]);
         assert!((d_none.sky_sigmas[0] - true_sigma / 2.0).abs() < 1e-12);
 
-        // Physical Color white balance: mags [0.95, 0.35, 0.0] scales g/i by 10^(0.4 * 0.95).
+        // Physical Color white balance: both positional [0.95, 0.35, 0.0] and order-independent ByName map
+        // scale g/i by 10^(0.4 * 0.95) regardless of whether bands are [g, r, i] or 3-band [red=i, green=r, blue=g]!
         let adv_color = RgbAdvancedOptions {
-            white_balance: Some(WhiteBalance::Color { mags: vec![0.95, 0.35, 0.0] }),
+            white_balance: Some(WhiteBalance::Color { mags: ColorMags::Positional(vec![0.95, 0.35, 0.0]) }),
             auto_sky: false,
             auto_stretch: false,
             ..Default::default()
@@ -2658,6 +2741,24 @@ mod tests {
         let ratio_gi = d_col.effective_scales[0] / d_col.effective_scales[2];
         let expected_gi = 10f64.powf(0.4 * 0.95);
         assert!((ratio_gi - expected_gi).abs() < 1e-12, "ratio_gi={ratio_gi} expected={expected_gi}");
+
+        let by_name = std::collections::BTreeMap::from([
+            ("LSST_g".to_string(), 0.95),
+            ("LSST_r".to_string(), 0.35),
+            ("LSST_i".to_string(), 0.0),
+        ]);
+        let bands_rgb_order = [bands[2], bands[1], bands[0]]; // [red=i, green=r, blue=g]
+        let adv_named = RgbAdvancedOptions {
+            white_balance: Some(WhiteBalance::Color { mags: ColorMags::ByName(by_name) }),
+            auto_sky: false,
+            auto_stretch: false,
+            ..Default::default()
+        };
+        let (_, d_named) = render_multiband_rgb(&bands_rgb_order, true, 8.0, 2.0, 0.0, Origin::Lower, 160, &adv_named).unwrap();
+        assert!(d_named.white_balance_applied);
+        // In [red=i, green=r, blue=g] order, blue (index 2) / red (index 0) must equal 10^(0.4 * 0.95)!
+        let ratio_b_r = d_named.effective_scales[2] / d_named.effective_scales[0];
+        assert!((ratio_b_r - expected_gi).abs() < 1e-12, "ratio_b_r={ratio_b_r} expected={expected_gi}");
 
         // Crop + 16-bit PNG output.
         let adv_crop16 = RgbAdvancedOptions {

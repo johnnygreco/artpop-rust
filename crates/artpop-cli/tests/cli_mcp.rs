@@ -743,4 +743,135 @@ fn cli_issue7_parallel_batch_selective_clean_help_limits_and_skill_links() {
         .output()
         .unwrap();
     assert_eq!(bad_dur.status.code(), Some(2));
+
+    // 5. Interactive streaming `batch --jobs 4 --input -`: line 1 responds BEFORE stdin closes!
+    {
+        use std::io::{BufRead, BufReader};
+        let mut child = Command::new(BIN)
+            .args(["--artifact-dir", art.to_str().unwrap(), "batch", "--jobs", "4", "--input", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        writeln!(stdin, "{}", json!({"operation": "imf.integrate", "request": {"m_min": 0.1, "m_max": 1.0}})).unwrap();
+        stdin.flush().unwrap();
+        let mut line1 = String::new();
+        reader.read_line(&mut line1).unwrap();
+        let env1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(env1["status"], "completed");
+        writeln!(stdin, "{}", json!({"operation": "imf.integrate", "request": {"m_min": 0.1, "m_max": 2.0}})).unwrap();
+        stdin.flush().unwrap();
+        let mut line2 = String::new();
+        reader.read_line(&mut line2).unwrap();
+        let env2: Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(env2["status"], "completed");
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+
+    // 6. Reference-aware `clean --older-than 7d`: an old `spatial_grid` referenced by a newer grid-backed
+    //    source MUST be protected so `image.smooth` on the newer source continues to succeed!
+    let art_ref = d.0.join("art-ref");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/lsst_feh_m1.00_10gyr_iso.csv");
+    let iso_out = Command::new(BIN)
+        .args([
+            "--artifact-dir",
+            art_ref.to_str().unwrap(),
+            "isochrone",
+            "import",
+            "--set",
+            "format=csv",
+            "--set",
+            &format!("path={}", serde_json::to_string(fixture.to_str().unwrap()).unwrap()),
+            "--set",
+            r#"magnitude_columns={"LSST_i":"LSST_i"}"#,
+            "--set",
+            "magnitude_system=AB",
+            "--get",
+            "/result/isochrone_artifact_id",
+        ])
+        .output()
+        .unwrap();
+    assert!(iso_out.status.success());
+    let iso_id = String::from_utf8(iso_out.stdout).unwrap().trim().to_string();
+
+    let grid_out = Command::new(BIN)
+        .args([
+            "--artifact-dir",
+            art_ref.to_str().unwrap(),
+            "spatial",
+            "grid-build",
+            "--set",
+            "width=3",
+            "--set",
+            "height=3",
+            "--set",
+            "weights_yx=[[0,1,0],[1,4,1],[0,1,0]]",
+            "--get",
+            "/result/spatial_grid_artifact_id",
+        ])
+        .output()
+        .unwrap();
+    assert!(grid_out.status.success());
+    let grid_id = String::from_utf8(grid_out.stdout).unwrap().trim().to_string();
+
+    // Build a grid-backed smooth source today, then backdate ONLY the grid's manifest by 10 days.
+    let src_req = json!({
+        "schema_version": "1",
+        "population": {
+            "isochrone": { "artifact_id": iso_id },
+            "normalization": { "kind": "total_mag", "band": "LSST_i", "value": 18.0 },
+            "distance": { "value": 10.0, "unit": "Mpc" },
+            "resolved": false
+        },
+        "spatial_model": { "kind": "grid", "grid": { "artifact_id": grid_id } },
+        "geometry": { "width": 21, "height": 21, "pixel_scale_arcsec": 0.2 },
+        "smooth_light": true
+    });
+    let mut src_child = Command::new(BIN)
+        .args(["--artifact-dir", art_ref.to_str().unwrap(), "source", "build", "--input", "-", "--get", "/result/source_artifact_id"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    src_child.stdin.take().unwrap().write_all(src_req.to_string().as_bytes()).unwrap();
+    let src_out = src_child.wait_with_output().unwrap();
+    assert!(src_out.status.success(), "{}", String::from_utf8_lossy(&src_out.stderr));
+    let src_id = String::from_utf8(src_out.stdout).unwrap().trim().to_string();
+
+    // Backdate the grid's manifest.json by 10 days!
+    let grid_hex = grid_id.trim_start_matches("sha256:");
+    let grid_manifest = art_ref.join("objects").join(grid_hex).join("manifest.json");
+    let ten_days_ago = std::time::SystemTime::now() - Duration::from_secs(10 * 86_400);
+    std::fs::File::options().write(true).open(&grid_manifest).unwrap().set_modified(ten_days_ago).unwrap();
+
+    // `clean --older-than 7d` must protect the referenced grid!
+    let clean_ref = Command::new(BIN)
+        .args(["--artifact-dir", art_ref.to_str().unwrap(), "clean", "--older-than", "7d"])
+        .output()
+        .unwrap();
+    assert!(clean_ref.status.success());
+    let clean_ref_val: Value = serde_json::from_slice(&clean_ref.stdout).unwrap();
+    assert_eq!(clean_ref_val["removed_entries"], 0, "referenced grid must not be deleted: {clean_ref_val}");
+    assert!(clean_ref_val["protected_referenced_entries"].as_u64().unwrap() >= 1, "{clean_ref_val}");
+
+    // `image.smooth` on today's source still succeeds!
+    let sm_out = Command::new(BIN)
+        .args([
+            "--artifact-dir",
+            art_ref.to_str().unwrap(),
+            "image",
+            "smooth",
+            "--set",
+            &format!("source={}", serde_json::to_string(&src_id).unwrap()),
+            "--set",
+            "bandpass=LSST_i",
+        ])
+        .output()
+        .unwrap();
+    assert!(sm_out.status.success(), "image.smooth failed after clean: {}", String::from_utf8_lossy(&sm_out.stderr));
 }

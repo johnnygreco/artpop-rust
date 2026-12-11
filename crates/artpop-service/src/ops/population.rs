@@ -113,7 +113,7 @@ pub struct SamplingOptions {
     pub stopping: StoppingPolicy,
     /// `artpop_012` (default, draws all stars with `initial_mass >= mass_limit`) or
     /// `bright_intervals` (draws strictly from initial-mass intervals brighter than `mag_limit`,
-    /// avoiding ~90%+ wasted draws on faint post-AGB/WD tracks for massive galaxies).
+    /// avoiding ~90%+ wasted draws on faint evolved tracks such as HB/RC, lower AGB, and post-AGB/WD).
     pub mode: pop::SamplingMode,
 }
 
@@ -1031,10 +1031,12 @@ pub struct SampleFractionRequest {
     pub add_remnants: bool,
     #[serde(default)]
     pub remnant_model: RemnantModel,
+    /// Accepted for full `population.build` request compatibility (not used in analytical estimates).
     #[serde(default = "tol")]
     pub mass_tolerance: f64,
     #[serde(default)]
     pub sampling: SamplingOptions,
+    /// Accepted for full `population.build` request compatibility (not used in analytical estimates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }

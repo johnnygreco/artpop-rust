@@ -1049,6 +1049,7 @@ pub fn run(ctx: &Ctx, mut req: RunRequest) -> Result<OpOutput> {
                 wavelength_um: artpop_io::preview::filter_wavelength_um(bp),
                 hue_deg: None,
                 known_sky_sigma: *known_sig,
+                label: Some(bp.as_str()),
             });
         }
         let identity_3band = matches!(rgb_spec.preset, RgbPreset::Lupton) && band_inputs.len() == 3 && adv.hue_range.is_none();

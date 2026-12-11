@@ -870,7 +870,7 @@ pub struct RgbRequest {
     /// PSF-match narrower bands to the broadest band for chroma ONLY (luminance keeps full sharpness).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psf_match_chroma: Option<bool>,
-    /// Optional white-balance strategy (`none`, `color` with per-band neutral `mags`, `region` with optional `median_size`, `stars`, or `percentile`).
+    /// Optional white-balance strategy (`none`, `color` with per-band neutral `mags` map or array, `region` with optional `median_size`, `stars`, or `percentile`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub white_balance: Option<artpop_io::preview::WhiteBalance>,
     /// Set `true` to disable white balancing from a preset (equivalent to `white_balance: {"kind": "none"}`).
@@ -1055,7 +1055,7 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
         return Err(Error::invalid("/q", "q and stretch must be positive."));
     }
     let has_rgb = req.red.is_some() || req.green.is_some() || req.blue.is_some();
-    let (loaded, scales, wavelengths, hues, known_sigs, identity_3band, inputs, channels_meta) = match (&req.bands, has_rgb) {
+    let (loaded, scales, wavelengths, hues, known_sigs, band_labels, identity_3band, inputs, channels_meta) = match (&req.bands, has_rgb) {
         (Some(_), true) => {
             return Err(Error::invalid("/bands", "Provide either `red`/`green`/`blue` OR `bands`, not both."));
         }
@@ -1079,9 +1079,14 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
                 infer_known_sky_sigma(&g, g_ref.plane.as_deref()),
                 infer_known_sky_sigma(&b, b_ref.plane.as_deref()),
             ];
+            let bls = vec![
+                r.meta.get("bandpass").and_then(Value::as_str).map(String::from),
+                g.meta.get("bandpass").and_then(Value::as_str).map(String::from),
+                b.meta.get("bandpass").and_then(Value::as_str).map(String::from),
+            ];
             let inputs = vec![r_ref.artifact_id.clone(), g_ref.artifact_id.clone(), b_ref.artifact_id.clone()];
             let cmeta = json!([r_ref, g_ref, b_ref]);
-            (vec![r, g, b], req.scales.to_vec(), wls, vec![None; 3], ks, true, inputs, cmeta)
+            (vec![r, g, b], req.scales.to_vec(), wls, vec![None; 3], ks, bls, true, inputs, cmeta)
         }
         (Some(bands), false) => {
             if bands.len() < 2 {
@@ -1095,11 +1100,13 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
             let mut wls = Vec::with_capacity(bands.len());
             let mut hues = Vec::with_capacity(bands.len());
             let mut ks = Vec::with_capacity(bands.len());
+            let mut bls = Vec::with_capacity(bands.len());
             let mut inputs = Vec::with_capacity(bands.len());
             for (i, b) in bands.iter().enumerate() {
                 let im = load_image_ref(ctx, &b.image, &format!("/bands/{i}/image"))?;
                 wls.push(infer_wavelength_um(b.wavelength_um, b.bandpass.as_deref(), &im.meta));
                 ks.push(infer_known_sky_sigma(&im, b.image.plane.as_deref()));
+                bls.push(b.bandpass.clone().or_else(|| im.meta.get("bandpass").and_then(Value::as_str).map(String::from)));
                 let mult = if bands.len() == 3 { req.scales[i] } else { 1.0 };
                 scales.push(b.scale * mult);
                 hues.push(b.hue_deg);
@@ -1107,7 +1114,7 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
                 loaded.push(im);
             }
             let cmeta = serde_json::to_value(bands).unwrap_or(Value::Null);
-            (loaded, scales, wls, hues, ks, false, inputs, cmeta)
+            (loaded, scales, wls, hues, ks, bls, false, inputs, cmeta)
         }
     };
 
@@ -1149,6 +1156,7 @@ fn render_rgb_request(ctx: &Ctx, req: &RgbRequest, max_size: usize) -> Result<Re
             wavelength_um: wavelengths[i],
             hue_deg: hues[i],
             known_sky_sigma: known_sigs[i],
+            label: band_labels[i].as_deref(),
         })
         .collect();
     let (png, diag) = artpop_io::preview::render_multiband_rgb(&band_inputs, identity_3band, q, stretch, req.minimum, req.origin, max_size, &adv)?;

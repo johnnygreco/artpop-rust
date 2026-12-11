@@ -276,6 +276,9 @@ pub fn bright_mass_intervals(iso: &Isochrone, limit: &MagLimit, distance_pc: f64
             }
         }
     }
+    // Filter out degenerate sub-epsilon slivers (e.g. when `mag_limit` lands within
+    // floating-point rounding of an isochrone node) so IMF tabulation cannot divide by zero.
+    intervals.retain(|&(a, b_hi)| b_hi - a > 1e-12 * a.abs().max(1.0));
     Ok(intervals)
 }
 
@@ -621,7 +624,7 @@ fn mass_limit_resource_error(
     let mut suggestions: Vec<String> = Vec::new();
     if spec.mode == SamplingMode::ArtPop012 && wasted_faint_fraction > 0.15 {
         suggestions.push(format!(
-            "Set sampling.mode = \"bright_intervals\" to skip ~{:.0}% faint post-AGB/WD draws (~{bright_draws} draws instead of ~{expected_total_draws}).",
+            "Set sampling.mode = \"bright_intervals\" to skip ~{:.0}% faint evolved draws (HB/RC, lower AGB, post-AGB/WD; ~{bright_draws} draws instead of ~{expected_total_draws}).",
             wasted_faint_fraction * 100.0
         ));
     }

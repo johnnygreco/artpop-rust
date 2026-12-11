@@ -1099,7 +1099,67 @@ fn issue7_disk_model_subframe_grid_spiral_rgb_and_warning_dedup() {
     let listed = e.ok("artifact.list", json!({}));
     assert!(listed["result"]["total_bytes"].as_u64().unwrap() > 0);
 
-    // 6. MIST off-grid interpolation warnings (`EXTRAPOLATED_TAIL` / `EEP_MISALIGNED`) are deduplicated per process.
+    // 6. Verify `source.compose` preserves per-child `star_index` ([0,1,0,1,2], not global [0,1,2,3,4])
+    //    and named `white_balance: {"kind": "color", "mags": {...}}` is order-independent in 3-band mode!
+    let inl_a = id(
+        &e.ok(
+            "source.build",
+            json!({
+                "inline_stars": [
+                    { "x": 10.0, "y": 10.0, "mags": { "LSST_i": 20.0 } },
+                    { "x": 11.0, "y": 11.0, "mags": { "LSST_i": 21.0 } }
+                ],
+                "geometry": { "width": 31, "height": 31 }
+            }),
+        ),
+        "source_artifact_id",
+    );
+    let inl_b = id(
+        &e.ok(
+            "source.build",
+            json!({
+                "inline_stars": [
+                    { "x": 12.0, "y": 12.0, "mags": { "LSST_i": 22.0 } },
+                    { "x": 13.0, "y": 13.0, "mags": { "LSST_i": 23.0 } },
+                    { "x": 14.0, "y": 14.0, "mags": { "LSST_i": 24.0 } }
+                ],
+                "geometry": { "width": 31, "height": 31 }
+            }),
+        ),
+        "source_artifact_id",
+    );
+    let comp_ab = id(&e.ok("source.compose", json!({ "sources": [inl_a, inl_b] })), "source_artifact_id");
+    let q_ab = e.ok("source.query", json!({ "artifact_id": comp_ab, "columns": ["component", "star_index"] }));
+    assert_eq!(q_ab["result"]["rows"], json!([[0, 0], [0, 1], [1, 0], [1, 1], [1, 2]]));
+
+    let rgb_named_3band = e.ok(
+        "image.rgb",
+        json!({
+            "red": obs_ids[2],
+            "green": obs_ids[1],
+            "blue": obs_ids[0],
+            "preset": "galaxy",
+            "white_balance": { "kind": "color", "mags": { "LSST_g": 0.95, "LSST_r": 0.35, "LSST_i": 0.0 } }
+        }),
+    );
+    let eff = &rgb_named_3band["result"]["diagnostics"]["effective_scales"];
+    let b_over_r = eff[2].as_f64().unwrap() / eff[0].as_f64().unwrap();
+    assert!((b_over_r - 10f64.powf(0.4 * 0.95)).abs() < 1e-10, "3-band named color WB b/r={b_over_r}");
+
+    // `system.estimate` emits ESTIMATE_FALLBACK warning when isochrone cannot be resolved.
+    let est_fb = e.ok(
+        "system.estimate",
+        json!({
+            "operation": "population.build",
+            "request": {
+                "isochrone": { "artifact_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000" },
+                "normalization": { "kind": "current_mass", "value": 1e6 }
+            }
+        }),
+    );
+    assert!(est_fb["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "ESTIMATE_FALLBACK"));
+
+    // 7. MIST off-grid interpolation warnings (`EXTRAPOLATED_TAIL` / `EEP_MISALIGNED`) are deduplicated per process.
     let dir = "MIST_v1.2_vvcrit0.4_LSST";
     for feh in artpop_core::mist::feh_grid() {
         let mut txt = synthetic_mist(feh, 0.4, &[10.0], feh * 0.1);
