@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "artpop-cli"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "artpop-core",
  "artpop-io",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "artpop-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "libc",
  "libm",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "artpop-io"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "artpop-core",
  "fitsio",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "artpop-mcp"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "artpop-core",
  "artpop-service",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "artpop-service"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "artpop-core",
  "artpop-io",
