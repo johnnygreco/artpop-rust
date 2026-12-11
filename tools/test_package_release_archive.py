@@ -92,13 +92,35 @@ class PackageReleaseArchiveTests(unittest.TestCase):
             )
             self.assertEqual(archive.name, "artpop-rust-v0.0.6-x86_64-pc-windows-msvc.zip")
             expected_hex = hashlib.sha256(archive.read_bytes()).hexdigest()
-            self.assertEqual(sha_file.read_text(encoding="utf-8"), f"{expected_hex}  {archive.name}\n")
+            self.assertEqual(sha_file.read_bytes(), f"{expected_hex}  {archive.name}\n".encode("utf-8"))
 
             with zipfile.ZipFile(archive) as zf:
                 names = set(zf.namelist())
                 self.assertIn("artpop-rust-v0.0.6-x86_64-pc-windows-msvc/artpop-rust.exe", names)
                 self.assertEqual(zf.read("artpop-rust-v0.0.6-x86_64-pc-windows-msvc/artpop-rust.exe"), payload)
                 self.assertIn("artpop-rust-v0.0.6-x86_64-pc-windows-msvc/LICENSE", names)
+
+    def test_verify_cross_binary_arch_checks_macho_cputype_not_path_name(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp_s:
+            # Directory name deliberately contains `x86_64-apple-darwin` to ensure
+            # architecture verification inspects binary headers, never the path string.
+            stage = Path(tmp_s) / "artpop-rust-v0.0.6-x86_64-apple-darwin"
+            stage.mkdir(parents=True, exist_ok=True)
+            bin_path = stage / "artpop-rust"
+
+            # Arm64 Mach-O header must FAIL for x86_64-apple-darwin.
+            bin_path.write_bytes(struct.pack("<II", pra.MACHO_64_LE_MAGIC, pra.MACHO_CPU_TYPE_ARM64) + b"\x00" * 32)
+            with self.assertRaises(RuntimeError):
+                pra.verify_cross_binary_arch(bin_path, "x86_64-apple-darwin")
+            pra.verify_cross_binary_arch(bin_path, "aarch64-apple-darwin")
+
+            # x86_64 Mach-O header must PASS for x86_64-apple-darwin and FAIL for arm64.
+            bin_path.write_bytes(struct.pack("<II", pra.MACHO_64_LE_MAGIC, pra.MACHO_CPU_TYPE_X86_64) + b"\x00" * 32)
+            pra.verify_cross_binary_arch(bin_path, "x86_64-apple-darwin")
+            with self.assertRaises(RuntimeError):
+                pra.verify_cross_binary_arch(bin_path, "aarch64-apple-darwin")
 
 
 if __name__ == "__main__":

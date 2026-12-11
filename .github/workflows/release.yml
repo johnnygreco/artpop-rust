@@ -114,6 +114,13 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
+      - name: Checkout release packaging script from workflow ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: tools
+
       - name: Install Rust toolchain (macOS/Windows)
         if: runner.os != 'Linux'
         uses: dtolnay/rust-toolchain@master
@@ -164,13 +171,13 @@ jobs:
         run: |
           PY="python3"
           if [ "${{ runner.os }}" = "Windows" ]; then PY="python"; fi
-          "$PY" tools/package_release_archive.py \
+          "$PY" .release-tools/tools/package_release_archive.py \
             --tag "$TAG" \
             --target "$TARGET" \
             --wheels-dir dist-wheels \
             --out-dir dist-archives
           if [ -n "$EXTRA_TARGET" ]; then
-            "$PY" tools/package_release_archive.py \
+            "$PY" .release-tools/tools/package_release_archive.py \
               --tag "$TAG" \
               --target "$EXTRA_TARGET" \
               --wheels-dir dist-wheels \
