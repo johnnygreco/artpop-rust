@@ -1058,5 +1058,8 @@ fn generate_cli_emits_self_contained_brief_and_json() {
     let from_sub_val: Value = serde_json::from_slice(&from_sub.stdout).unwrap();
     assert_eq!(from_sub_val["workspace"]["initialized"], true);
     assert_eq!(from_sub_val["workspace"]["default_action"], "use_existing");
-    assert_eq!(PathBuf::from(from_sub_val["workspace"]["target"].as_str().unwrap()), work);
+    assert_eq!(
+        std::fs::canonicalize(from_sub_val["workspace"]["target"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&work).unwrap(),
+    );
 }
