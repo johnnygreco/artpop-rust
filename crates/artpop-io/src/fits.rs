@@ -5,9 +5,11 @@
 //! ([`encode_image`]) with CFITSIO's header layout and value formatting, so
 //! the bytes are identical to what CFITSIO would write (tested against it)
 //! while the digest of the output can be taken from the same buffer. Reading
-//! goes through CFITSIO (`fitsio` crate, vendored build) and accepts any
-//! integer or floating image HDU; BSCALE/BZERO are applied while converting
-//! to f64.
+//! goes through CFITSIO (`fitsio` crate, vendored build) on Unix and a
+//! pure-Rust FITS image reader on non-Unix platforms (Windows); both accept
+//! primary and `IMAGE` extension HDUs across standard integer/float `BITPIX`
+//! types with `BSCALE`/`BZERO` applied while converting to f64 (tile-compressed
+//! `ZIMAGE` HDUs require CFITSIO on Unix).
 
 use artpop_core::error::{Error, ErrorCode, Result};
 use artpop_core::image::Image;
@@ -543,7 +545,7 @@ fn read_image_native(path: &Path, hdu_index: Option<usize>, extname: Option<&str
     }
     let raw = std::fs::read(path).map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot read {}: {e}", path.display())))?;
     let bytes = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+        let mut dec = flate2::read::MultiGzDecoder::new(&raw[..]);
         let mut out = Vec::new();
         dec.read_to_end(&mut out).map_err(|e| Error::new(ErrorCode::IoError, format!("Cannot decompress gzipped FITS {}: {e}", path.display())))?;
         out

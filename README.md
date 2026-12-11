@@ -35,7 +35,7 @@ Here is a full-footprint **Nancy Grace Roman Space Telescope** observation of th
 
 ![Real Roman WFI L3 coadd of M13 compared side by side with an artpop-rust synthetic reproduction, including zoomed insets of M13's core and halo, 12-spoke diffraction spikes on a bright star, NGC 6207, and IC 4617.](assets/m13-roman-wfi-real-vs-sim.jpg)
 
-*See also the [full-resolution annotated simulation](assets/m13-roman-wfi-sim.jpg).*
+*Real data: NASA/STScI/MAST Roman WFI Program 1055. See also the [full-resolution annotated simulation](assets/m13-roman-wfi-sim.jpg).*
 
 ---
 

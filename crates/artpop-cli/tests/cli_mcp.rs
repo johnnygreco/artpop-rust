@@ -471,6 +471,31 @@ async fn mcp_core_profile_and_config_defaults() {
     client.cancel().await.unwrap();
 }
 
+fn scrub_harness_env(cmd: &mut Command) -> &mut Command {
+    for k in [
+        "CURSOR_AGENT",
+        "CURSOR_TRACE_ID",
+        "CURSOR_SESSION_ID",
+        "CURSOR_CLI",
+        "CLAUDECODE",
+        "CLAUDE_CODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_PROJECT_DIR",
+        "CODEX_SANDBOX",
+        "CODEX_CI",
+        "CODEX_THREAD_ID",
+        "CODEX_HOME",
+        "OPENCODE",
+        "OPENCODE_SESSION",
+        "WINDSURF_SESSION",
+        "CODEIUM_EDITOR",
+        "GEMINI_CLI",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
 #[test]
 fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
     let d = Dir::new("init-skills-rgb-clean");
@@ -479,14 +504,11 @@ fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
     std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
 
     // 1. `artpop-rust init <dir>` creates project workspace + installs all 5 project-level skills + output dir.
-    let init_out = Command::new(BIN)
+    let mut init_cmd = Command::new(BIN);
+    scrub_harness_env(&mut init_cmd);
+    let init_out = init_cmd
         .env("HOME", &fake_home)
         .env("CLAUDECODE", "1")
-        .env_remove("CURSOR_AGENT")
-        .env_remove("CURSOR_TRACE_ID")
-        .env_remove("CURSOR_SESSION_ID")
-        .env_remove("CODEX_SANDBOX")
-        .env_remove("CODEX_THREAD_ID")
         .args(["init", proj.to_str().unwrap()])
         .output()
         .unwrap();
@@ -521,12 +543,10 @@ fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
 
     // 3. `artpop-rust skills install` defaults to project scope (`--path`).
     let proj2 = d.0.join("proj-default-scope");
-    let sk_out = Command::new(BIN)
+    let mut sk_cmd = Command::new(BIN);
+    scrub_harness_env(&mut sk_cmd);
+    let sk_out = sk_cmd
         .env("HOME", &fake_home)
-        .env_remove("CLAUDECODE")
-        .env_remove("CURSOR_AGENT")
-        .env_remove("CURSOR_TRACE_ID")
-        .env_remove("CURSOR_SESSION_ID")
         .args(["skills", "install", "--path", proj2.to_str().unwrap()])
         .output()
         .unwrap();
