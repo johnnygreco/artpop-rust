@@ -13,7 +13,7 @@ Paste this prompt into your **coding agent**, replacing `<object to simulate>` w
 > Run `uv tool install artpop-rust` and `artpop-rust skill simulate-astro-object`, then follow the instructions to simulate **`<object to simulate>`**.
 
 ### Ideas to try
-- `an ancient globular cluster with a distant background galaxy`
+- `an ancient globular cluster observed with the Roman Space Telescope`
 - `a nearby dwarf spheroidal galaxy with Rubin/LSST`
 - `an edge-on spiral galaxy with a glowing golden bulge and blue star-forming disk`
 - `an ultra-diffuse galaxy like NGC 1052-DF2 — keep the FITS files too`
