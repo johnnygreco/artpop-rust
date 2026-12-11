@@ -109,81 +109,6 @@ pub fn pow10_04(x: f64) -> f64 {
     pow10_f64(0.4 * x)
 }
 
-/// Fast natural logarithm `ln(x)` accurate to <= 2 ULPs across positive normal
-/// f64 values (`x >= f64::MIN_POSITIVE` and `x.is_finite()`).
-#[inline(always)]
-pub fn ln_f64(x: f64) -> f64 {
-    // Normal positive finite f64 has exponent bits in 1..=2046 (0x001..=0x7fe).
-    let bits = x.to_bits();
-    let exp_bits = bits >> 52;
-    if (1..=0x7fe).contains(&exp_bits) {
-        let mut e = (exp_bits as i64) - 1023;
-        let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
-        if m >= std::f64::consts::SQRT_2 {
-            m *= 0.5;
-            e += 1;
-        }
-        // m in [sqrt(2)/2, sqrt(2)] => |u| <= 3 - 2*sqrt(2) ~= 0.171573.
-        let u = (m - 1.0) / (m + 1.0);
-        let s = u * u;
-        let s2 = s * s;
-        let s4 = s2 * s2;
-        const L1: f64 = 1.0 / 3.0;
-        const L2: f64 = 1.0 / 5.0;
-        const L3: f64 = 1.0 / 7.0;
-        const L4: f64 = 1.0 / 9.0;
-        const L5: f64 = 1.0 / 11.0;
-        const L6: f64 = 1.0 / 13.0;
-        const L7: f64 = 1.0 / 15.0;
-        const L8: f64 = 1.0 / 17.0;
-        const L9: f64 = 1.0 / 19.0;
-        const L10: f64 = 1.0 / 21.0;
-        let p01 = s.mul_add(L2, L1);
-        let p23 = s.mul_add(L4, L3);
-        let p45 = s.mul_add(L6, L5);
-        let p67 = s.mul_add(L8, L7);
-        let p89 = s.mul_add(L10, L9);
-        let lo = s2.mul_add(p23, p01);
-        let hi = s2.mul_add(p67, p45);
-        let r = s * s4.mul_add(s4.mul_add(p89, hi), lo);
-        // Compute ln(m) = 2*u + 2*u*r preserving full precision near m = 1,
-        // and add e * LN2_HI + e * LN2_LO cleanly.
-        let ef = e as f64;
-        let ln_m = (2.0 * u).mul_add(r, 2.0 * u);
-        ef.mul_add(LN2_HI, ef.mul_add(LN2_LO, ln_m))
-    } else {
-        ln_cold(x)
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn ln_cold(x: f64) -> f64 {
-    x.ln()
-}
-
-/// Fast `x^p` for `x >= 0` and finite `p` (`0.0^p` for `p > 0` returns `0.0`).
-/// Accurate to <= ~4 ULPs in normal ranges and ~3–5× faster than libm `powf`.
-#[inline(always)]
-pub fn pow_pos_f64(x: f64, p: f64) -> f64 {
-    if x == 0.0 && p > 0.0 {
-        return 0.0;
-    }
-    let bits = x.to_bits();
-    let exp_bits = bits >> 52;
-    if (1..=0x7fe).contains(&exp_bits) {
-        exp_f64(p * ln_f64(x))
-    } else {
-        pow_cold(x, p)
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn pow_cold(x: f64, p: f64) -> f64 {
-    x.powf(p)
-}
-
 /// Vectorizable inner kernel: `dst[i] = scale * 10^(-0.4 * src[i])`.
 #[inline]
 pub fn pow10_neg04_scaled_slice(src: &[f64], scale: f64, dst: &mut [f64]) {
@@ -329,40 +254,5 @@ mod tests {
             }
         }
         assert!(pow10_neg04(f64::NAN).is_nan());
-    }
-
-    #[test]
-    fn ln_and_pow_pos_f64_are_accurate() {
-        let mut max_ulp = 0u64;
-        for i in 1..=100_000 {
-            let x = (i as f64) * 1e-3;
-            let got = ln_f64(x);
-            let want = x.ln();
-            max_ulp = max_ulp.max(ulp_diff(got, want));
-        }
-        for exp in [-300i32, -100, -10, -1, 0, 1, 10, 100, 300] {
-            let x = 1.37 * 2f64.powi(exp);
-            let got = ln_f64(x);
-            let want = x.ln();
-            max_ulp = max_ulp.max(ulp_diff(got, want));
-        }
-        assert!(max_ulp <= 2, "max ln_f64 ULP error: {max_ulp}");
-        assert_eq!(ln_f64(1.0), 0.0);
-        assert!(ln_f64(0.0).is_infinite() && ln_f64(0.0).is_sign_negative());
-        assert!(ln_f64(-1.0).is_nan());
-
-        for p in [0.125, 0.25, 0.35, 0.5, 0.625, 0.8] {
-            for i in 0..=10_000 {
-                let x = (i as f64) * 0.01;
-                let got = pow_pos_f64(x, p);
-                let want = x.powf(p);
-                if want == 0.0 {
-                    assert_eq!(got, 0.0);
-                } else {
-                    let rel = ((got - want) / want).abs();
-                    assert!(rel < 1e-13, "x={x} p={p} got={got} want={want} rel={rel}");
-                }
-            }
-        }
     }
 }

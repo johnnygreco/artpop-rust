@@ -760,7 +760,7 @@ fn sersic_z_pow(z2: f64, pow: SersicPower) -> f64 {
         SersicPower::Two => z2.sqrt().sqrt(),
         SersicPower::Three => z2.sqrt().cbrt(),
         SersicPower::Four => z2.sqrt().sqrt().sqrt(),
-        SersicPower::General(half_inv_n) => fastmath::pow_pos_f64(z2, half_inv_n),
+        SersicPower::General(half_inv_n) => z2.powf(half_inv_n),
     }
 }
 
@@ -875,11 +875,77 @@ impl PreparedModel<'_> {
     }
 
     /// Evaluate an entire integer row `x = 0..out.len()` at fixed `y`,
-    /// hoisting all `y`-dependent terms out of the inner loop.
+    /// hoisting all `y`-dependent terms out of the inner loop (direct overwrite,
+    /// no read-modify-write or loop-carried sum dependency so LLVM vectorizes cleanly).
     #[inline]
     pub fn eval_row(&self, y: f64, out: &mut [f64]) {
-        out.fill(0.0);
-        let _ = self.add_row_range(y, 0, out);
+        match self.kind {
+            PreparedKind::Sersic { x0, y0, amplitude, neg_bn, c_r, s_r, neg_s_b, c_b, pow, .. } => {
+                let dy = y - y0;
+                let u0 = dy * s_r - x0 * c_r;
+                let v0 = dy * c_b - x0 * neg_s_b;
+                match pow {
+                    SersicPower::One => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z = u.mul_add(u, v * v).sqrt();
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                        }
+                    }
+                    SersicPower::Half => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z2 = u.mul_add(u, v * v);
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z2 - 1.0));
+                        }
+                    }
+                    SersicPower::Two => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z = u.mul_add(u, v * v).sqrt().sqrt();
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                        }
+                    }
+                    SersicPower::Three => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z = u.mul_add(u, v * v).sqrt().cbrt();
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                        }
+                    }
+                    SersicPower::Four => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z = u.mul_add(u, v * v).sqrt().sqrt().sqrt();
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z - 1.0));
+                        }
+                    }
+                    SersicPower::General(half_inv_n) => {
+                        for (x, dst) in out.iter_mut().enumerate() {
+                            let xf = x as f64;
+                            let u = xf.mul_add(c_r, u0);
+                            let v = xf.mul_add(neg_s_b, v0);
+                            let z2 = u.mul_add(u, v * v);
+                            *dst = amplitude * fastmath::exp_f64(neg_bn * (z2.powf(half_inv_n) - 1.0));
+                        }
+                    }
+                }
+            }
+            _ => {
+                out.fill(0.0);
+                let _ = self.add_row_range(y, 0, out);
+            }
+        }
     }
 
     /// Evaluate integer pixels `x = x_start..x_start + out.len()` at fixed `y`,
@@ -956,7 +1022,7 @@ impl PreparedModel<'_> {
                             let u = jf.mul_add(c_r, u0);
                             let v = jf.mul_add(neg_s_b, v0);
                             let z2 = u.mul_add(u, v * v);
-                            let val = amplitude * fastmath::exp_f64(neg_bn * (fastmath::pow_pos_f64(z2, half_inv_n) - 1.0));
+                            let val = amplitude * fastmath::exp_f64(neg_bn * (z2.powf(half_inv_n) - 1.0));
                             *dst += val;
                             sum += val;
                         }
