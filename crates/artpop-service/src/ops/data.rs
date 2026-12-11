@@ -1004,28 +1004,6 @@ impl Drop for Cleanup {
 
 pub struct LockFile(PathBuf);
 
-fn pid_is_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        if pid == 0 || pid > i32::MAX as u32 {
-            return false;
-        }
-        // SAFETY: `kill(pid, 0)` checks process existence without sending a signal.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc == 0 {
-            return true;
-        }
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        // EPERM means the process exists under another user; ESRCH means it is dead.
-        errno == libc::EPERM
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
 fn lockfile_is_stale(p: &Path) -> bool {
     let text = match std::fs::read_to_string(p) {
         Ok(s) => s,
@@ -1035,7 +1013,7 @@ fn lockfile_is_stale(p: &Path) -> bool {
         && let Some(pid) = v.get("pid").and_then(Value::as_u64)
         && pid <= u32::MAX as u64
     {
-        if !pid_is_alive(pid as u32) {
+        if !crate::ops::jobs::pid_alive(pid as u32) {
             return true;
         }
         return false;

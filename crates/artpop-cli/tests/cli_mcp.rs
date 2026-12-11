@@ -129,7 +129,10 @@ fn killed_worker_is_reported_interrupted() {
     let job = sub["result"]["job_id"].as_str().unwrap().to_string();
     let st = wait_for(&d.0, &job, &["running"], Duration::from_secs(30));
     let pid = st["result"]["job"]["worker_pid"].as_u64().unwrap();
+    #[cfg(unix)]
     Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+    #[cfg(windows)]
+    Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status().unwrap();
     let st = wait_for(&d.0, &job, &["interrupted"], Duration::from_secs(30));
     assert_eq!(st["result"]["resumable"], false);
     let (code, r, _) = invoke(&d.0, "job.result", json!({ "schema_version": "1", "job_id": job }));
@@ -471,6 +474,31 @@ async fn mcp_core_profile_and_config_defaults() {
     client.cancel().await.unwrap();
 }
 
+fn scrub_harness_env(cmd: &mut Command) -> &mut Command {
+    for k in [
+        "CURSOR_AGENT",
+        "CURSOR_TRACE_ID",
+        "CURSOR_SESSION_ID",
+        "CURSOR_CLI",
+        "CLAUDECODE",
+        "CLAUDE_CODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_PROJECT_DIR",
+        "CODEX_SANDBOX",
+        "CODEX_CI",
+        "CODEX_THREAD_ID",
+        "CODEX_HOME",
+        "OPENCODE",
+        "OPENCODE_SESSION",
+        "WINDSURF_SESSION",
+        "CODEIUM_EDITOR",
+        "GEMINI_CLI",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
 #[test]
 fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
     let d = Dir::new("init-skills-rgb-clean");
@@ -479,14 +507,11 @@ fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
     std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
 
     // 1. `artpop-rust init <dir>` creates project workspace + installs all 5 project-level skills + output dir.
-    let init_out = Command::new(BIN)
+    let mut init_cmd = Command::new(BIN);
+    scrub_harness_env(&mut init_cmd);
+    let init_out = init_cmd
         .env("HOME", &fake_home)
         .env("CLAUDECODE", "1")
-        .env_remove("CURSOR_AGENT")
-        .env_remove("CURSOR_TRACE_ID")
-        .env_remove("CURSOR_SESSION_ID")
-        .env_remove("CODEX_SANDBOX")
-        .env_remove("CODEX_THREAD_ID")
         .args(["init", proj.to_str().unwrap()])
         .output()
         .unwrap();
@@ -498,20 +523,33 @@ fn init_skills_show_rgb_from_artifacts_and_clean_cli() {
     assert!(proj.join(".agents/skills/simulate-astro-object/SKILL.md").is_file());
     assert!(proj.join(".claude/skills/simulate-astro-object/SKILL.md").is_file());
 
-    // 2. `artpop-rust skills show` prints the primary playbook skill directly.
+    // 2. `artpop-rust skill <name>` and `artpop-rust skills show` print bundled skills directly.
+    let skill_out = Command::new(BIN).args(["skill", "simulate-astro-object"]).output().unwrap();
+    assert!(skill_out.status.success());
+    let skill_txt = String::from_utf8(skill_out.stdout).unwrap();
+    assert!(skill_txt.contains("name: simulate-astro-object"), "{skill_txt}");
+
+    let rgb_skill_out = Command::new(BIN).args(["skill", "astro-rgb-rendering"]).output().unwrap();
+    assert!(rgb_skill_out.status.success());
+    let rgb_skill_txt = String::from_utf8(rgb_skill_out.stdout).unwrap();
+    assert!(rgb_skill_txt.contains("name: astro-rgb-rendering"), "{rgb_skill_txt}");
+
+    let bad_skill_out = Command::new(BIN).args(["skill", "does-not-exist"]).output().unwrap();
+    assert_eq!(bad_skill_out.status.code(), Some(2));
+    let bad_skill_err = String::from_utf8(bad_skill_out.stderr).unwrap();
+    assert!(bad_skill_err.contains("simulate-astro-object"), "{bad_skill_err}");
+
     let show_out = Command::new(BIN).args(["skills", "show"]).output().unwrap();
     assert!(show_out.status.success());
     let show_txt = String::from_utf8(show_out.stdout).unwrap();
-    assert!(show_txt.contains("name: simulate-astro-object"), "{show_txt}");
+    assert_eq!(show_txt, skill_txt);
 
     // 3. `artpop-rust skills install` defaults to project scope (`--path`).
     let proj2 = d.0.join("proj-default-scope");
-    let sk_out = Command::new(BIN)
+    let mut sk_cmd = Command::new(BIN);
+    scrub_harness_env(&mut sk_cmd);
+    let sk_out = sk_cmd
         .env("HOME", &fake_home)
-        .env_remove("CLAUDECODE")
-        .env_remove("CURSOR_AGENT")
-        .env_remove("CURSOR_TRACE_ID")
-        .env_remove("CURSOR_SESSION_ID")
         .args(["skills", "install", "--path", proj2.to_str().unwrap()])
         .output()
         .unwrap();

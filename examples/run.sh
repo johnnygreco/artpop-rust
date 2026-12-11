@@ -2,6 +2,7 @@
 # Chain the example requests with --get. Run from the repository root:
 #   examples/run.sh [path/to/artpop-rust] [output-dir]
 set -euo pipefail
+export MSYS_NO_PATHCONV=1
 B=${1:-./target/release/artpop-rust}
 OUT=${2:-example-output}
 A=(--artifact-dir "$OUT/artifacts")

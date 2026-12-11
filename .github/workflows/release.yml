@@ -92,7 +92,8 @@ jobs:
           toolchain: 1.99.0
           targets: ${{ matrix.target }}
 
-      - name: Ensure CMake is available (for vendored CFITSIO)
+      - name: Ensure CMake is available (for vendored CFITSIO on Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           if ! command -v cmake >/dev/null 2>&1; then

@@ -103,6 +103,7 @@ version = "0.0.3"
 dependencies = [
  "artpop-core",
  "fitsio",
+ "flate2",
  "itoa",
  "png",
  "rayon",

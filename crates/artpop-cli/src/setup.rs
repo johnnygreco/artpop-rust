@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub struct EmbeddedFile {
     pub rel_path: &'static str,
     pub contents: &'static str,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub executable: bool,
 }
 
@@ -550,7 +551,7 @@ where
                 } else {
                     dest.clone()
                 };
-                let act = if opts.copy_skills {
+                let act = if opts.copy_skills || cfg!(not(unix)) {
                     if skill_dir_matches(&link_path, skill) {
                         "unchanged"
                     } else if opts.dry_run {
@@ -627,7 +628,7 @@ where
     let entry_skill_path = canonical_skills_dir.join(ENTRY_SKILL_NAME).join("SKILL.md");
     let mut next_steps = Vec::new();
     next_steps.push(format!(
-        "Ready immediately via CLI (no client restart needed): read {} or run `artpop-rust skills show {}`.",
+        "Ready immediately via CLI (no client restart needed): read {} or run `artpop-rust skill {}`.",
         entry_skill_path.display(),
         ENTRY_SKILL_NAME
     ));
@@ -662,7 +663,7 @@ mod tests {
         assert!(find_bundled_skill(ENTRY_SKILL_NAME).is_some());
         for s in BUNDLED_SKILLS {
             let md = s.files.iter().find(|f| f.rel_path == "SKILL.md").expect("SKILL.md");
-            assert!(md.contents.starts_with("---\n"), "{} missing YAML frontmatter", s.name);
+            assert!(md.contents.lines().next() == Some("---"), "{} missing YAML frontmatter", s.name);
             assert!(md.contents.contains(&format!("name: {}", s.name)), "{} name mismatch", s.name);
         }
     }
