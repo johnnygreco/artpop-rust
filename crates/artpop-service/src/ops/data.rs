@@ -856,6 +856,80 @@ fn commit_v2_5_entries(
     build_v2_5_manifest(final_dir, system, merged_entries, "data.fetch")
 }
 
+fn validate_v2_5_header(
+    fname: &str,
+    head_bytes: &[u8],
+    expected_system: &str,
+    expected_feh: f64,
+    expected_afe: f64,
+    expected_rot: f64,
+) -> Result<mist::Header> {
+    let head = std::str::from_utf8(head_bytes).map_err(|_| Error::new(ErrorCode::DataCorrupt, format!("{fname} is not UTF-8.")))?;
+    let h = mist::parse_header(head).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{fname}: {}", err.message)))?;
+    if !h.mist_version.starts_with("2.5") {
+        return Err(Error::new(ErrorCode::ModelAlignment, format!("{fname} header reports MIST version '{}', expected 2.5.", h.mist_version)));
+    }
+    if !header_matches_system(&h.photometric_system, expected_system) {
+        return Err(Error::new(ErrorCode::ModelAlignment, format!("{fname} header ({}) does not match system '{expected_system}'.", h.photometric_system)));
+    }
+    if (h.feh - expected_feh).abs() > 1e-4 || (h.afe - expected_afe).abs() > 1e-4 || (h.v_vcrit - expected_rot).abs() > 1e-4 {
+        return Err(Error::new(
+            ErrorCode::ModelAlignment,
+            format!(
+                "{fname} header values (feh={}, afe={}, v/vcrit={}) disagree with filename (feh={expected_feh}, afe={expected_afe}, rot={expected_rot}).",
+                h.feh, h.afe, h.v_vcrit
+            ),
+        ));
+    }
+    Ok(h)
+}
+
+fn decompress_zstd_frames(
+    compressed: &[u8],
+    asset_label: &str,
+    out_path: &Path,
+    expected_bytes: u64,
+) -> Result<(u64, String, Vec<u8>)> {
+    let mut cursor = std::io::Cursor::new(compressed);
+    let mut w = std::fs::File::create(out_path).map_err(|e| Error::io(e.to_string()))?;
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut written = 0u64;
+    let mut head_buf = Vec::with_capacity(4096);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut frames = 0usize;
+    while (cursor.position() as usize) < compressed.len() {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
+            .map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Invalid zstd frame for '{asset_label}': {e}")))?;
+        frames += 1;
+        loop {
+            let n = decoder
+                .read(&mut buf)
+                .map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Zstd decompression failed for '{asset_label}': {e}")))?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if written > expected_bytes {
+                return Err(Error::new(
+                    ErrorCode::DataCorrupt,
+                    format!("Mirror asset '{asset_label}' decompressed past declared size ({expected_bytes} bytes)."),
+                ));
+            }
+            if head_buf.len() < 4096 {
+                let take = (4096 - head_buf.len()).min(n);
+                head_buf.extend_from_slice(&buf[..take]);
+            }
+            sha2::Digest::update(&mut hasher, &buf[..n]);
+            std::io::Write::write_all(&mut w, &buf[..n]).map_err(|e| Error::io(e.to_string()))?;
+        }
+    }
+    if frames == 0 {
+        return Err(Error::new(ErrorCode::DataCorrupt, format!("Mirror asset '{asset_label}' contained no zstd frames.")));
+    }
+    let file_sha: String = sha2::Digest::finalize(hasher).iter().map(|b| format!("{b:02x}")).collect();
+    Ok((written, file_sha, head_buf))
+}
+
 fn download_mirror_file(
     agent: &ureq::Agent,
     asset_base_url: &str,
@@ -952,65 +1026,20 @@ fn download_mirror_file(
         ));
     }
 
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(std::io::Cursor::new(compressed.as_slice()))
-        .map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Invalid zstd frame for '{}': {e}", item.asset)))?;
-    let out_path = extract_dir.join(&item.name);
-    let mut w = std::fs::File::create(&out_path).map_err(|e| Error::io(e.to_string()))?;
-    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-    let mut written = 0u64;
-    let mut head_buf = Vec::with_capacity(4096);
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = decoder
-            .read(&mut buf)
-            .map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Zstd decompression failed for '{}': {e}", item.asset)))?;
-        if n == 0 {
-            break;
-        }
-        written += n as u64;
-        if written > item.bytes {
-            return Err(Error::new(
-                ErrorCode::DataCorrupt,
-                format!("Mirror asset '{}' decompressed past declared size ({} bytes).", item.asset, item.bytes),
-            ));
-        }
-        if head_buf.len() < 4096 {
-            let take = (4096 - head_buf.len()).min(n);
-            head_buf.extend_from_slice(&buf[..take]);
-        }
-        sha2::Digest::update(&mut hasher, &buf[..n]);
-        std::io::Write::write_all(&mut w, &buf[..n]).map_err(|e| Error::io(e.to_string()))?;
-    }
+    let (written, file_sha, head_buf) = decompress_zstd_frames(&compressed, &item.asset, &extract_dir.join(&item.name), item.bytes)?;
     if written != item.bytes {
         return Err(Error::new(
             ErrorCode::DataCorrupt,
             format!("Mirror asset '{}' decompressed size mismatch: got {written}, expected {}.", item.asset, item.bytes),
         ));
     }
-    let file_sha: String = sha2::Digest::finalize(hasher).iter().map(|b| format!("{b:02x}")).collect();
     if !file_sha.eq_ignore_ascii_case(&item.sha256) {
         return Err(Error::new(
             ErrorCode::DataCorrupt,
             format!("Decompressed file '{}' SHA-256 mismatch (expected {}, got {file_sha}).", item.name, item.sha256),
         ));
     }
-    let head = std::str::from_utf8(&head_buf).map_err(|_| Error::new(ErrorCode::DataCorrupt, format!("{} is not UTF-8.", item.name)))?;
-    let h = mist::parse_header(head).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{}: {}", item.name, err.message)))?;
-    if !h.mist_version.starts_with("2.5") {
-        return Err(Error::new(ErrorCode::ModelAlignment, format!("{} header reports MIST version '{}', expected 2.5.", item.name, h.mist_version)));
-    }
-    if !header_matches_system(&h.photometric_system, expected_system) {
-        return Err(Error::new(ErrorCode::ModelAlignment, format!("{} header ({}) does not match system '{expected_system}'.", item.name, h.photometric_system)));
-    }
-    if (h.feh - f_feh).abs() > 1e-4 || (h.afe - f_afe).abs() > 1e-4 || (h.v_vcrit - f_rot).abs() > 1e-4 {
-        return Err(Error::new(
-            ErrorCode::ModelAlignment,
-            format!(
-                "{} header values (feh={}, afe={}, v/vcrit={}) disagree with filename (feh={f_feh}, afe={f_afe}, rot={f_rot}).",
-                item.name, h.feh, h.afe, h.v_vcrit
-            ),
-        ));
-    }
+    let _ = validate_v2_5_header(&item.name, &head_buf, expected_system, f_feh, f_afe, f_rot)?;
     Ok(FileEntry { name: item.name.clone(), bytes: written, sha256: file_sha, feh: f_feh, afe: f_afe, rotation: f_rot })
 }
 
@@ -1163,7 +1192,12 @@ fn try_fetch_v2_5_mirror(
                         Err(e) => {
                             aborted.store(true, Ordering::Relaxed);
                             let mut slot = first_err.lock().unwrap();
-                            if slot.is_none() {
+                            // Never let a concurrent NetworkError mask a fatal DataCorrupt/ModelAlignment/ResourceLimit error.
+                            let replace = match &*slot {
+                                None => true,
+                                Some(prev) => prev.code == ErrorCode::NetworkError && e.code != ErrorCode::NetworkError,
+                            };
+                            if replace {
                                 *slot = Some(e);
                             }
                             break;
@@ -1316,6 +1350,18 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
             "expected_sha256 pins an upstream .txz archive and cannot be combined with source=\"mirror\" (mirror files are verified against pinned per-file SHA-256 digests in the mirror index).",
         ));
     }
+    if req.source == FetchSource::Mirror && req.base_url.is_some() {
+        return Err(Error::invalid(
+            "/base_url",
+            "base_url overrides the upstream .txz directory and cannot be combined with source=\"mirror\" (use mirror_index_url to override the mirror).",
+        ));
+    }
+    if req.source == FetchSource::Upstream && req.mirror_index_url.is_some() {
+        return Err(Error::invalid(
+            "/mirror_index_url",
+            "mirror_index_url cannot be combined with source=\"upstream\" (use source=\"auto\" or source=\"mirror\").",
+        ));
+    }
     if ver == MistVersion::V1_2 && req.mirror_index_url.is_some() {
         return Err(Error::invalid("/mirror_index_url", "mirror_index_url is only supported for MIST v2.5."));
     }
@@ -1369,6 +1415,7 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     let cleanup = Cleanup(staging.clone());
 
     // Fast mirror path for MIST v2.5 (parallel per-composition `.zst` downloads over CDN).
+    let mut mirror_fallback_reason: Option<String> = None;
     let try_mirror = ver == MistVersion::V2_5
         && match req.source {
             FetchSource::Mirror => true,
@@ -1412,6 +1459,7 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
             }
             MirrorOutcome::Unavailable(reason) => {
                 eprintln!("[artpop-rust data.fetch] {reason}; falling back to upstream mist.science...");
+                mirror_fallback_reason = Some(reason);
                 let _ = std::fs::remove_dir_all(&extract_dir);
             }
         }
@@ -1429,8 +1477,9 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     };
 
     eprintln!("[artpop-rust data.fetch] downloading {url} ...");
-    // Bound connect & response-header timeouts while leaving body transfer unbounded for multi-GB archives.
-    let upstream_agent = http_agent(None);
+    // Bound connect (30s), response headers (60s), and total body transfer (2h cap — enough for
+    // 2.6 GiB at ~370 KiB/s while ensuring a stalled TCP stream cannot hang and hold the lock forever).
+    let upstream_agent = http_agent(Some(7200));
     let resp = upstream_agent
         .get(&url)
         .call()
@@ -1571,6 +1620,9 @@ pub fn fetch(ctx: &Ctx, req: FetchRequest) -> Result<OpOutput> {
     out["manifest_path"] = json!(p);
     out["source_url"] = json!(url);
     out["fetch_source"] = json!("upstream");
+    if let Some(reason) = mirror_fallback_reason {
+        out["mirror_fallback_reason"] = json!(reason);
+    }
     out["archive_sha256"] = json!(digest);
     out["archive_bytes"] = json!(hasher_bytes);
     Ok(OpOutput::new(out))
@@ -1625,7 +1677,8 @@ fn swap_in_dir(dir: &Path, extracted: &Path, final_dir: &Path, grid_name: &str) 
 /// Extract a MIST v1.2 `.tar.xz` with path, link, and size limits.
 fn extract_txz_v1_2(archive: &Path, dest: &Path, max_bytes: u64) -> Result<()> {
     let f = std::fs::File::open(archive).map_err(|e| Error::io(e.to_string()))?;
-    let xz = lzma_rust2::XzReader::new(std::io::BufReader::with_capacity(512 * 1024, f), true);
+    // Cap per-block LZMA2 decoder dictionary memory at 256 MiB (xz -9 uses 64 MiB).
+    let xz = lzma_rust2::XzReader::new_mem_limit(std::io::BufReader::with_capacity(512 * 1024, f), true, 256 * 1024);
     let mut tar = tar::Archive::new(xz);
     let mut total = 0u64;
     let mut count = 0u64;
@@ -1683,7 +1736,8 @@ fn extract_txz_v2_5_reader<R: Read>(
     feh_filter: Option<&[f64]>,
     max_bytes: u64,
 ) -> Result<Vec<FileEntry>> {
-    let xz = lzma_rust2::XzReader::new(std::io::BufReader::with_capacity(512 * 1024, source), true);
+    // Cap per-block LZMA2 decoder dictionary memory at 256 MiB (xz -9 uses 64 MiB).
+    let xz = lzma_rust2::XzReader::new_mem_limit(std::io::BufReader::with_capacity(512 * 1024, source), true, 256 * 1024);
     let mut tar = tar::Archive::new(xz);
     let mut total = 0u64;
     let mut count = 0u64;
@@ -1753,10 +1807,9 @@ fn extract_txz_v2_5_reader<R: Read>(
                 std::io::Write::write_all(&mut w, &buf[..n]).map_err(|e| Error::io(e.to_string()))?;
                 written += n as u64;
             }
-            let head = std::str::from_utf8(&head_buf).map_err(|_| Error::new(ErrorCode::DataCorrupt, format!("{fname} is not UTF-8.")))?;
-            let h = mist::parse_header(head).map_err(|err| Error::new(ErrorCode::DataCorrupt, format!("{fname}: {}", err.message)))?;
+            let _ = validate_v2_5_header(&fname, &head_buf, expected_system, feh, afe, rot)?;
             let file_sha: String = sha2::Digest::finalize(hasher).iter().map(|b| format!("{b:02x}")).collect();
-            out_entries.push(FileEntry { name: fname, bytes: written, sha256: file_sha, feh: h.feh, afe: h.afe, rotation: h.v_vcrit });
+            out_entries.push(FileEntry { name: fname, bytes: written, sha256: file_sha, feh, afe, rotation: rot });
             if last_report.elapsed() >= std::time::Duration::from_secs(2) {
                 eprintln!("[artpop-rust data.fetch] extracting v2.5 {expected_system}: {} files ({:.1} MiB)", out_entries.len(), total as f64 / (1024.0 * 1024.0));
                 last_report = std::time::Instant::now();
