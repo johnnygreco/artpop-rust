@@ -214,6 +214,10 @@ impl Member {
         Member { name: name.into(), dtype: DType::U32, shape: vec![values.len()], unit: None, media_type: None, bytes: bytes.into(), derived: None }
     }
 
+    pub fn u8_owned(name: &str, values: Vec<u8>, shape: Vec<usize>) -> Member {
+        Member { name: name.into(), dtype: DType::U8, shape, unit: None, media_type: None, bytes: values.into(), derived: None }
+    }
+
     pub fn bools(name: &str, values: &[bool]) -> Member {
         Member {
             name: name.into(),
@@ -895,6 +899,10 @@ impl Loaded {
 
     pub fn u32s(&self, name: &str) -> Result<Vec<u32>> {
         Ok(self.typed(name, DType::U32)?.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect())
+    }
+
+    pub fn u8s(&self, name: &str) -> Result<Vec<u8>> {
+        self.typed(name, DType::U8)
     }
 
     pub fn bools(&self, name: &str) -> Result<Vec<bool>> {

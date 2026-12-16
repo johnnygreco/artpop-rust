@@ -3,6 +3,7 @@
 pub mod artifact;
 pub mod catalog;
 pub mod data;
+pub mod dust;
 pub mod field;
 pub mod filters;
 pub mod image;

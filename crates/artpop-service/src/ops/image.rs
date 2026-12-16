@@ -189,7 +189,7 @@ pub fn histogram(ctx: &Ctx, req: HistogramRequest) -> Result<OpOutput> {
         && req.selection.is_all()
     {
         let l = ctx.store().load(&src.artifact_id, "/source/artifact_id", &["source"])?;
-        if let Some(rs) = crate::recipe::RecipeSource::try_load(&l)? {
+        if let Some(rs) = crate::recipe::RecipeSource::try_load(ctx.store(), &l)? {
             let (band_idx, weight_scale, unit) = match &req.weights {
                 WeightSpec::Unit => (None, None, "count".to_string()),
                 WeightSpec::MagnitudeFlux { band, zpt } => {
@@ -335,6 +335,13 @@ pub fn render_smooth_components(
         Analytic { model: artpop_core::spatial::PreparedModel, integrate: bool },
         Grid { grid_idx: usize, scale: f64, dx_int: isize, dy_int: isize },
     }
+    /// Dust dimming an item: map index, per-level transmissions and the map's integer offset in the image.
+    struct ItemDust {
+        map_idx: usize,
+        trans: Vec<f64>,
+        dx: isize,
+        dy: isize,
+    }
     struct ActiveItem {
         diag_idx: usize,
         x0: usize,
@@ -342,11 +349,24 @@ pub fn render_smooth_components(
         y0: usize,
         y1: usize,
         kind: ItemKind,
+        dust: Option<ItemDust>,
     }
 
     let mut grid_cache: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut loaded_grids: Vec<artpop_core::spatial::WeightGrid> = Vec::new();
+    let mut dust_cache: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dust_maps: Vec<artpop_core::dust::DustMap> = Vec::new();
     let mut items: Vec<ActiveItem> = Vec::new();
+    // Integer placement of a frame-sized array (grid or dust map) in the output image.
+    let place = |aw: usize, ah: usize, offset: [f64; 2]| -> (isize, isize) {
+        let coords = geometry.coordinates;
+        let sx = artpop_core::spatial::grid_shift(coords, aw, width) - offset[0];
+        let sy = artpop_core::spatial::grid_shift(coords, ah, height) - offset[1];
+        match coords {
+            Coordinates::PixelCentersV1 => ((0.5 - sx).floor() as isize, (0.5 - sy).floor() as isize),
+            Coordinates::ArtPop012 => ((-sx).floor() as isize, (-sy).floor() as isize),
+        }
+    };
 
     for c in smooth {
         if components.is_some_and(|ids| !ids.contains(&c.component_id)) {
@@ -357,6 +377,22 @@ pub fn render_smooth_components(
         else {
             diag.push(json!({ "component_id": c.component_id, "status": "no_flux_in_band" }));
             continue;
+        };
+        let item_dust = match c.dust.as_ref().and_then(|d| d.ratio(band).filter(|r| *r > 0.0).map(|r| (d, r))) {
+            None => None,
+            Some((d, ratio)) => {
+                let map_idx = match dust_cache.get(&d.dust_map_artifact_id) {
+                    Some(&i) => i,
+                    None => {
+                        dust_maps.push(crate::ops::dust::load_map(store, &d.dust_map_artifact_id, "/smooth/dust")?);
+                        dust_cache.insert(d.dust_map_artifact_id.clone(), dust_maps.len() - 1);
+                        dust_maps.len() - 1
+                    }
+                };
+                let m = &dust_maps[map_idx];
+                let (dx, dy) = place(m.width, m.height, [0.0, 0.0]);
+                Some(ItemDust { map_idx, trans: m.transmissions(ratio), dx, dy })
+            }
         };
         if let SmoothProfile::Grid { ref grid_artifact_id, offset_pixels } = c.profile {
             let grid_idx = if let Some(&idx) = grid_cache.get(grid_artifact_id) {
@@ -374,17 +410,7 @@ pub fn render_smooth_components(
                 SmoothUnits::Counts { instrument, exposure_s, .. } => instrument.mag_to_counts(&[m], band, *exposure_s)?[0],
             };
             let scale = intrinsic / wg.total;
-            let coords = geometry.coordinates;
-            let sx = artpop_core::spatial::grid_shift(coords, wg.width, width) - offset_pixels[0];
-            let sy = artpop_core::spatial::grid_shift(coords, wg.height, height) - offset_pixels[1];
-            let dx_int = match coords {
-                Coordinates::PixelCentersV1 => (0.5 - sx).floor() as isize,
-                Coordinates::ArtPop012 => (-sx).floor() as isize,
-            };
-            let dy_int = match coords {
-                Coordinates::PixelCentersV1 => (0.5 - sy).floor() as isize,
-                Coordinates::ArtPop012 => (-sy).floor() as isize,
-            };
+            let (dx_int, dy_int) = place(wg.width, wg.height, offset_pixels);
             let x0 = dx_int.max(0).min(width as isize) as usize;
             let x1 = (dx_int + wg.width as isize).max(0).min(width as isize) as usize;
             let y0 = dy_int.max(0).min(height as isize) as usize;
@@ -401,8 +427,11 @@ pub fn render_smooth_components(
                 "intrinsic_total": intrinsic,
                 "captured_in_frame": 0.0
             }));
+            if let Some(d) = &c.dust {
+                diag[diag_idx]["dust_map_artifact_id"] = json!(d.dust_map_artifact_id);
+            }
             if x0 < x1 && y0 < y1 {
-                items.push(ActiveItem { diag_idx, x0, x1, y0, y1, kind: ItemKind::Grid { grid_idx, scale, dx_int, dy_int } });
+                items.push(ActiveItem { diag_idx, x0, x1, y0, y1, kind: ItemKind::Grid { grid_idx, scale, dx_int, dy_int }, dust: item_dust });
             }
             continue;
         }
@@ -435,15 +464,46 @@ pub fn render_smooth_components(
             "intrinsic_total": intrinsic,
             "captured_in_frame": 0.0
         }));
+        if let Some(d) = &c.dust {
+            diag[diag_idx]["dust_map_artifact_id"] = json!(d.dust_map_artifact_id);
+        }
         if let Some((x0, x1, y0, y1)) = bbox {
             let integrate = c.integrate_pixels || geometry.coordinates == Coordinates::PixelCentersV1;
-            items.push(ActiveItem { diag_idx, x0, x1, y0, y1, kind: ItemKind::Analytic { model: prepared, integrate } });
+            items.push(ActiveItem { diag_idx, x0, x1, y0, y1, kind: ItemKind::Analytic { model: prepared, integrate }, dust: item_dust });
         }
     }
 
     if items.is_empty() || width == 0 || height == 0 {
         return Ok(diag);
     }
+
+    // Add one item's contribution on row `y` into `dst` (the item's `x0..x1` span); returns its sum.
+    let add_item = |it: &ActiveItem, y: usize, dst: &mut [f64]| -> f64 {
+        match it.kind {
+            ItemKind::Analytic { integrate, model: ref pm } => {
+                if integrate {
+                    pm.add_smooth_row_range(y as f64, it.x0, dst)
+                } else {
+                    pm.add_row_range(y as f64, it.x0, dst)
+                }
+            }
+            ItemKind::Grid { grid_idx, scale, dx_int, dy_int } => {
+                let wg = &loaded_grids[grid_idx];
+                let gy = (y as isize - dy_int) as usize;
+                let gx0 = (it.x0 as isize - dx_int) as usize;
+                let src = &wg.weights[gy * wg.width + gx0..gy * wg.width + gx0 + dst.len()];
+                let mut s = 0.0;
+                for (d, &w) in dst.iter_mut().zip(src) {
+                    if w > 0.0 {
+                        let v = w * scale;
+                        *d += v;
+                        s += v;
+                    }
+                }
+                s
+            }
+        }
+    };
 
     const STRIP_ROWS: usize = 64;
     let strip_sums: Vec<Vec<(usize, f64)>> = image
@@ -457,38 +517,38 @@ pub fn render_smooth_components(
             // Sparse partial sums avoid multiplying the full catalog size
             // by the number of strips for fields of compact sources.
             let mut active: Vec<(usize, f64)> = items.iter().enumerate().filter(|(_, it)| it.y0 < sy1 && it.y1 > sy0).map(|(idx, _)| (idx, 0.0)).collect();
+            let mut tmp: Vec<f64> = Vec::new();
             for (r_off, row) in strip_data.chunks_exact_mut(width).enumerate() {
                 let y = sy0 + r_off;
-                let yf = y as f64;
                 for (idx, captured) in &mut active {
-                    let idx = *idx;
-                    let it = &items[idx];
+                    let it = &items[*idx];
                     if y < it.y0 || y >= it.y1 {
                         continue;
                     }
-                    match it.kind {
-                        ItemKind::Analytic { integrate, model: ref pm } => {
-                            let dst = &mut row[it.x0..it.x1];
-                            *captured += if integrate { pm.add_smooth_row_range(yf, it.x0, dst) } else { pm.add_row_range(yf, it.x0, dst) };
-                        }
-                        ItemKind::Grid { grid_idx, scale, dx_int, dy_int } => {
-                            let wg = &loaded_grids[grid_idx];
-                            let gy = (y as isize - dy_int) as usize;
-                            let gx0 = (it.x0 as isize - dx_int) as usize;
-                            let len = it.x1 - it.x0;
-                            let src = &wg.weights[gy * wg.width + gx0..gy * wg.width + gx0 + len];
-                            let dst = &mut row[it.x0..it.x1];
-                            let mut s = 0.0;
-                            for (d, &w) in dst.iter_mut().zip(src) {
-                                if w > 0.0 {
-                                    let v = w * scale;
-                                    *d += v;
-                                    s += v;
-                                }
-                            }
-                            *captured += s;
-                        }
+                    let Some(dz) = &it.dust else {
+                        *captured += add_item(it, y, &mut row[it.x0..it.x1]);
+                        continue;
+                    };
+                    // Render undimmed into a scratch row, then apply each pixel's mean transmission.
+                    tmp.clear();
+                    tmp.resize(it.x1 - it.x0, 0.0);
+                    add_item(it, y, &mut tmp);
+                    let map = &dust_maps[dz.map_idx];
+                    let my = y as isize - dz.dy;
+                    let in_y = my >= 0 && (my as usize) < map.height;
+                    let mut s = 0.0;
+                    for (i, (d, &v)) in row[it.x0..it.x1].iter_mut().zip(&tmp).enumerate() {
+                        let mx = (it.x0 + i) as isize - dz.dx;
+                        let t = if in_y && mx >= 0 && (mx as usize) < map.width {
+                            map.pixel_transmission(mx as usize, my as usize, &dz.trans)
+                        } else {
+                            dz.trans[0]
+                        };
+                        let a = v * t;
+                        *d += a;
+                        s += a;
                     }
+                    *captured += s;
                 }
             }
             active

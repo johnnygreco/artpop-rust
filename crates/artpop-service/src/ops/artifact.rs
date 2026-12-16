@@ -117,65 +117,90 @@ pub fn import(ctx: &Ctx, req: ImportRequest) -> Result<OpOutput> {
             Ok(OpOutput::new(json!({ "positions_artifact_id": r.artifact_id, "rows": n, "outside": outside })).with(r))
         }
         ImportFormat::Bundle => {
-            let mtext = std::fs::read(path.join("manifest.json"))
-                .map_err(|e| Error::new(ErrorCode::DataMissing, format!("No manifest.json in {}: {e}", path.display())))?;
-            let m: Manifest = serde_json::from_slice(&mtext).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Invalid manifest: {e}")))?;
-            let mut members = Vec::new();
-            for info in &m.members {
-                if let (Some(src), Some(affine)) = (&info.derived_from, info.affine) {
-                    members.push(Member::derived_f64(&info.name, src, info.shape.clone(), info.unit.as_deref(), affine));
-                    continue;
-                }
-                if info.file.contains('/') || info.file.contains('\\') || info.file.contains("..") {
-                    return Err(Error::new(ErrorCode::DataCorrupt, "Bundle member path escapes the bundle."));
-                }
-                let b = std::fs::read(path.join(&info.file)).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Missing member {}: {e}", info.file)))?;
-                if b.len() as u64 != info.bytes || sha256_hex(&b) != info.sha256 {
-                    return Err(Error::new(ErrorCode::DataCorrupt, format!("Member {} failed its digest check.", info.name)));
-                }
-                members.push(Member {
-                    name: info.name.clone(),
-                    dtype: info.dtype,
-                    shape: info.shape.clone(),
-                    unit: info.unit.clone(),
-                    media_type: info.media_type.clone(),
-                    bytes: b.into(),
-                    derived: None,
-                });
+            let mut deps = Vec::new();
+            let (r, kind, same) = import_bundle(ctx, &path, &mut deps, 0)?;
+            let mut out = OpOutput::new(
+                json!({ "artifact_id": r.artifact_id, "kind": kind, "declared_id_matches": same, "dependencies": deps.iter().map(|d: &crate::store::ArtifactRef| &d.artifact_id).collect::<Vec<_>>() }),
+            );
+            for d in deps {
+                out = out.with(d);
             }
-            let kind: &'static str = match m.kind.as_str() {
-                "isochrone" => "isochrone",
-                "population" => "population",
-                "source" => "source",
-                "psf" => "psf",
-                "image" => "image",
-                "observation" => "observation",
-                "spatial_grid" => "spatial_grid",
-                "positions" => "positions",
-                "masses" => "masses",
-                "filters" => "filters",
-                "mask" => "mask",
-                "preview" => "preview",
-                "plot" => "plot",
-                other => return Err(Error::new(ErrorCode::UnsupportedFormat, format!("Unknown artifact kind '{other}'."))),
-            };
-            let (r, stored) = ctx.store().put(crate::store::Bundle {
-                kind,
-                created_by: m.created_by.clone(),
-                inputs: m.inputs.clone(),
-                metadata: m.metadata.clone(),
-                members,
-            })?;
-            let same = stored.artifact_id == m.artifact_id;
-            if !same {
-                ctx.warn(
-                    "ID_RECOMPUTED",
-                    format!("Bundle declared {} but its content hashes to {} under this engine version.", m.artifact_id, stored.artifact_id),
-                );
-            }
-            Ok(OpOutput::new(json!({ "artifact_id": r.artifact_id, "kind": kind, "declared_id_matches": same })).with(r))
+            Ok(out.with(r))
         }
     }
+}
+
+/// Directory inside a bundle holding the bundles of artifacts it needs (e.g. the dust maps a source draws from).
+pub const BUNDLE_DEPENDENCIES: &str = "dependencies";
+
+/// Import one bundle directory, after the bundles in its `dependencies/` directory.
+fn import_bundle(ctx: &Ctx, path: &Path, deps: &mut Vec<crate::store::ArtifactRef>, depth: usize) -> Result<(crate::store::ArtifactRef, &'static str, bool)> {
+    if depth > 4 {
+        return Err(Error::new(ErrorCode::DataCorrupt, "Bundle dependencies are nested too deeply."));
+    }
+    let dep_dir = path.join(BUNDLE_DEPENDENCIES);
+    if dep_dir.is_dir() {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&dep_dir)
+            .map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Cannot read {}: {e}", dep_dir.display())))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir() && !p.is_symlink())
+            .collect();
+        dirs.sort();
+        for d in dirs {
+            let (r, _, _) = import_bundle(ctx, &d, deps, depth + 1)?;
+            deps.push(r);
+        }
+    }
+    let mtext =
+        std::fs::read(path.join("manifest.json")).map_err(|e| Error::new(ErrorCode::DataMissing, format!("No manifest.json in {}: {e}", path.display())))?;
+    let m: Manifest = serde_json::from_slice(&mtext).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Invalid manifest: {e}")))?;
+    let mut members = Vec::new();
+    for info in &m.members {
+        if let (Some(src), Some(affine)) = (&info.derived_from, info.affine) {
+            members.push(Member::derived_f64(&info.name, src, info.shape.clone(), info.unit.as_deref(), affine));
+            continue;
+        }
+        if info.file.contains('/') || info.file.contains('\\') || info.file.contains("..") {
+            return Err(Error::new(ErrorCode::DataCorrupt, "Bundle member path escapes the bundle."));
+        }
+        let b = std::fs::read(path.join(&info.file)).map_err(|e| Error::new(ErrorCode::DataCorrupt, format!("Missing member {}: {e}", info.file)))?;
+        if b.len() as u64 != info.bytes || sha256_hex(&b) != info.sha256 {
+            return Err(Error::new(ErrorCode::DataCorrupt, format!("Member {} failed its digest check.", info.name)));
+        }
+        members.push(Member {
+            name: info.name.clone(),
+            dtype: info.dtype,
+            shape: info.shape.clone(),
+            unit: info.unit.clone(),
+            media_type: info.media_type.clone(),
+            bytes: b.into(),
+            derived: None,
+        });
+    }
+    let kind: &'static str = match m.kind.as_str() {
+        "isochrone" => "isochrone",
+        "population" => "population",
+        "source" => "source",
+        "psf" => "psf",
+        "image" => "image",
+        "observation" => "observation",
+        "spatial_grid" => "spatial_grid",
+        "positions" => "positions",
+        "masses" => "masses",
+        "filters" => "filters",
+        "mask" => "mask",
+        "preview" => "preview",
+        "plot" => "plot",
+        "dust_map" => "dust_map",
+        other => return Err(Error::new(ErrorCode::UnsupportedFormat, format!("Unknown artifact kind '{other}'."))),
+    };
+    let (r, stored) =
+        ctx.store().put(crate::store::Bundle { kind, created_by: m.created_by.clone(), inputs: m.inputs.clone(), metadata: m.metadata.clone(), members })?;
+    let same = stored.artifact_id == m.artifact_id;
+    if !same {
+        ctx.warn("ID_RECOMPUTED", format!("Bundle declared {} but its content hashes to {} under this engine version.", m.artifact_id, stored.artifact_id));
+    }
+    Ok((r, kind, same))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -491,19 +516,14 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
                 }
             }
             let staging = tmp_path(&dest);
-            std::fs::create_dir_all(&staging).map_err(|e| Error::io(e.to_string()))?;
-            std::fs::write(staging.join("manifest.json"), serde_json::to_vec_pretty(&l.manifest).unwrap()).map_err(|e| Error::io(e.to_string()))?;
-            for m in &l.manifest.members {
-                if m.is_derived() {
-                    continue;
-                }
-                std::fs::write(staging.join(&m.file), l.bytes(&m.name)?).map_err(|e| Error::io(e.to_string()))?;
-            }
+            let deps = write_bundle_dir(ctx, &l, &staging, 0).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&staging);
+            })?;
             if dest.exists() {
                 std::fs::remove_dir(&dest).map_err(|e| Error::io(e.to_string()))?;
             }
             std::fs::rename(&staging, &dest).map_err(|e| Error::io(e.to_string()))?;
-            json!({ "members": l.manifest.members.len() })
+            json!({ "members": l.manifest.members.len(), "dependencies": deps })
         }
     };
     let bytes = file_or_dir_bytes(&dest);
@@ -513,6 +533,47 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
         _ => Value::Null,
     };
     Ok(OpOutput::new(json!({ "artifact_id": req.artifact_id, "destination": dest, "format": req.format, "bytes": bytes, "sha256": sha, "details": written })))
+}
+
+/// Artifacts an artifact needs to be used on its own: the dust maps its metadata refers to.
+fn bundle_dependencies(meta: &Value, out: &mut Vec<String>) {
+    match meta {
+        Value::Object(m) => {
+            for (k, v) in m {
+                if k == "dust_map_artifact_id"
+                    && let Some(id) = v.as_str()
+                    && !out.iter().any(|o| o == id)
+                {
+                    out.push(id.to_string());
+                }
+                bundle_dependencies(v, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|v| bundle_dependencies(v, out)),
+        _ => {}
+    }
+}
+
+/// Write an artifact as a bundle directory (manifest, member files and `dependencies/`); returns the dependency IDs.
+fn write_bundle_dir(ctx: &Ctx, l: &crate::store::Loaded, dir: &Path, depth: usize) -> Result<Vec<String>> {
+    std::fs::create_dir_all(dir).map_err(|e| Error::io(e.to_string()))?;
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&l.manifest).unwrap()).map_err(|e| Error::io(e.to_string()))?;
+    for m in &l.manifest.members {
+        if m.is_derived() {
+            continue;
+        }
+        std::fs::write(dir.join(&m.file), l.bytes(&m.name)?).map_err(|e| Error::io(e.to_string()))?;
+    }
+    let mut deps = Vec::new();
+    if depth < 4 {
+        bundle_dependencies(&l.manifest.metadata, &mut deps);
+    }
+    for id in &deps {
+        let dl = ctx.store().load(id, "/artifact_id", &[])?;
+        let name = id.trim_start_matches("sha256:");
+        write_bundle_dir(ctx, &dl, &dir.join(BUNDLE_DEPENDENCIES).join(name), depth + 1)?;
+    }
+    Ok(deps)
 }
 
 /// One population column for CSV export, read on demand. Apparent magnitudes

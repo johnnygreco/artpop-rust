@@ -214,7 +214,7 @@ pub fn ideal(ctx: &Ctx, mut req: IdealRequest) -> Result<OpOutput> {
     let mut extra_arts = Vec::new();
     let l = ctx.store().load(&req.source.artifact_id, "/source/artifact_id", &["source"])?;
     RecipeSource::check_replay_limits(&l, &ctx.exec, ctx.exec.max_memory_bytes, "/source/artifact_id")?;
-    let recipe = RecipeSource::try_load(&l)?;
+    let recipe = RecipeSource::try_load(ctx.store(), &l)?;
     if req.selection.is_all()
         && let Some(rs) = &recipe
     {
@@ -474,7 +474,7 @@ pub fn artificial(ctx: &Ctx, mut req: ArtificialRequest) -> Result<OpOutput> {
     let mut extra_arts = Vec::new();
     let l = ctx.store().load(&req.source.artifact_id, "/source/artifact_id", &["source"])?;
     RecipeSource::check_replay_limits(&l, &ctx.exec, ctx.exec.max_memory_bytes, "/source/artifact_id")?;
-    let recipe = RecipeSource::try_load(&l)?;
+    let recipe = RecipeSource::try_load(ctx.store(), &l)?;
     if req.selection.is_all()
         && !req.include_magnitude_errors
         && let Some(rs) = &recipe

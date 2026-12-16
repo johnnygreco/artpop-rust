@@ -5,7 +5,7 @@ description: Choose astrophysical assumptions, morphology, spatial distributions
 
 Use `artpop-rust simulate --help` to choose a supported model. Anchor the scene in measured positions, photometry and distance where available. Distinguish physical size, angular radius and pixel radius. Check projected axis ratio, angle convention, field coverage and sampling after projection.
 
-Use luminosity or mass normalization consistently. Budget light across components before adding knots, companions or dust. Report changes to evolutionary phases and justify them against data. Draw foreground densities from a comparable sightline, area and limiting magnitude. Label invented values and artistic choices.
+Use luminosity or mass normalization consistently. Budget light across components before adding knots, companions or dust. For dust inside a galaxy, such as lanes, rings or inclined disks, read `astro-dust-extinction` (`artpop-rust agent skills astro-dust-extinction`). It dims each star and the smooth light by the dust in front of them. Report changes to evolutionary phases and justify them against data. Draw foreground densities from a comparable sightline, area and limiting magnitude. Label invented values and artistic choices.
 
 The following optional helpers require a local copy of the skill directory. Skip them when using only the CLI.
 

@@ -152,7 +152,8 @@ pub fn example_kind(id: &str) -> &'static str {
         | "filters.list"
         | "filters.inspect"
         | "system.capabilities"
-        | "system.schema" => "offline",
+        | "system.schema"
+        | "dust.los-build" => "offline",
         _ => "template",
     }
 }
@@ -238,6 +239,32 @@ pub fn example(id: &str) -> Value {
         }),
         "source.inspect" => json!({ "schema_version": "1", "artifact_id": "sha256:..." }),
         "source.query" => json!({ "schema_version": "1", "artifact_id": "sha256:...", "columns": ["x_pixel", "y_pixel", "LSST_i"], "page": { "limit": 10 } }),
+        // An edge-on Sb at 12 Mpc: bulge, thin and thick disks, a dust disk plus a turbulent ring. Runs offline.
+        "dust.los-build" => json!({
+            "schema_version": "1",
+            "geometry": { "width": 1200, "height": 400, "pixel_scale_arcsec": 0.5 },
+            "distance": { "value": 12, "unit": "Mpc" },
+            "inclination_deg": 87.5,
+            "position_angle_deg": 0,
+            "stars": [
+                { "kind": "sersic", "label": "bulge", "effective_radius_pc": 1500, "sersic_index": 1.5, "axis_ratio": 0.65 },
+                { "kind": "disk", "label": "thin", "scale_length_pc": 5000, "scale_height_pc": 350, "outer_edge_pc": 16000, "edge_width_pc": 1000 },
+                { "kind": "disk", "label": "thick", "scale_length_pc": 5000, "scale_height_pc": 1300, "outer_edge_pc": 16000, "edge_width_pc": 1500 }
+            ],
+            "dust": [
+                { "kind": "exponential", "mass_msun": 3e7, "scale_length_pc": 7000, "scale_height_pc": 180, "inner_hole_pc": 2000, "outer_edge_pc": 17000 },
+                { "kind": "ring", "mass_msun": 1e7, "radius_pc": 6000, "width_inner_pc": 1500, "width_outer_pc": 3000, "scale_height_pc": 150, "warp_pc": 40 }
+            ],
+            "turbulence": { "mach": 10, "outer_scale_pc": 800, "inner_scale_pc": 60, "rotation_speed_kms": 240 },
+            "av_levels": [0, 0.25, 0.6, 1, 1.6, 2.4, 3.5, 5, 7, 10, 14, 20, 30, 45],
+            "backend": "auto"
+        }),
+        "dust.map-build" => json!({
+            "schema_version": "1",
+            "av_levels": [0, 1, 3, 10],
+            "light_images": [{ "artifact_id": "sha256:..." }, { "artifact_id": "sha256:..." }, { "artifact_id": "sha256:..." }, { "artifact_id": "sha256:..." }]
+        }),
+        "dust.inspect" => json!({ "schema_version": "1", "map": { "artifact_id": "sha256:..." }, "a_band_over_a_v": 0.36 }),
         "spatial.grid-build" => json!({ "schema_version": "1", "weights_yx": [[0, 1], [2, 3]], "width": 2, "height": 2 }),
         "spatial.sample" => {
             json!({ "schema_version": "1", "distribution": { "kind": "uniform" }, "count": 100000, "geometry": { "width": 501, "height": 501 }, "execution": seed })
@@ -383,6 +410,14 @@ pub fn validate(ctx: &Ctx, mut req: ValidateRequest) -> Result<OpOutput> {
             plan_population(&nested, &pop, &mut plan).map_err(|e| e.under("/request"))?;
         }
         "source.build" => super::source::preflight(&nested, crate::parse_request(resolved.clone(), "/request")?, &mut plan).map_err(|e| e.under("/request"))?,
+        "dust.map-build" => {
+            let (w, h) = super::dust::map_preflight(&nested, &crate::parse_request(resolved.clone(), "/request")?).map_err(|e| e.under("/request"))?;
+            plan = json!({ "width": w, "height": h });
+        }
+        "dust.los-build" => {
+            let (_, _, p) = super::dust::los_preflight(&nested, &crate::parse_request(resolved.clone(), "/request")?).map_err(|e| e.under("/request"))?;
+            plan = json!({ "integrated_rows": [p.rows.0, p.rows.1], "rows_per_batch": p.batch_rows, "raw_row_bytes": p.row_bytes, "output_bytes": p.output_bytes });
+        }
         "simulate" => {
             plan = super::simulate::preflight(&nested, resolved.clone(), super::simulate::Action::Validate).map_err(|e| e.under("/request"))?;
         }
@@ -609,6 +644,18 @@ pub fn citations(ctx: &Ctx, req: CitationsRequest) -> Result<OpOutput> {
             { "topic": "Poisson sampler (PTRS)", "citation": "Hörmann, W. 1993, Insurance: Mathematics and Economics, 12, 39" },
             { "topic": "FITS I/O", "citation": "Pence, W. 1999, ASPC, 172, 487 (CFITSIO)" },
             { "topic": "PARSEC isochrones", "citation": "Bressan, A. et al. 2012, MNRAS, 427, 127" },
+            // Dust model (docs/DUST_MODEL.md): dust maps, dust.los-build and dimming in source.build.
+            { "topic": "Dust: mixed star-dust geometry", "citation": "Witt, A. N., Thronson, H. A. & Capuano, J. M. 1992, ApJ, 393, 611" },
+            { "topic": "Dust: CCM89 extinction law", "citation": "Cardelli, J. A., Clayton, G. C. & Mathis, J. S. 1989, ApJ, 345, 245" },
+            { "topic": "Dust: gas column per E(B-V) (dust_per_av_msun_pc2)", "citation": "Bohlin, R. C., Savage, B. D. & Drake, J. F. 1978, ApJ, 224, 132" },
+            { "topic": "Dust: A_V/N_H and grain models (dust_per_av_msun_pc2)", "citation": "Draine, B. T. 2003, ARA&A, 41, 241; Weingartner, J. C. & Draine, B. T. 2001, ApJ, 548, 296; Draine, B. T. & Li, A. 2007, ApJ, 657, 810" },
+            { "topic": "Dust: Sersic deprojection", "citation": "Prugniel, P. & Simien, F. 1997, A&A, 321, 111; Lima Neto, G. B., Gerbal, D. & Marquez, I. 1999, MNRAS, 309, 481" },
+            { "topic": "Dust: thin and thick stellar disks", "citation": "Yoachim, P. & Dalcanton, J. J. 2006, AJ, 131, 226" },
+            { "topic": "Dust: dust geometry in spiral galaxies", "citation": "Xilouris, E. M. et al. 1999, A&A, 344, 868; Bianchi, S. 2007, A&A, 471, 765" },
+            { "topic": "Dust: dust ring of M104", "citation": "De Looze, I. et al. 2012, MNRAS, 419, 895" },
+            { "topic": "Dust: log-normal turbulent density", "citation": "Padoan, P., Nordlund, A. & Jones, B. J. T. 1997, MNRAS, 288, 145" },
+            { "topic": "Dust: turbulence forcing parameter", "citation": "Federrath, C., Klessen, R. S. & Schmidt, W. 2008, ApJ, 688, L79; Federrath, C. et al. 2010, A&A, 512, A81; Brunt, C. M. 2010, A&A, 513, A67" },
+            { "topic": "Dust: density power spectrum", "citation": "Miville-Deschenes, M.-A. et al. 2010, A&A, 518, L104; Stanimirovic, S. & Lazarian, A. 2001, ApJ, 551, L53" },
         ],
         "bundled_data_provenance": provenance,
         "artifacts": used,

@@ -493,6 +493,25 @@ fn build() -> Vec<OperationDef> {
             "Build a validated probability grid from supplied weights or a model, entirely in Rust."
         ),
         op!(
+            "dust.map-build",
+            dust::MapBuildRequest,
+            dust::map_build,
+            PRODUCE,
+            false,
+            "moderate",
+            "Build a per-pixel A_V distribution map (light fraction behind each extinction level) from per-level light images."
+        ),
+        op!(
+            "dust.los-build",
+            dust::LosBuildRequest,
+            dust::los_build,
+            PRODUCE,
+            false,
+            "heavy",
+            "Integrate 3-D stellar and dust models (rings, disks, turbulence) along every sight line into per-component dust maps and light images."
+        ),
+        op!("dust.inspect", dust::InspectRequest, dust::inspect, QUERY, false, "light", "Summarize a dust map: levels, dusty rows, mean A_V and transmission."),
+        op!(
             "spatial.sample",
             spatial::SampleRequest,
             spatial::sample,

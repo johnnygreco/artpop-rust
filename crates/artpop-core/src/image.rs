@@ -237,6 +237,19 @@ impl Binner {
     }
 }
 
+/// The pixel `(ix, iy)` a point at `(x, y)` is deposited into by [`deposit`] (`None` when it is not deposited).
+/// Anything that looks up per-pixel data for a star (e.g. dust maps) must use this rule so the two agree.
+pub fn pixel_cell(convention: Coordinates, width: usize, height: usize, x: f64, y: f64) -> Option<(usize, usize)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let b = Binner::new(convention, width, height);
+    match convention {
+        Coordinates::PixelCentersV1 => b.xy_centers(x, y),
+        Coordinates::ArtPop012 => b.xy_legacy(x, y),
+    }
+}
+
 /// Classify one block of stars into packed `(tile << 16) | local_idx` in `cells`
 /// while simultaneously accumulating per-tile star counts in `tile_counts`.
 /// Eliminates both the separate counting pass and any division by `tile_len`.
@@ -935,6 +948,20 @@ pub fn overlap(dst: (usize, usize), src: (usize, usize), center: (i64, i64)) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_cell_matches_deposit() {
+        for conv in [Coordinates::PixelCentersV1, Coordinates::ArtPop012] {
+            for i in 0..400 {
+                let (x, y) = (-0.7 + i as f64 * 0.0153, 0.37 + (i % 7) as f64 * 0.61);
+                let (img, st) = deposit(conv, 5, 5, &[x], &[y], None, None, InvalidPolicy::Error).unwrap();
+                match pixel_cell(conv, 5, 5, x, y) {
+                    Some((ix, iy)) => assert_eq!(img.get(ix, iy), 1.0, "{conv:?} ({x}, {y})"),
+                    None => assert_eq!(st.deposited, 0, "{conv:?} ({x}, {y})"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn legacy_edges_match_fast_histogram_probe() {

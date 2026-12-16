@@ -258,6 +258,7 @@ impl CatalogRequest {
                         shape,
                         profile: SmoothProfile::Sersic { r_eff_arcsec, n, ellip, theta_rad: theta },
                         apparent_mag: mags.iter().map(|(b, &m)| (b.clone(), Some(m))).collect(),
+                        dust: None,
                     });
                 }
             }

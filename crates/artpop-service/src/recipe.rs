@@ -826,6 +826,9 @@ pub struct SourceRecipe {
     pub spatial: PositionsRecipe,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_type: Option<String>,
+    /// Per-pixel extinction distribution applied to every star at render time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dust: Option<crate::ops::dust::DustRef>,
 }
 
 /// Loaded compact recipe-backed source (tiny embedded isochrones + recipes).
@@ -843,6 +846,7 @@ pub struct RecipeSource {
     pub recipe: SourceRecipe,
     pub isochrones: Vec<Isochrone>,
     pub grid_weights: Option<WeightGrid>,
+    pub dust: Option<crate::ops::dust::LoadedDust>,
 }
 
 /// Check dimensions before reading weights or allocating the categorical table.
@@ -890,7 +894,7 @@ impl RecipeSource {
         Ok(grid)
     }
 
-    pub fn try_load(l: &Loaded) -> Result<Option<RecipeSource>> {
+    pub fn try_load(store: &crate::store::Store, l: &Loaded) -> Result<Option<RecipeSource>> {
         let Some(val) = l.manifest.metadata.get("source_recipe") else {
             return Ok(None);
         };
@@ -917,6 +921,7 @@ impl RecipeSource {
         } else {
             None
         };
+        let dust = recipe.dust.as_ref().map(|d| crate::ops::dust::LoadedDust::load(store, d, &bands)).transpose()?;
         Ok(Some(RecipeSource {
             render_overlay: l.manifest.metadata.get("render_overlay").map(|_| l.meta("render_overlay")).transpose()?,
             geometry,
@@ -931,6 +936,7 @@ impl RecipeSource {
             recipe,
             isochrones,
             grid_weights,
+            dust,
         }))
     }
 
@@ -999,6 +1005,7 @@ impl RecipeSource {
                 let off = comp.distance_modulus() + comp.extinction[bi];
                 (PreparedIsochrone::new(&iso.initial_mass, &cols), off)
             });
+            let dust = self.dust.as_ref().zip(band_idx).map(|(d, bi)| (d, d.transmissions(bi)));
 
             let n_blocks = n_gen.div_ceil(BLOCK);
             const WAVE_BLOCKS: usize = 8; // 524,288 stars (~12 MiB working set -> L2-resident!)
@@ -1021,8 +1028,8 @@ impl RecipeSource {
                 let res: Result<()> = if let (Some(scale), Some((bp, off))) = (weight_scale, &band_prep) {
                     if uniform {
                         wave_x.par_chunks_mut(BLOCK).zip(wave_y.par_chunks_mut(BLOCK)).zip(wave_w.par_chunks_mut(BLOCK)).enumerate().try_for_each_init(
-                            || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK]),
-                            |(ms, br, mags), (k, ((bx, by), bw))| -> Result<()> {
+                            || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK], vec![0u8; BLOCK]),
+                            |(ms, br, mags, lv), (k, ((bx, by), bw))| -> Result<()> {
                                 let bi = b0 + k;
                                 let len = bx.len();
                                 self.recipe.spatial.fill_raw_block(prep, &self.geometry, bi, bx, by)?;
@@ -1031,6 +1038,10 @@ impl RecipeSource {
                                 bp.eval_column_into(0, &ms[..len], &br[..len], &mut mags[..len]);
                                 let eff_scale = scale * fastmath::pow10_neg04(*off);
                                 fastmath::pow10_neg04_scaled_slice(&mags[..len], eff_scale, bw);
+                                if let Some((d, trans)) = &dust {
+                                    d.levels_into(coords, bx, by, (bi * BLOCK) as u64, &mut lv[..len]);
+                                    d.attenuate(&lv[..len], trans, bw);
+                                }
                                 Ok(())
                             },
                         )
@@ -1042,8 +1053,8 @@ impl RecipeSource {
                             .zip(wave_m.par_chunks_mut(BLOCK))
                             .enumerate()
                             .try_for_each_init(
-                                || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK]),
-                                |(ms, br, mags), (k, (((bx, by), bw), bm))| -> Result<()> {
+                                || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK], vec![0u8; BLOCK]),
+                                |(ms, br, mags, lv), (k, (((bx, by), bw), bm))| -> Result<()> {
                                     let bi = b0 + k;
                                     let len = bx.len();
                                     self.recipe.spatial.fill_raw_block(prep, &self.geometry, bi, bx, by)?;
@@ -1055,6 +1066,10 @@ impl RecipeSource {
                                     bp.eval_column_into(0, &ms[..len], &br[..len], &mut mags[..len]);
                                     let eff_scale = scale * fastmath::pow10_neg04(*off);
                                     fastmath::pow10_neg04_scaled_slice(&mags[..len], eff_scale, bw);
+                                    if let Some((d, trans)) = &dust {
+                                        d.levels_into(coords, bx, by, (bi * BLOCK) as u64, &mut lv[..len]);
+                                        d.attenuate(&lv[..len], trans, bw);
+                                    }
                                     Ok(())
                                 },
                             )
@@ -1114,6 +1129,9 @@ impl RecipeSource {
         let mut bw = Vec::new();
         let mut br = Vec::new();
         let mut mags = Vec::new();
+        let mut lv = Vec::new();
+        let mut gen_index = 0u64;
+        let dust = self.dust.as_ref().zip(band_idx).map(|(d, bi)| (d, d.transmissions(bi)));
         for (ci, (comp, (rec, iso))) in self.recipe.pop_components.iter().zip(self.recipe.pop_recipes.iter().zip(&self.isochrones)).enumerate() {
             let _ = ci;
             let band_prep = band_idx.map(|bi| {
@@ -1134,7 +1152,13 @@ impl RecipeSource {
                     bp.eval_column_into(0, ms, &br, &mut mags);
                     let eff_scale = scale * fastmath::pow10_neg04(*off);
                     fastmath::pow10_neg04_scaled_slice(&mags, eff_scale, &mut bw);
+                    if let Some((d, trans)) = &dust {
+                        lv.resize(len, 0);
+                        d.levels_into(coords, &bx, &by, gen_index, &mut lv);
+                        d.attenuate(&lv, trans, &mut bw);
+                    }
                 }
+                gen_index += len as u64;
                 if uniform {
                     dep.push_chunk(&bx, &by, weight_scale.map(|_| bw.as_slice()), None, invalid)?;
                 } else if policy == OutsidePolicy::Drop {
@@ -1233,6 +1257,7 @@ impl RecipeSource {
         let cols: Vec<&[f64]> = band_specs.iter().map(|&(bi, _)| iso.mags[bi].as_slice()).collect();
         let prep_iso = PreparedIsochrone::new(&iso.initial_mass, &cols);
         let eff_scales: Vec<f64> = band_specs.iter().map(|&(bi, scale)| scale * fastmath::pow10_neg04(comp.distance_modulus() + comp.extinction[bi])).collect();
+        let dust_trans: Option<Vec<Vec<f64>>> = self.dust.as_ref().map(|d| band_specs.iter().map(|&(bi, _)| d.transmissions(bi)).collect());
 
         let n_blocks = n_gen.div_ceil(BLOCK);
         const WAVE_BLOCKS: usize = 8; // 524,288 stars (~20 MiB working set)
@@ -1261,26 +1286,32 @@ impl RecipeSource {
             let w_ptrs: Vec<WPtr> = wave_ws.iter_mut().map(|v| WPtr(v.as_mut_ptr())).collect();
             let res: Result<()> = if uniform {
                 wave_x.par_chunks_mut(BLOCK).zip(wave_y.par_chunks_mut(BLOCK)).enumerate().try_for_each_init(
-                    || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK]),
-                    |(ms, br, mags), (k, (bx, by))| -> Result<()> {
+                    || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK], vec![0u8; BLOCK]),
+                    |(ms, br, mags, lv), (k, (bx, by))| -> Result<()> {
                         let bi = b0 + k;
                         let len = bx.len();
                         let start = k * BLOCK;
                         self.recipe.spatial.fill_raw_block(prep, &self.geometry, bi, bx, by)?;
                         pop_sampler.sample_block(pop_seed, "population.mass", &pop_keys, bi, &mut ms[..len]);
                         prep_iso.brackets_into(&ms[..len], &mut br[..len]);
+                        if let Some(d) = &self.dust {
+                            d.levels_into(coords, bx, by, (bi * BLOCK) as u64, &mut lv[..len]);
+                        }
                         for (b_i, ptr) in w_ptrs.iter().enumerate() {
                             prep_iso.eval_column_into(b_i, &ms[..len], &br[..len], &mut mags[..len]);
                             let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), len) };
                             fastmath::pow10_neg04_scaled_slice(&mags[..len], eff_scales[b_i], dst);
+                            if let (Some(d), Some(dt)) = (&self.dust, &dust_trans) {
+                                d.attenuate(&lv[..len], &dt[b_i], dst);
+                            }
                         }
                         Ok(())
                     },
                 )
             } else {
                 wave_x.par_chunks_mut(BLOCK).zip(wave_y.par_chunks_mut(BLOCK)).zip(wave_m.par_chunks_mut(BLOCK)).enumerate().try_for_each_init(
-                    || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK]),
-                    |(ms, br, mags), (k, ((bx, by), bm))| -> Result<()> {
+                    || (vec![0.0f64; BLOCK], vec![0u32; BLOCK], vec![0.0f64; BLOCK], vec![0u8; BLOCK]),
+                    |(ms, br, mags, lv), (k, ((bx, by), bm))| -> Result<()> {
                         let bi = b0 + k;
                         let len = bx.len();
                         let start = k * BLOCK;
@@ -1290,10 +1321,16 @@ impl RecipeSource {
                         }
                         pop_sampler.sample_block(pop_seed, "population.mass", &pop_keys, bi, &mut ms[..len]);
                         prep_iso.brackets_into(&ms[..len], &mut br[..len]);
+                        if let Some(d) = &self.dust {
+                            d.levels_into(coords, bx, by, (bi * BLOCK) as u64, &mut lv[..len]);
+                        }
                         for (b_i, ptr) in w_ptrs.iter().enumerate() {
                             prep_iso.eval_column_into(b_i, &ms[..len], &br[..len], &mut mags[..len]);
                             let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), len) };
                             fastmath::pow10_neg04_scaled_slice(&mags[..len], eff_scales[b_i], dst);
+                            if let (Some(d), Some(dt)) = (&self.dust, &dust_trans) {
+                                d.attenuate(&lv[..len], &dt[b_i], dst);
+                            }
                         }
                         Ok(())
                     },
@@ -1527,6 +1564,10 @@ impl RecipeSource {
                     _ => {}
                 }
             }
+        }
+        if let Some(d) = &self.dust {
+            // Same key as rendering: the star's index in the generated sequence.
+            d.add_extinction(self.geometry.coordinates, &pos.x, &pos.y, |j| kept_lookup.map_or(j as u64, |k| k[j]), &mut mags);
         }
         let labels = match (&self.labels, label_vals) {
             (Some(lab), Some(vals)) => Some((lab.clone(), vals)),

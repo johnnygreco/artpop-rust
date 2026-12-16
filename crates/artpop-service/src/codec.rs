@@ -396,8 +396,11 @@ pub struct SmoothComponent {
     pub integrate_pixels: bool,
     /// Unit-amplitude model in pixel coordinates (amplitude set at render time).
     pub shape: Model,
-    /// Apparent integrated magnitude of the unresolved light, per band.
+    /// Apparent integrated magnitude of the unresolved light, per band (before `dust`).
     pub apparent_mag: IndexMap<String, Option<f64>>,
+    /// Dust map dimming this light by each pixel's mean transmission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dust: Option<crate::ops::dust::DustRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,7 +525,7 @@ pub fn load_source(ctx: &Ctx, id: &str, pointer: &str) -> Result<SourceData> {
 /// Load a source reading only the requested columns (shared by `Ctx` and parallel loaders).
 pub fn load_source_from_store(store: &crate::store::Store, id: &str, pointer: &str, load: &SourceLoad, max_grid_pixels: u64) -> Result<SourceData> {
     let l = store.load(id, pointer, &["source"])?;
-    if let Some(rs) = crate::recipe::RecipeSource::try_load(&l)? {
+    if let Some(rs) = crate::recipe::RecipeSource::try_load(store, &l)? {
         return rs.materialize(load, max_grid_pixels);
     }
     read_source_columns(&l, load)

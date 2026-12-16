@@ -420,6 +420,7 @@ fn prepare_population(
         source.outside,
         source.label_type.as_deref(),
         source.smooth_light,
+        None,
         grid_budget,
     )
     .map_err(|e| e.under("/source"))?;
@@ -1255,7 +1256,7 @@ fn execute_plan(ctx: &Ctx, mut req: Plan, camera: Camera) -> Result<OpOutput> {
         }
         Input::Stored(source) => {
             let id = source.manifest.artifact_id.clone();
-            let (prepared, mut summary) = if let Some(rs) = RecipeSource::try_load(&source)? {
+            let (prepared, mut summary) = if let Some(rs) = RecipeSource::try_load(ctx.store(), &source)? {
                 let prep = rs.recipe.spatial.prepare(rs.grid_weights.as_ref(), ctx.exec.max_grid_pixels)?;
                 let summary = recipe_source_summary(&rs);
                 (PreparedSource::Recipe(Box::new(rs), prep), summary)

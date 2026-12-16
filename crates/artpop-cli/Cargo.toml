@@ -21,3 +21,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 [dev-dependencies]
 rmcp = { version = "3.5", default-features = false, features = ["client", "transport-child-process"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process"] }
+
+[features]
+# Optional GPU line-of-sight dust pass (off by default; the CPU path is canonical).
+gpu = ["artpop-service/gpu"]

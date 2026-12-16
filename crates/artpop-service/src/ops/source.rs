@@ -325,6 +325,11 @@ pub struct BuildRequest {
     /// Carry unresolved light as smooth components (default true).
     #[serde(default = "yes")]
     pub smooth_light: bool,
+    /// Per-pixel line-of-sight extinction distribution (a `dust_map` from `dust.map-build`): each resolved
+    /// star draws its own `A_V` from its pixel, and smooth light is dimmed by the pixel's mean transmission.
+    /// Adds to the population's uniform `extinction_mag`. Population sources only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dust: Option<crate::ops::dust::DustSpec>,
 }
 
 /// Store a source (consumed: its columns move into the artifact).
@@ -361,6 +366,9 @@ fn check_input(ctx: &Ctx, req: &BuildRequest) -> Result<Option<SourceData>> {
     if req.catalog.is_some() || req.inline_stars.is_some() {
         if req.spatial_model.is_some() {
             return Err(Error::invalid("/spatial_model", "Catalog and inline star sources already have positions. Omit spatial_model."));
+        }
+        if req.dust.is_some() {
+            return Err(Error::invalid("/dust", "Dust maps apply to population sources; catalog magnitudes are already observed."));
         }
         if let Some(cat) = &req.catalog {
             return catalog_source(ctx, cat, req).map(Some);
@@ -410,6 +418,9 @@ pub(super) fn preflight_spatial(
 
 pub(super) fn preflight(ctx: &Ctx, req: BuildRequest, report: &mut Value) -> Result<()> {
     check_input(ctx, &req)?;
+    if let Some(d) = &req.dust {
+        crate::ops::dust::check_map_shape(ctx, d, &req.geometry)?;
+    }
     if let (Some(PopulationInput::Build(pop)), Some(model)) = (&req.population, &req.spatial_model) {
         let meta = preflight_spatial(ctx, model, &req.geometry, req.offset_pixels, req.outside, pop, ctx.exec.max_memory_bytes, report)?;
         report["spatial_model"] = meta;
@@ -476,6 +487,7 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
             req.outside,
             req.label_type.as_deref(),
             req.smooth_light,
+            req.dust.as_ref(),
             ctx.exec.max_memory_bytes,
         )?;
         timings.lap("sample_and_assemble");
@@ -494,7 +506,9 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
             &rs.isochrones,
             rs.grid_weights.as_ref(),
         );
-        let r = ctx.put("source", meta, members, vec![pop_id.clone()])?;
+        let mut inputs = vec![pop_id.clone()];
+        inputs.extend(req.dust.as_ref().map(|d| d.map.artifact_id.clone()));
+        let r = ctx.put("source", meta, members, inputs)?;
         timings.lap("store");
         res["timings_ms"] = timings.json();
         res["source_artifact_id"] = json!(r.artifact_id);
@@ -530,7 +544,9 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
     let s = population_source(ctx, &population, &pop_id, &model, &req)?;
     timings.lap("sample_and_assemble");
     let mut res = source_summary(&s);
-    let r = put_source(ctx, s, vec![pop_id.clone()])?;
+    let mut inputs = vec![pop_id.clone()];
+    inputs.extend(req.dust.as_ref().map(|d| d.map.artifact_id.clone()));
+    let r = put_source(ctx, s, inputs)?;
     timings.lap("store");
     res["timings_ms"] = timings.json();
     res["source_artifact_id"] = json!(r.artifact_id);
@@ -926,12 +942,15 @@ pub fn build_recipe_source(
     outside: OutsidePolicy,
     label_type: Option<&str>,
     smooth_light: bool,
+    dust_spec: Option<&crate::ops::dust::DustSpec>,
     grid_budget: u64,
 ) -> Result<(crate::recipe::RecipeSource, crate::recipe::PreparedSpatial)> {
     let n = rp.num_stars;
     let d0 = rp.components[0].distance_pc;
     let single = rp.components.iter().all(|c| (c.distance_pc - d0).abs() <= 1e-9 * d0);
     let seed = if n > 0 { ctx.seed()? } else { artpop_core::rng::Seed(0) };
+    let dust_loaded = dust_spec.map(|d| crate::ops::dust::resolve(ctx, d, &rp.filters, g, seed)).transpose()?;
+    let dust = dust_loaded.as_ref().map(|(r, _)| r.clone());
     // Storage policy and photometric bands change artifact IDs, never the spatial draw.
     let (rec_opt, grid_weights, profile, shape, model_meta) = build_spatial_recipe(
         ctx,
@@ -1005,7 +1024,7 @@ pub fn build_recipe_source(
                             (f.clone(), m)
                         })
                         .collect();
-                    smooth.push(SmoothComponent { integrate_pixels: false, component_id: c.id, label: c.label.clone(), profile: pr.clone(), shape: sh.clone(), apparent_mag: mags });
+                    smooth.push(SmoothComponent { integrate_pixels: false, component_id: c.id, label: c.label.clone(), profile: pr.clone(), shape: sh.clone(), apparent_mag: mags, dust: dust.clone() });
                 }
                 _ => ctx.warn("SMOOTH_LIGHT_SKIPPED", format!("Component {} has unresolved light but the {} model has no analytic smooth profile; render it with image.smooth or use sersic/plummer/uniform.", c.id, model_meta["kind"])),
             }
@@ -1016,6 +1035,7 @@ pub fn build_recipe_source(
         pop_recipes: rp.recipes.clone(),
         spatial: spatial_rec,
         label_type: label_type.map(String::from),
+        dust: dust.clone(),
     };
     let rs = crate::recipe::RecipeSource {
         render_overlay: None,
@@ -1031,6 +1051,7 @@ pub fn build_recipe_source(
         recipe: source_recipe,
         isochrones: rp.isochrones.clone(),
         grid_weights,
+        dust: dust_loaded.map(|(r, m)| crate::ops::dust::LoadedDust::from_map(&r, m, &rp.filters)).transpose()?,
     };
     Ok((rs, prep))
 }
@@ -1590,7 +1611,10 @@ fn population_source(ctx: &Ctx, p: &Population, pop_id: &str, model: &SpatialMod
     let n = p.num_stars();
     let d0 = p.components[0].distance_pc;
     let single = p.components.iter().all(|c| (c.distance_pc - d0).abs() <= 1e-9 * d0);
-    let draws = if n > 0 { Some(spatial::Draws { seed: ctx.seed()?, stage: "source.position", keys: &[] }) } else { None };
+    let seed = if n > 0 { ctx.seed()? } else { artpop_core::rng::Seed(0) };
+    let draws = if n > 0 { Some(spatial::Draws { seed, stage: "source.position", keys: &[] }) } else { None };
+    let dust_loaded = req.dust.as_ref().map(|d| crate::ops::dust::resolve(ctx, d, &p.filters, g, seed)).transpose()?;
+    let dust = dust_loaded.as_ref().map(|(r, _)| r.clone());
     let (positions, profile, shape, model_meta) =
         sample_spatial(ctx, model, n, g, (req.offset_pixels[0], req.offset_pixels[1]), req.outside, if single { Some(d0) } else { None }, draws)?;
     let (generated, outside) = (positions.generated, positions.outside_count());
@@ -1620,6 +1644,11 @@ fn population_source(ctx: &Ctx, p: &Population, pop_id: &str, model: &SpatialMod
             })
             .collect()
     };
+    let mut mags = mags;
+    if let Some((r, m)) = dust_loaded {
+        let ld = crate::ops::dust::LoadedDust::from_map(&r, m, &p.filters)?;
+        ld.add_extinction(g.coordinates, &positions.x, &positions.y, |j| idx[j] as u64, &mut mags);
+    }
     let labels = match req.label_type.as_deref() {
         None => None,
         Some("phases") => {
@@ -1644,7 +1673,7 @@ fn population_source(ctx: &Ctx, p: &Population, pop_id: &str, model: &SpatialMod
             match (&profile, &shape) {
                 (Some(pr), Some(sh)) => {
                     let mags: IndexMap<String, Option<f64>> = p.filters.iter().enumerate().map(|(b, f)| (f.clone(), p.unresolved_apparent_mag(c.id, b))).collect();
-                    smooth.push(SmoothComponent { integrate_pixels: false, component_id: c.id, label: c.label.clone(), profile: pr.clone(), shape: sh.clone(), apparent_mag: mags });
+                    smooth.push(SmoothComponent { integrate_pixels: false, component_id: c.id, label: c.label.clone(), profile: pr.clone(), shape: sh.clone(), apparent_mag: mags, dust: dust.clone() });
                 }
                 _ => ctx.warn("SMOOTH_LIGHT_SKIPPED", format!("Component {} has unresolved light but the {} model has no analytic smooth profile; render it with image.smooth or use sersic/plummer/uniform.", c.id, model_meta["kind"])),
             }
