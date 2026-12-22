@@ -1,7 +1,7 @@
 //! Optional sky context for a simulation. The retained target
 //! stays reusable. The observation records the field recipe and any CSV digest.
 use super::catalog::{CatalogRequest, CatalogSource, SceneCsv};
-use super::image::{SmoothUnits, render_smooth_components};
+use super::image::{SmoothBackend, SmoothUnits, render_smooth_components};
 use super::simulate::ObservationSpec;
 use crate::{Ctx, codec::SourceData, store::Store, types::Geometry};
 use artpop_core::{
@@ -284,7 +284,8 @@ impl Field {
     pub(super) fn finish(&self, store: &Store, i: usize, band: &str, units: &SmoothUnits, image: &mut Image) -> Result<f64> {
         let mut flux = 0.;
         for c in &self.catalogs {
-            let components = render_smooth_components(store, &c.smooth, &c.geometry, band, None, units, image)?;
+            // Field galaxies cover a few pixels each, far too little work for a GPU dispatch.
+            let components = render_smooth_components(&SmoothBackend::cpu(), store, &c.smooth, &c.geometry, band, None, units, image)?;
             flux += smooth_flux(&components);
         }
         if !self.av.is_empty() {

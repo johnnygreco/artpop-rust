@@ -406,6 +406,11 @@ pub fn validate(ctx: &Ctx, mut req: ValidateRequest) -> Result<OpOutput> {
     // tables, never samples a population, renders an image or writes artifacts.
     let nested =
         Ctx { svc: ctx.svc, exec: exec.clone(), operation: d.id, warnings: Default::default(), seed_used: Default::default(), data_ids: Default::default() };
+    for field in ["backend", "smooth_backend"] {
+        if resolved[field] == "gpu" {
+            super::dust::Backend::Gpu.check(&format!("/request/{field}"))?;
+        }
+    }
     let mut plan = Value::Null;
     match d.id {
         "telescope.fetch" => {

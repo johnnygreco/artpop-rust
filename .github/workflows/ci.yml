@@ -96,6 +96,10 @@ jobs:
       - name: Clippy (all targets, warnings denied)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Clippy with the optional GPU feature (no GPU needed)
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --workspace --all-targets --features artpop-cli/gpu -- -D warnings
+
       - name: Workspace tests
         run: cargo test --locked --workspace
 

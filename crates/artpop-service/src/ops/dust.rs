@@ -564,6 +564,20 @@ pub enum Backend {
     Auto,
 }
 
+impl Backend {
+    pub(crate) fn is_cpu(&self) -> bool {
+        *self == Backend::Cpu
+    }
+
+    /// Reject an explicit `gpu` at `pointer` in builds without the feature.
+    pub(crate) fn check(self, pointer: &str) -> Result<()> {
+        if self == Backend::Gpu && cfg!(not(feature = "gpu")) {
+            return Err(Error::invalid(pointer, "This build has no GPU support; rebuild artpop-rust with `--features gpu` or use backend cpu/auto."));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LosBuildRequest {
@@ -832,7 +846,10 @@ fn integrate(
         }
     }
     #[cfg(not(feature = "gpu"))]
-    let _ = (ctx, backend);
+    {
+        backend.check("/backend")?;
+        let _ = ctx;
+    }
     Ok((artpop_core::dust_los::integrate_rows_cpu(m, r0, r1)?, json!({ "kind": "cpu", "precision": "f64", "threads": rayon::current_num_threads() })))
 }
 

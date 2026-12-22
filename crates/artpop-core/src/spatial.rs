@@ -13,6 +13,9 @@ use crate::rng::{Seed, par_blocks2};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
 /// Pixel coordinate convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 pub enum Coordinates {
@@ -297,6 +300,16 @@ enum PreparedKind {
         half_y: f64,
     },
     Sum,
+}
+
+/// Where [`PreparedModel::add_smooth_row_range`] integrates pixels: within `radius` of the center, refining cells
+/// closer to it than 1.5 cell sides in `metric`.
+struct Core {
+    x0: f64,
+    y0: f64,
+    metric: [f64; 4],
+    radius: f64,
+    min_side: f64,
 }
 
 pub struct PreparedModel {
@@ -1164,17 +1177,52 @@ impl PreparedModel {
         gl16_panels(lo, hi, &cuts, &chord)
     }
 
-    fn add_compact_row(&self, y: f64, start: usize, out: &mut [f64]) -> f64 {
-        let mut project = |x0: f64, y0: f64, c: f64, s: f64, r: f64, h: f64| {
-            let mut sum = 0.;
-            for (i, dst) in out.iter_mut().enumerate() {
-                let value = self.projected_pixel((start + i) as f64 - x0, y - y0, c, s, r, h);
-                *dst += value;
-                sum += value;
+    /// Axes `(x0, y0, cos, sin, r, h)` of thin profiles that [`Self::projected_pixel`] integrates over every pixel.
+    fn projected_axes(&self) -> Option<(f64, f64, f64, f64, f64, f64)> {
+        match self.kind {
+            PreparedKind::King { x0, y0, c_r, s_r, neg_s_b, c_b, .. } => {
+                let minor = 1. / neg_s_b.hypot(c_b);
+                let q = minor * c_r.hypot(s_r);
+                let r = minor / q;
+                (q < 0.08 && minor <= 6.).then_some((x0, y0, c_r * r, s_r * r, r, minor))
             }
-            sum
-        };
+            PreparedKind::Disk { x0, y0, scale_radius, cos_t, sin_t, proj, .. } => {
+                let height = self.projected_height()?;
+                (height.min(scale_radius) <= 6. && (matches!(proj, DiskProjection::EdgeOn) || height < 0.08 * scale_radius)).then_some((
+                    x0,
+                    y0,
+                    cos_t,
+                    sin_t,
+                    scale_radius,
+                    height,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Scale of a disk along its projected minor axis (pixels).
+    fn projected_height(&self) -> Option<f64> {
+        let PreparedKind::Disk { scale_radius, inv_hz, proj, .. } = self.kind else { return None };
+        Some(match proj {
+            DiskProjection::FaceOn => scale_radius,
+            DiskProjection::EdgeOn => 1. / inv_hz,
+            DiskProjection::InclinedLow { inv_cos, .. } => scale_radius / inv_cos,
+            DiskProjection::InclinedHigh { inv_sin, .. } => 1. / (inv_sin * inv_hz),
+        })
+    }
+
+    /// Sharp central region whose pixels are integrated rather than point-sampled.
+    fn core(&self) -> Option<Core> {
         let (x0, y0, minor, metric, radius) = match self.kind {
+            PreparedKind::Sersic { x0, y0, c_r, s_r, neg_s_b, c_b, .. } => {
+                let minor = 1.0 / neg_s_b.hypot(c_b);
+                let q = minor * c_r.hypot(s_r);
+                // Distances in the circularized profile, scaled to minor-axis
+                // pixels. Bound the refinement work for nearly singular ellipses.
+                let metric = [c_r * minor, s_r * minor, neg_s_b * minor, c_b * minor];
+                return Some(Core { x0, y0, metric, radius: (8.0 / q.sqrt()).min(48.0), min_side: (minor * 1e-4).clamp(1e-20, 1e-6) });
+            }
             PreparedKind::Plummer { x0, y0, scale_radius, .. } => (x0, y0, scale_radius, [0.5, 0., 0., 0.5], 12.),
             PreparedKind::Spiral { x0, y0, c_r, s_r, neg_s_b, c_b, .. } => {
                 let minor = 1. / neg_s_b.hypot(c_b);
@@ -1185,30 +1233,34 @@ impl PreparedModel {
             PreparedKind::King { x0, y0, c_r, s_r, neg_s_b, c_b, .. } => {
                 let minor = 1. / neg_s_b.hypot(c_b);
                 let q = minor * c_r.hypot(s_r);
-                if q < 0.08 && minor <= 6. {
-                    let r = minor / q;
-                    return project(x0, y0, c_r * r, s_r * r, r, minor);
-                }
                 (x0, y0, minor, [c_r, s_r, neg_s_b, c_b].map(|x| x * minor * 0.5), (12. / q).min(128.))
             }
-            PreparedKind::Disk { x0, y0, scale_radius, inv_hz, cos_t, sin_t, proj, .. } => {
-                let height = match proj {
-                    DiskProjection::FaceOn => scale_radius,
-                    DiskProjection::EdgeOn => 1. / inv_hz,
-                    DiskProjection::InclinedLow { inv_cos, .. } => scale_radius / inv_cos,
-                    DiskProjection::InclinedHigh { inv_sin, .. } => 1. / (inv_sin * inv_hz),
-                };
+            PreparedKind::Disk { x0, y0, scale_radius, cos_t, sin_t, .. } => {
+                let height = self.projected_height()?;
                 let minor = height.min(scale_radius);
-                if minor <= 6. && (matches!(proj, DiskProjection::EdgeOn) || height < 0.08 * scale_radius) {
-                    return project(x0, y0, cos_t, sin_t, scale_radius, height);
-                }
                 let a = 0.5 * minor / scale_radius;
                 let b = 0.5 * minor / height;
                 (x0, y0, minor, [a * cos_t, a * sin_t, -b * sin_t, b * cos_t], (12. * height.max(scale_radius) / minor).min(256.))
             }
-            _ => return self.add_row_range(y, start, out),
+            _ => return None,
         };
-        if minor > 6.0 || (y - y0).abs() > radius {
+        (minor <= 6.0).then_some(Core { x0, y0, metric, radius, min_side: (minor * 0.1).max(1e-14) })
+    }
+
+    fn add_compact_row(&self, y: f64, start: usize, out: &mut [f64]) -> f64 {
+        if let Some((x0, y0, c, s, r, h)) = self.projected_axes() {
+            let mut sum = 0.;
+            for (i, dst) in out.iter_mut().enumerate() {
+                let value = self.projected_pixel((start + i) as f64 - x0, y - y0, c, s, r, h);
+                *dst += value;
+                sum += value;
+            }
+            return sum;
+        }
+        let Some(Core { x0, y0, metric, radius, min_side }) = self.core() else {
+            return self.add_row_range(y, start, out);
+        };
+        if (y - y0).abs() > radius {
             return self.add_row_range(y, start, out);
         }
         let left = ((x0 - radius).ceil() as usize).saturating_sub(start).min(out.len());
@@ -1218,7 +1270,7 @@ impl PreparedModel {
         for (j, dst) in out[left..right].iter_mut().enumerate() {
             let dx = (start + left + j) as f64 - x0;
             let dy = y - y0;
-            let value = Self::integrate_core(dx, dy, 1., (minor * 0.1).max(1e-14), metric, &eval);
+            let value = Self::integrate_core(dx, dy, 1., min_side, metric, &eval);
             *dst += value;
             total += value;
         }
@@ -1232,18 +1284,13 @@ impl PreparedModel {
         let PreparedKind::Sersic { x0, y0, c_r, s_r, neg_s_b, c_b, amplitude, neg_bn, pow, .. } = self.kind else {
             return self.add_compact_row(y, x_start, out);
         };
-        let minor = 1.0 / neg_s_b.hypot(c_b);
-        let q = minor * c_r.hypot(s_r);
-        let radius = (8.0 / q.sqrt()).min(48.0);
+        let Some(Core { metric, radius, min_side, .. }) = self.core() else { unreachable!() };
         if (y - y0).abs() > radius {
             return self.add_row_range(y, x_start, out);
         }
         let left = ((x0 - radius).ceil() as usize).saturating_sub(x_start).min(out.len());
         let right = ((x0 + radius + 1.0).floor() as usize).saturating_sub(x_start).min(out.len());
         let mut total = self.add_row_range(y, x_start, &mut out[..left]) + self.add_row_range(y, x_start + right, &mut out[right..]);
-        // Distances in the circularized profile, scaled to minor-axis
-        // pixels. Bound the refinement work for nearly singular ellipses.
-        let metric = [c_r * minor, s_r * minor, neg_s_b * minor, c_b * minor];
         // Work in offsets throughout. Adding subpixel displacements to a
         // large absolute coordinate can erase very compact profiles.
         let eval = |dx: f64, dy: f64| {
@@ -1251,7 +1298,6 @@ impl PreparedModel {
             let v = dx.mul_add(neg_s_b, dy * c_b);
             amplitude * fastmath::exp_f64(neg_bn * (sersic_z_pow(u.mul_add(u, v * v), pow) - 1.0))
         };
-        let min_side = (minor * 1e-4).clamp(1e-20, 1e-6);
         for (j, dst) in out[left..right].iter_mut().enumerate() {
             let x = (x_start + left + j) as f64;
             let value = Self::integrate_core(x - x0, y - y0, 1.0, min_side, metric, &eval);

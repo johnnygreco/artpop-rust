@@ -13,4 +13,6 @@ The following optional helpers require a local copy of the skill directory. Skip
 - `python3 scripts/galaxy_structure.py --help` for seeded morphological detail. Bound the whole scene and verify per-band totals, radii and preserved point sources.
 - `uv run scripts/match_psf.py --help` for measuring stellar widths in real images.
 
+Unresolved light from inclined disks is integrated along every sight line, so large frames can take tens of seconds per band. A build with the optional `gpu` feature renders Sérsic, spiral and disk light on the GPU: set `smooth_backend` to `gpu` or `auto` (`artpop-rust simulate --help smooth_backend`). For grids evaluated from a model use `backend` (`artpop-rust spatial grid-build --help backend`). `auto` uses the GPU only for work large enough to repay its start-up, and falls back to the CPU with a warning. The CPU is canonical. GPU light is f32, agrees to about 1e-5 of the peak and is marked in each component's `backend`, so its artifacts have different identifiers.
+
 Keep the input catalog, seed and helper settings. Check a small crop against the parent model before expanding the field.

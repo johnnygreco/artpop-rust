@@ -4,6 +4,7 @@
 use crate::codec::{
     SmoothProfile, SourceData, SourceLoad, image_member, image_member_owned, load_isochrone, load_population, load_source, load_source_with, read_image,
 };
+use crate::ops::dust::Backend;
 use crate::ops::population::{MagFrame, population_mask, population_numeric};
 use crate::ops::source::{smooth_amplitude, source_mask};
 use crate::store::Member;
@@ -291,8 +292,46 @@ pub enum SmoothUnits<'a> {
     Counts { instrument: &'a Instrument, exposure_s: f64, zpt: f64 },
 }
 
+/// Backend for the smooth-light profiles of one request.
+pub struct SmoothBackend {
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    requested: Backend,
+    /// Why `auto` fell back to the CPU, reported once per request.
+    fallback: std::sync::Mutex<Option<String>>,
+}
+
+impl SmoothBackend {
+    /// The canonical f64 path.
+    pub fn cpu() -> SmoothBackend {
+        SmoothBackend { requested: Backend::Cpu, fallback: std::sync::Mutex::new(None) }
+    }
+
+    pub fn new(requested: Backend, pointer: &str) -> Result<SmoothBackend> {
+        requested.check(pointer)?;
+        Ok(SmoothBackend { requested, fallback: std::sync::Mutex::new(None) })
+    }
+
+    /// An error for `gpu`; a note for `auto`, which continues on the CPU.
+    #[cfg(feature = "gpu")]
+    fn failed(&self, e: Error) -> Result<()> {
+        if self.requested == Backend::Gpu {
+            return Err(e);
+        }
+        self.fallback.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e.message);
+        Ok(())
+    }
+
+    /// Emit the fallback warning, if any.
+    pub fn warn(&self, ctx: &Ctx) {
+        if let Some(m) = self.fallback.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            ctx.warn("GPU_UNAVAILABLE", format!("GPU smooth-light rendering failed, using the CPU: {m}"));
+        }
+    }
+}
+
 /// Add a source's smooth components in `band` to `image`; returns diagnostics.
 pub fn render_smooth(
+    backend: &SmoothBackend,
     store: &crate::store::Store,
     s: &SourceData,
     band: &str,
@@ -300,7 +339,7 @@ pub fn render_smooth(
     units: &SmoothUnits,
     image: &mut Image,
 ) -> Result<Vec<Value>> {
-    render_smooth_components(store, &s.smooth, &s.geometry, band, components, units, image)
+    render_smooth_components(backend, store, &s.smooth, &s.geometry, band, components, units, image)
 }
 
 /// Add explicit smooth components in `band` to `image` (shared by materialized
@@ -309,8 +348,11 @@ pub fn render_smooth(
 /// Evaluates every smooth component strictly inside its clipped support bounding
 /// box and accumulates across parallel 64-row strips directly into `image.data`
 /// (zero full-frame temporary allocations, deterministic pixel addition order
-/// and deterministic `captured_in_frame` totals).
+/// and deterministic `captured_in_frame` totals). A GPU backend evaluates the
+/// supported profiles in blocks of rows; everything else is shared.
+#[allow(clippy::too_many_arguments)]
 pub fn render_smooth_components(
+    backend: &SmoothBackend,
     store: &crate::store::Store,
     smooth: &[crate::codec::SmoothComponent],
     geometry: &Geometry,
@@ -477,8 +519,25 @@ pub fn render_smooth_components(
         return Ok(diag);
     }
 
+    /// An item's rows of the current block evaluated on the GPU, as multiples of `scale`.
+    struct GpuRows {
+        y0: usize,
+        scale: f64,
+        values: Vec<f32>,
+    }
+
     // Add one item's contribution on row `y` into `dst` (the item's `x0..x1` span); returns its sum.
-    let add_item = |it: &ActiveItem, y: usize, dst: &mut [f64]| -> f64 {
+    let add_item = |it: &ActiveItem, gpu: Option<&GpuRows>, y: usize, dst: &mut [f64]| -> f64 {
+        if let Some(g) = gpu {
+            let src = &g.values[(y - g.y0) * dst.len()..][..dst.len()];
+            let mut s = 0.0;
+            for (d, &v) in dst.iter_mut().zip(src) {
+                let v = f64::from(v) * g.scale;
+                *d += v;
+                s += v;
+            }
+            return s;
+        }
         match it.kind {
             ItemKind::Analytic { integrate, model: ref pm } => {
                 if integrate {
@@ -506,61 +565,125 @@ pub fn render_smooth_components(
     };
 
     const STRIP_ROWS: usize = 64;
-    let strip_sums: Vec<Vec<(usize, f64)>> = image
-        .data
-        .par_chunks_mut(width * STRIP_ROWS)
-        .enumerate()
-        .map(|(strip_idx, strip_data)| {
-            let sy0 = strip_idx * STRIP_ROWS;
-            let n_rows = strip_data.len() / width;
-            let sy1 = sy0 + n_rows;
-            // Sparse partial sums avoid multiplying the full catalog size
-            // by the number of strips for fields of compact sources.
-            let mut active: Vec<(usize, f64)> = items.iter().enumerate().filter(|(_, it)| it.y0 < sy1 && it.y1 > sy0).map(|(idx, _)| (idx, 0.0)).collect();
-            let mut tmp: Vec<f64> = Vec::new();
-            for (r_off, row) in strip_data.chunks_exact_mut(width).enumerate() {
-                let y = sy0 + r_off;
-                for (idx, captured) in &mut active {
-                    let it = &items[*idx];
-                    if y < it.y0 || y >= it.y1 {
-                        continue;
-                    }
-                    let Some(dz) = &it.dust else {
-                        *captured += add_item(it, y, &mut row[it.x0..it.x1]);
-                        continue;
-                    };
-                    // Render undimmed into a scratch row, then apply each pixel's mean transmission.
-                    tmp.clear();
-                    tmp.resize(it.x1 - it.x0, 0.0);
-                    add_item(it, y, &mut tmp);
-                    let map = &dust_maps[dz.map_idx];
-                    let my = y as isize - dz.dy;
-                    let in_y = my >= 0 && (my as usize) < map.height;
-                    let mut s = 0.0;
-                    for (i, (d, &v)) in row[it.x0..it.x1].iter_mut().zip(&tmp).enumerate() {
-                        let mx = (it.x0 + i) as isize - dz.dx;
-                        let t = if in_y && mx >= 0 && (mx as usize) < map.width {
-                            map.pixel_transmission(mx as usize, my as usize, &dz.trans)
-                        } else {
-                            dz.trans[0]
+    let add_strips = |block_y0: usize, block: &mut [f64], gpu_rows: &[Option<GpuRows>]| -> Vec<Vec<(usize, f64)>> {
+        block
+            .par_chunks_mut(width * STRIP_ROWS)
+            .enumerate()
+            .map(|(strip_idx, strip_data)| {
+                let sy0 = block_y0 + strip_idx * STRIP_ROWS;
+                let n_rows = strip_data.len() / width;
+                let sy1 = sy0 + n_rows;
+                // Sparse partial sums avoid multiplying the full catalog size
+                // by the number of strips for fields of compact sources.
+                let mut active: Vec<(usize, f64)> = items.iter().enumerate().filter(|(_, it)| it.y0 < sy1 && it.y1 > sy0).map(|(idx, _)| (idx, 0.0)).collect();
+                let mut tmp: Vec<f64> = Vec::new();
+                for (r_off, row) in strip_data.chunks_exact_mut(width).enumerate() {
+                    let y = sy0 + r_off;
+                    for (idx, captured) in &mut active {
+                        let it = &items[*idx];
+                        if y < it.y0 || y >= it.y1 {
+                            continue;
+                        }
+                        let Some(dz) = &it.dust else {
+                            *captured += add_item(it, gpu_rows.get(*idx).and_then(Option::as_ref), y, &mut row[it.x0..it.x1]);
+                            continue;
                         };
-                        let a = v * t;
-                        *d += a;
-                        s += a;
+                        // Render undimmed into a scratch row, then apply each pixel's mean transmission.
+                        tmp.clear();
+                        tmp.resize(it.x1 - it.x0, 0.0);
+                        add_item(it, gpu_rows.get(*idx).and_then(Option::as_ref), y, &mut tmp);
+                        let map = &dust_maps[dz.map_idx];
+                        let my = y as isize - dz.dy;
+                        let in_y = my >= 0 && (my as usize) < map.height;
+                        let mut s = 0.0;
+                        for (i, (d, &v)) in row[it.x0..it.x1].iter_mut().zip(&tmp).enumerate() {
+                            let mx = (it.x0 + i) as isize - dz.dx;
+                            let t = if in_y && mx >= 0 && (mx as usize) < map.width {
+                                map.pixel_transmission(mx as usize, my as usize, &dz.trans)
+                            } else {
+                                dz.trans[0]
+                            };
+                            let a = v * t;
+                            *d += a;
+                            s += a;
+                        }
+                        *captured += s;
                     }
-                    *captured += s;
                 }
-            }
-            active
-        })
-        .collect();
+                active
+            })
+            .collect()
+    };
 
     let mut totals = vec![0.0f64; items.len()];
-    for strip in strip_sums {
-        for (idx, value) in strip {
+    let mut add_totals = |strips: Vec<Vec<(usize, f64)>>| {
+        for (idx, value) in strips.into_iter().flatten() {
             totals[idx] += value;
         }
+    };
+    #[cfg(not(feature = "gpu"))]
+    let _ = backend;
+    #[cfg(feature = "gpu")]
+    let on_gpu = {
+        use artpop_core::spatial::gpu::{self, GpuModel};
+        let mut on_gpu: Vec<Option<GpuModel>> = Vec::new();
+        for it in &items {
+            let pixels = (it.x1 - it.x0) * (it.y1 - it.y0);
+            let model = match &it.kind {
+                ItemKind::Analytic { model, integrate }
+                    if (backend.requested == Backend::Gpu && gpu::supports(model))
+                        || (backend.requested == Backend::Auto && gpu::worthwhile(model, *integrate, pixels)) =>
+                {
+                    Some(GpuModel::new(model, *integrate))
+                }
+                _ => None,
+            };
+            let model = match model {
+                Some(Ok(g)) => Some(g),
+                Some(Err(e)) => {
+                    backend.failed(e)?;
+                    on_gpu.clear();
+                    break;
+                }
+                None => None,
+            };
+            on_gpu.push(model);
+        }
+        on_gpu
+    };
+    #[cfg(feature = "gpu")]
+    if on_gpu.iter().any(Option::is_some) {
+        let mut on_gpu = on_gpu;
+        // Hold at most 64 MiB of GPU results (or one strip of rows) at a time.
+        let n = on_gpu.iter().flatten().count();
+        let block_rows = ((16 << 20) / (width * n) / STRIP_ROWS).max(1) * STRIP_ROWS;
+        for (b, block) in image.data.chunks_mut(width * block_rows).enumerate() {
+            let y0 = b * block_rows;
+            let y1 = y0 + block.len() / width;
+            let mut rows: Vec<Option<GpuRows>> = Vec::with_capacity(items.len());
+            for (it, model) in items.iter().zip(&mut on_gpu) {
+                let ys = it.y0.clamp(y0, y1)..it.y1.clamp(y0, y1);
+                rows.push(match model.as_mut().filter(|_| !ys.is_empty()).map(|g| (g.amplitude(), g.eval(it.x0..it.x1, ys.clone()))) {
+                    None => None,
+                    Some((scale, Ok(values))) => {
+                        diag[it.diag_idx]["backend"] = json!({ "kind": "gpu", "precision": "f32" });
+                        Some(GpuRows { y0: ys.start, scale, values })
+                    }
+                    Some((_, Err(e))) => {
+                        // Finished rows stay; `auto` computes the item's remaining rows on the CPU.
+                        backend.failed(e)?;
+                        *model = None;
+                        None
+                    }
+                });
+            }
+            add_totals(add_strips(y0, block, &rows));
+        }
+    } else {
+        add_totals(add_strips(0, &mut image.data, &[]));
     }
+    #[cfg(not(feature = "gpu"))]
+    add_totals(add_strips(0, &mut image.data, &[]));
     for (idx, it) in items.iter().enumerate() {
         diag[it.diag_idx]["captured_in_frame"] = json!(totals[idx]);
     }
@@ -582,6 +705,9 @@ pub struct SmoothRequest {
     pub exposure_s: Option<f64>,
     #[serde(default)]
     pub components: Option<Vec<u32>>,
+    /// Where Sérsic, spiral and disk smooth light is evaluated: `cpu` (canonical f64), `gpu` (f32) or `auto`.
+    #[serde(default, skip_serializing_if = "Backend::is_cpu")]
+    pub backend: Backend,
 }
 
 pub fn smooth(ctx: &Ctx, req: SmoothRequest) -> Result<OpOutput> {
@@ -600,7 +726,9 @@ pub fn smooth(ctx: &Ctx, req: SmoothRequest) -> Result<OpOutput> {
         ),
         None => (SmoothUnits::Flux { zpt: req.zpt }, format!("flux (zpt={})", req.zpt)),
     };
-    let diag = render_smooth(ctx.store(), &s, &req.bandpass, req.components.as_deref(), &units, &mut img)?;
+    let backend = SmoothBackend::new(req.backend, "/backend")?;
+    let diag = render_smooth(&backend, ctx.store(), &s, &req.bandpass, req.components.as_deref(), &units, &mut img)?;
+    backend.warn(ctx);
     if diag.is_empty() {
         ctx.warn("NO_SMOOTH_LIGHT", "The source has no smooth components; the image is zero.");
     }
