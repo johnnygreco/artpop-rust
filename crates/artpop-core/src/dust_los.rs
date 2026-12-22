@@ -208,7 +208,7 @@ pub fn hash(ix: i32, iy: i32, iz: i32, o: u32) -> u32 {
 }
 
 #[inline]
-fn grad(h: u32, x: f64, y: f64, z: f64) -> f64 {
+pub(crate) fn grad(h: u32, x: f64, y: f64, z: f64) -> f64 {
     let h = h & 15;
     let u = if h < 8 { x } else { y };
     let v = if h < 4 {
@@ -222,7 +222,7 @@ fn grad(h: u32, x: f64, y: f64, z: f64) -> f64 {
 }
 
 #[inline]
-fn fade(t: f64) -> f64 {
+pub(crate) fn fade(t: f64) -> f64 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 

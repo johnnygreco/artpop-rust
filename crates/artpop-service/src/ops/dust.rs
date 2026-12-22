@@ -61,7 +61,7 @@ pub fn map_preflight(ctx: &Ctx, req: &MapBuildRequest) -> Result<(usize, usize)>
 }
 
 /// `RESOURCE_LIMIT` unless `bytes` fits in `execution.max_memory_bytes`.
-fn require_memory(ctx: &Ctx, bytes: u64, what: &str) -> Result<()> {
+pub(super) fn require_memory(ctx: &Ctx, bytes: u64, what: &str) -> Result<()> {
     let budget = ctx.exec.max_memory_bytes;
     if bytes > budget {
         return Err(Error::new(ErrorCode::ResourceLimit, format!("Holding {what} needs {bytes} bytes, more than execution.max_memory_bytes ({budget})."))
@@ -477,7 +477,7 @@ fn arm_width() -> f64 {
     0.2
 }
 
-fn spiral_arms(s: &LosSpiral, a: impl Fn(f64) -> f64, p: &str) -> Result<artpop_core::dust_los::SpiralArms> {
+pub(super) fn spiral_arms(s: &LosSpiral, a: impl Fn(f64) -> f64, p: &str) -> Result<artpop_core::dust_los::SpiralArms> {
     if !(1..=12).contains(&s.arms) {
         return Err(Error::invalid(&format!("{p}/arms"), "Spiral arms must be between 1 and 12."));
     }
@@ -598,11 +598,11 @@ pub struct LosBuildRequest {
     pub backend: Backend,
 }
 
-fn positive(v: f64, p: &str) -> Result<f64> {
+pub(super) fn positive(v: f64, p: &str) -> Result<f64> {
     if v.is_finite() && v > 0.0 { Ok(v) } else { Err(Error::invalid(p, "Must be positive and finite.")) }
 }
 
-fn non_negative(v: f64, p: &str) -> Result<f64> {
+pub(super) fn non_negative(v: f64, p: &str) -> Result<f64> {
     if v.is_finite() && v >= 0.0 { Ok(v) } else { Err(Error::invalid(p, "Must be non-negative and finite.")) }
 }
 
@@ -805,6 +805,15 @@ pub fn los_model(req: &LosBuildRequest) -> Result<(artpop_core::dust_los::LosMod
     Ok((m, derived))
 }
 
+/// Refuse `gpu` in a build without GPU support.
+#[cfg(not(feature = "gpu"))]
+pub(super) fn require_gpu_build(backend: Backend) -> Result<()> {
+    if backend == Backend::Gpu {
+        return Err(Error::invalid("/backend", "This build has no GPU support; rebuild artpop-rust with `--features gpu` or use backend cpu/auto."));
+    }
+    Ok(())
+}
+
 /// Run the line-of-sight pass on the requested backend; returns the raw rows and the backend used.
 fn integrate(
     ctx: &Ctx,
@@ -825,9 +834,7 @@ fn integrate(
     }
     #[cfg(not(feature = "gpu"))]
     {
-        if backend == Backend::Gpu {
-            return Err(Error::invalid("/backend", "This build has no GPU support; rebuild artpop-rust with `--features gpu` or use backend cpu/auto."));
-        }
+        require_gpu_build(backend)?;
         let _ = ctx;
     }
     Ok((artpop_core::dust_los::integrate_rows_cpu(m, r0, r1)?, json!({ "kind": "cpu", "precision": "f64", "threads": rayon::current_num_threads() })))

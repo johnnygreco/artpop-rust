@@ -535,12 +535,12 @@ pub fn export(ctx: &Ctx, req: ExportRequest) -> Result<OpOutput> {
     Ok(OpOutput::new(json!({ "artifact_id": req.artifact_id, "destination": dest, "format": req.format, "bytes": bytes, "sha256": sha, "details": written })))
 }
 
-/// Artifacts an artifact needs to be used on its own: the dust maps its metadata refers to.
+/// Artifacts an artifact needs to be used on its own: the dust maps and light grids its metadata refers to.
 fn bundle_dependencies(meta: &Value, out: &mut Vec<String>) {
     match meta {
         Value::Object(m) => {
             for (k, v) in m {
-                if k == "dust_map_artifact_id"
+                if matches!(k.as_str(), "dust_map_artifact_id" | "grid_artifact_id")
                     && let Some(id) = v.as_str()
                     && !out.iter().any(|o| o == id)
                 {

@@ -18,12 +18,12 @@ rayon = "1.12"
 schemars = "1.2"
 wgpu = { version = "31.0.1", optional = true }
 pollster = { version = "1.0.3", optional = true }
-bytemuck = { version = "1.25.2", optional = true }
+bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Bindings only (madvise for large buffers); no additional native code is built.
 libc = "0.2"
 
 [features]
-# Optional GPU line-of-sight pass (wgpu: Vulkan, Metal, DX12). Off by default; the CPU path is canonical.
+# Optional GPU kernels for dust and H II regions (wgpu: Vulkan, Metal, DX12). Off by default; the CPU path is canonical.
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]

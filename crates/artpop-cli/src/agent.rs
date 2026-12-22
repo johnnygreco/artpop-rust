@@ -11,6 +11,7 @@ const SKILLS: &[&str] = &[
     include_str!("../../../skills/astro-scene-modeling/SKILL.md"),
     include_str!("../../../skills/astro-rgb-rendering/SKILL.md"),
     include_str!("../../../skills/astro-dust-extinction/SKILL.md"),
+    include_str!("../../../skills/astro-star-forming-regions/SKILL.md"),
 ];
 
 fn metadata<'a>(skill: &'a str, prefix: &str) -> &'a str {

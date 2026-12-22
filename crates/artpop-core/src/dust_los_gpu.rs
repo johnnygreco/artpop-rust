@@ -3,7 +3,8 @@
 //! as the canonical f64 CPU pass; they agree to f32 precision (see the tolerance test).
 
 use crate::dust_los::{DustShape, LosModel, RowRaw, StarComponent, Vertical};
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::Result;
+use crate::gpu::{Kernel, NOISE_WGSL, gpu_err};
 use wgpu::util::DeviceExt;
 
 const SRC: &str = include_str!("dust_los.wgsl");
@@ -14,10 +15,6 @@ const DUST_STRIDE: usize = 20;
 const H_OCT: usize = H_DUST + 8 * DUST_STRIDE;
 const H_WOCT: usize = H_OCT + 80;
 const LEN: usize = H_WOCT + 80;
-
-fn gpu_err(msg: impl Into<String>) -> Error {
-    Error::new(ErrorCode::ResourceLimit, msg)
-}
 
 fn finite(v: f64) -> f32 {
     if v.is_finite() { v as f32 } else { 1e30 }
@@ -144,46 +141,8 @@ pub fn integrate_rows_gpu(m: &LosModel, r0: usize, r1: usize) -> Result<(Vec<Row
 }
 
 async fn run(m: &LosModel, params: &[f32], r0: usize, r1: usize) -> Result<(Vec<RowRaw>, String)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| gpu_err(format!("No GPU adapter: {e}")))?;
-    let info = adapter.get_info();
-    let lim = adapter.limits();
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("artpop dust los"),
-            required_limits: wgpu::Limits {
-                max_storage_buffer_binding_size: lim.max_storage_buffer_binding_size,
-                max_buffer_size: lim.max_buffer_size,
-                ..wgpu::Limits::default()
-            },
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| gpu_err(format!("GPU device request failed: {e}")))?;
-    // Report shader and pipeline problems as errors instead of panicking in wgpu's default handler.
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("dust_los.wgsl"), source: wgpu::ShaderSource::Wgsl(SRC.into()) });
-    let cinfo = module.get_compilation_info().await;
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("dust los"),
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    if let Some(e) = scope.pop().await {
-        let msgs: Vec<String> = cinfo.messages.iter().map(|m| format!("{:?} {}", m.location.map(|l| (l.line_number, l.line_position)), m.message)).collect();
-        return Err(Error::internal(format!("GPU kernel failed to build: {e}; {}", msgs.join("; "))));
-    }
+    let kernel = Kernel::new("dust los", &format!("{SRC}\n{NOISE_WGSL}")).await?;
+    let (device, queue, lim) = (&kernel.device, &kernel.queue, &kernel.limits);
     let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("params"),
         contents: bytemuck::cast_slice(params),
@@ -198,7 +157,7 @@ async fn run(m: &LosModel, params: &[f32], r0: usize, r1: usize) -> Result<(Vec<
     let (ns, nl, w) = (m.stars.len(), m.levels.len(), m.width);
     let stride = ns * nl + ns + 1;
     let row_bytes = (w * stride * 4) as u64;
-    let max_rows = ((lim.max_storage_buffer_binding_size as u64).min(lim.max_buffer_size).min(256 << 20) / row_bytes).clamp(1, 256) as usize;
+    let max_rows = (lim.max_storage_buffer_binding_size.min(lim.max_buffer_size).min(256 << 20) / row_bytes).clamp(1, 256) as usize;
     let mut out = Vec::with_capacity(r1.saturating_sub(r0));
     // Short dispatches keep each submission well under OS GPU watchdog limits; grow while they are quick.
     let mut chunk = 2usize.min(max_rows);
@@ -206,48 +165,9 @@ async fn run(m: &LosModel, params: &[f32], r0: usize, r1: usize) -> Result<(Vec<
     while y < r1 {
         let n = chunk.min(r1 - y);
         let size = n as u64 * row_bytes;
-        let obuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("out"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let rbuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         queue.write_buffer(&cbuf, 0, bytemuck::cast_slice(&[y as u32, n as u32, 0, 0]));
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: cbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: obuf.as_entire_binding() },
-            ],
-        });
         let t0 = std::time::Instant::now();
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(64) as u32, n as u32, 1);
-        }
-        enc.copy_buffer_to_buffer(&obuf, 0, &rbuf, 0, size);
-        queue.submit([enc.finish()]);
-        let slice = rbuf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_err(format!("GPU poll failed: {e}")))?;
-        rx.recv().map_err(|_| gpu_err("GPU readback was cancelled"))?.map_err(|e| gpu_err(format!("GPU readback failed: {e}")))?;
-        {
-            let view = slice.get_mapped_range().map_err(|e| gpu_err(format!("GPU readback failed: {e}")))?;
-            let data: &[f32] = bytemuck::cast_slice(&view);
+        kernel.run(&[&pbuf, &cbuf], size, (w.div_ceil(64) as u32, n as u32), |data| {
             for r in 0..n {
                 let mut row = RowRaw { levels: vec![0.0; ns * w * nl], light: vec![0.0; ns * w], av: vec![0.0; w] };
                 for ix in 0..w {
@@ -262,8 +182,7 @@ async fn run(m: &LosModel, params: &[f32], r0: usize, r1: usize) -> Result<(Vec<
                 }
                 out.push(row);
             }
-        }
-        rbuf.unmap();
+        })?;
         y += n;
         let dt = t0.elapsed().as_secs_f64();
         if dt < 0.15 {
@@ -272,7 +191,7 @@ async fn run(m: &LosModel, params: &[f32], r0: usize, r1: usize) -> Result<(Vec<
             chunk /= 2;
         }
     }
-    Ok((out, format!("{} ({:?})", info.name, info.backend)))
+    Ok((out, kernel.adapter))
 }
 
 #[cfg(test)]

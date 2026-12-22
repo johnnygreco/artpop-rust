@@ -153,7 +153,8 @@ pub fn example_kind(id: &str) -> &'static str {
         | "filters.inspect"
         | "system.capabilities"
         | "system.schema"
-        | "dust.los-build" => "offline",
+        | "dust.los-build"
+        | "nebula.build" => "offline",
         _ => "template",
     }
 }
@@ -258,6 +259,21 @@ pub fn example(id: &str) -> Value {
             "turbulence": { "mach": 10, "outer_scale_pc": 800, "inner_scale_pc": 60, "rotation_speed_kms": 240 },
             "av_levels": [0, 0.25, 0.6, 1, 1.6, 2.4, 3.5, 5, 7, 10, 14, 20, 30, 45],
             "backend": "auto"
+        }),
+        // A moderately inclined Sc at 10 Mpc forming 3 Msun/yr along two arms. Runs offline.
+        "nebula.build" => json!({
+            "schema_version": "1",
+            "geometry": { "width": 1000, "height": 1000, "pixel_scale_arcsec": 0.5 },
+            "distance": { "value": 10, "unit": "Mpc" },
+            "inclination_deg": 30,
+            "star_formation_rate_msun_yr": 3,
+            "star_formation": {
+                "kind": "disk", "scale_length_pc": 3500, "inner_hole_pc": 600, "outer_edge_pc": 12000,
+                "spiral": { "scale_radius_pc": 3500, "pitch_deg": 20, "arm_contrast": 0.9 }
+            },
+            "gas": { "density_cm3": 10, "oxygen_abundance": 8.6 },
+            "bands": ["LSST_g", "LSST_r", "LSST_i"],
+            "execution": seed
         }),
         "dust.map-build" => json!({
             "schema_version": "1",
@@ -417,6 +433,9 @@ pub fn validate(ctx: &Ctx, mut req: ValidateRequest) -> Result<OpOutput> {
         "dust.los-build" => {
             let (_, _, p) = super::dust::los_preflight(&nested, &crate::parse_request(resolved.clone(), "/request")?).map_err(|e| e.under("/request"))?;
             plan = json!({ "integrated_rows": [p.rows.0, p.rows.1], "rows_per_batch": p.batch_rows, "raw_row_bytes": p.row_bytes, "output_bytes": p.output_bytes });
+        }
+        "nebula.build" => {
+            plan = super::nebula::preflight(&nested, &crate::parse_request(resolved.clone(), "/request")?).map_err(|e| e.under("/request"))?;
         }
         "simulate" => {
             plan = super::simulate::preflight(&nested, resolved.clone(), super::simulate::Action::Validate).map_err(|e| e.under("/request"))?;
@@ -656,6 +675,18 @@ pub fn citations(ctx: &Ctx, req: CitationsRequest) -> Result<OpOutput> {
             { "topic": "Dust: log-normal turbulent density", "citation": "Padoan, P., Nordlund, A. & Jones, B. J. T. 1997, MNRAS, 288, 145" },
             { "topic": "Dust: turbulence forcing parameter", "citation": "Federrath, C., Klessen, R. S. & Schmidt, W. 2008, ApJ, 688, L79; Federrath, C. et al. 2010, A&A, 512, A81; Brunt, C. M. 2010, A&A, 513, A67" },
             { "topic": "Dust: density power spectrum", "citation": "Miville-Deschenes, M.-A. et al. 2010, A&A, 518, L104; Stanimirovic, S. & Lazarian, A. 2001, ApJ, 551, L53" },
+            // Ionized gas (docs/NEBULAR_MODEL.md): nebula.build.
+            { "topic": "Nebula: star formation rate and H-alpha", "citation": "Kennicutt, R. C. & Evans, N. J. 2012, ARA&A, 50, 531" },
+            { "topic": "Nebula: recombination coefficients", "citation": "Draine, B. T. 2011, Physics of the Interstellar and Intergalactic Medium; Osterbrock, D. E. & Ferland, G. J. 2006, Astrophysics of Gaseous Nebulae and Active Galactic Nuclei" },
+            { "topic": "Nebula: metal lines and oxygen abundance", "citation": "Curti, M. et al. 2020, MNRAS, 491, 944" },
+            { "topic": "Nebula: two-photon continuum", "citation": "Nussbaumer, H. & Schmutz, W. 1984, A&A, 138, 495" },
+            { "topic": "Nebula: ionizing output of aging clusters", "citation": "Tenorio-Tagle, G. et al. 2005, ApJ, 628, L13" },
+            { "topic": "Nebula: cluster mass function", "citation": "Larsen, S. S. 2009, A&A, 494, 539; Gieles, M. 2009, MNRAS, 394, 2113" },
+            { "topic": "Nebula: star cluster complexes", "citation": "Bastian, N. et al. 2005, A&A, 443, 79" },
+            { "topic": "Nebula: H II region sizes", "citation": "Stromgren, B. 1939, ApJ, 89, 526; Spitzer, L. 1978, Physical Processes in the Interstellar Medium" },
+            { "topic": "Nebula: diffuse ionized gas", "citation": "Belfiore, F. et al. 2022, A&A, 659, A26" },
+            { "topic": "Nebula: ionized gas turbulence and layer height", "citation": "Hill, A. S. et al. 2008, ApJ, 686, 363" },
+            { "topic": "Nebula: solar oxygen abundance", "citation": "Asplund, M. et al. 2009, ARA&A, 47, 481" },
         ],
         "bundled_data_provenance": provenance,
         "artifacts": used,
