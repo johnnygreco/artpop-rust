@@ -805,10 +805,9 @@ pub fn los_model(req: &LosBuildRequest) -> Result<(artpop_core::dust_los::LosMod
     Ok((m, derived))
 }
 
-/// Refuse `gpu` in a build without GPU support.
-#[cfg(not(feature = "gpu"))]
+/// Refuse `gpu` in a build without GPU support. Part of planning, so validation and execution agree.
 pub(super) fn require_gpu_build(backend: Backend) -> Result<()> {
-    if backend == Backend::Gpu {
+    if cfg!(not(feature = "gpu")) && backend == Backend::Gpu {
         return Err(Error::invalid("/backend", "This build has no GPU support; rebuild artpop-rust with `--features gpu` or use backend cpu/auto."));
     }
     Ok(())
@@ -833,10 +832,7 @@ fn integrate(
         }
     }
     #[cfg(not(feature = "gpu"))]
-    {
-        require_gpu_build(backend)?;
-        let _ = ctx;
-    }
+    let _ = (ctx, backend);
     Ok((artpop_core::dust_los::integrate_rows_cpu(m, r0, r1)?, json!({ "kind": "cpu", "precision": "f64", "threads": rayon::current_num_threads() })))
 }
 
@@ -851,6 +847,7 @@ pub struct LosPlan {
 /// Checks shared by `dust.los-build` and `system.validate`: the request converts to a valid model and the build fits
 /// in `execution.max_memory_bytes` with raw rows processed in batches.
 pub fn los_preflight(ctx: &Ctx, req: &LosBuildRequest) -> Result<(artpop_core::dust_los::LosModel, serde_json::Value, LosPlan)> {
+    require_gpu_build(req.backend)?;
     req.geometry.validate("/geometry", ctx.config().limits.max_image_pixels)?;
     if req.stars.is_empty() {
         return Err(Error::invalid("/stars", "Give at least one stellar component."));

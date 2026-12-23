@@ -192,36 +192,63 @@ impl Bandpass {
         }
     }
 
-    /// `integral T dlnλ` and the `T`-weighted mean of `f(λ)` over it.
-    fn mean(&self, f: impl Fn(f64) -> f64) -> (f64, f64) {
+    /// Intervals `[(λ0, T0), (λ1, T1)]` of linear throughput, without those that are zero throughout.
+    fn intervals(&self) -> Vec<[(f64, f64); 2]> {
         let (lo, hi) = self.range();
-        const N: usize = 2000;
-        let d = (hi / lo).ln() / N as f64;
-        let (mut s, mut t) = (0.0, 0.0);
-        for i in 0..N {
-            let w = lo * ((i as f64 + 0.5) * d).exp();
-            let v = self.throughput(w);
-            t += v;
-            s += v * f(w);
+        match self {
+            Bandpass::TopHat { .. } => vec![[(lo, 1.0), (hi, 1.0)]],
+            Bandpass::Curve { wavelength, throughput } => {
+                let nodes: Vec<(f64, f64)> = wavelength.iter().copied().zip(throughput.iter().copied()).collect();
+                nodes.windows(2).map(|w| [w[0], w[1]]).filter(|[a, b]| a.1 > 0.0 || b.1 > 0.0).collect()
+            }
         }
-        (t * d, s / t)
     }
+}
+
+/// `integral T dlnλ` over the intervals of a band and the `T`-weighted mean of `f(λ)`. Every interval is integrated on
+/// its own, so the result does not depend on how far a curve is padded with zeros.
+fn band_mean(intervals: &[[(f64, f64); 2]], f: impl Fn(f64) -> f64) -> (f64, f64) {
+    /// Longest step in `ln λ`, short enough for the recombination edges of the continuum.
+    const STEP: f64 = 5e-4;
+    let (mut s, mut t) = (0.0, 0.0);
+    for [(w0, t0), (w1, t1)] in intervals {
+        let span = (w1 / w0).ln();
+        let n = (span / STEP).ceil().clamp(1.0, 10_000.0);
+        let d = span / n;
+        for i in 0..n as usize {
+            // Two-point Gauss-Legendre.
+            for g in [0.5 - 0.5 / 3f64.sqrt(), 0.5 + 0.5 / 3f64.sqrt()] {
+                let w = w0 * ((i as f64 + g) * d).exp();
+                let v = (t0 + (w - w0) / (w1 - w0) * (t1 - t0)) * 0.5 * d;
+                t += v;
+                s += v * f(w);
+            }
+        }
+    }
+    (t, s / t)
 }
 
 /// `[lines, continuum]` of a band and the share of each line.
 pub type BandLight = ([f64; 2], Vec<(String, f64)>);
 
-/// Band-averaged luminosity density per absorbed ionizing photon rate, as `[lines, continuum]` in erg Hz^-1.
+/// Band-averaged luminosity density per absorbed ionizing photon rate, as `[lines, continuum]` in erg Hz^-1. Divide by
+/// `4 pi d_L^2` for the observed flux density.
 ///
 /// `redshift` moves the spectrum through the band and `transmission(λ)` applies a screen at the rest wavelength.
 pub fn band_per_photon(band: &Bandpass, lines: &[Line], te: f64, density: f64, redshift: f64, transmission: impl Fn(f64) -> Result<f64>) -> Result<BandLight> {
     let z1 = 1.0 + redshift;
     let hb = hbeta_per_photon(te);
-    // Validate the screen over the band before using it inside the quadrature.
-    let (lo, hi) = band.range();
-    transmission(lo / z1)?;
-    transmission(hi / z1)?;
-    let (norm, cont) = band.mean(|w| continuum_per_photon(w / z1, te, density) * transmission(w / z1).unwrap_or(0.0));
+    let intervals = band.intervals();
+    // Validate the screen where the band transmits before using it inside the quadrature.
+    if let (Some(a), Some(b)) = (intervals.first(), intervals.last()) {
+        transmission(a[0].0 / z1)?;
+        transmission(b[1].0 / z1)?;
+    }
+    // Rest-frame luminosity per unit frequency is squeezed into 1 + z fewer hertz: f_nu = (1 + z) L_nu(rest) / 4 pi d_L^2.
+    let (norm, cont) = band_mean(&intervals, |w| z1 * continuum_per_photon(w / z1, te, density) * transmission(w / z1).unwrap_or(0.0));
+    if !(norm > 0.0 && norm.is_normal() && cont.is_finite()) {
+        return Err(Error::new(ErrorCode::InvalidParameter, "The band's integrated throughput must be positive and finite."));
+    }
     let mut each = Vec::new();
     for l in lines {
         let w = l.wavelength_angstrom * z1;
@@ -283,7 +310,7 @@ pub struct MassFunction {
 
 impl MassFunction {
     /// Cumulative number on a logarithmic mass grid, and the mean mass.
-    fn table(&self) -> (Vec<f64>, Vec<f64>, f64) {
+    fn table(&self) -> Result<(Vec<f64>, Vec<f64>, f64)> {
         const N: usize = 4000;
         let top = (20.0 * self.cutoff).max(self.min * 1.001);
         let d = (top / self.min).ln() / N as f64;
@@ -291,18 +318,22 @@ impl MassFunction {
         let mut mass = 0.0;
         for i in 0..N {
             let mid = self.min * ((i as f64 + 0.5) * d).exp();
-            let n = mid.powf(1.0 - self.slope) * (-mid / self.cutoff).exp() * d;
+            let n = (mid / self.min).powf(1.0 - self.slope) * (-mid / self.cutoff).exp() * d;
             mass += n * mid;
             m.push(self.min * ((i + 1) as f64 * d).exp());
             cum.push(cum[i] + n);
         }
         let total = cum[N];
+        let mean = mass / total;
+        if !(total.is_normal() && mean.is_normal() && m[N].is_finite()) {
+            return Err(Error::new(ErrorCode::OutOfDomain, "The cluster mass function cannot be evaluated over this mass range.").at("/clusters/min_msun"));
+        }
         cum.iter_mut().for_each(|c| *c /= total);
-        (m, cum, mass / total)
+        Ok((m, cum, mean))
     }
 
-    pub fn mean(&self) -> f64 {
-        self.table().2
+    pub fn mean(&self) -> Result<f64> {
+        Ok(self.table()?.2)
     }
 }
 
@@ -383,16 +414,32 @@ pub struct Region {
     pub seed: u32,
 }
 
-/// Expected number of clusters, for limits checked before sampling.
-pub fn expected_clusters(m: &Model) -> f64 {
-    m.sfr * m.max_age * 1e6 / m.masses.mean()
+/// Most clusters one model may draw.
+pub const MAX_CLUSTERS: usize = 5_000_000;
+
+fn too_many_clusters(count: f64, max: usize) -> Error {
+    Error::new(
+        ErrorCode::ResourceLimit,
+        format!("About {count:.2e} clusters would form, more than {:.0e}. Raise clusters.min_msun or lower max_age_myr.", max as f64),
+    )
+    .at("/clusters/min_msun")
+}
+
+/// Expected number of clusters; `RESOURCE_LIMIT` above [`MAX_CLUSTERS`].
+pub fn expected_clusters(m: &Model) -> Result<f64> {
+    let n = m.sfr * m.max_age * 1e6 / m.masses.mean()?;
+    if n <= MAX_CLUSTERS as f64 { Ok(n) } else { Err(too_many_clusters(n, MAX_CLUSTERS)) }
 }
 
 /// Draw the clusters formed over the last `max_age` and the H II regions around them.
-pub fn sample_regions(m: &Model, seed: Seed) -> Vec<Region> {
+pub fn sample_regions(m: &Model, seed: Seed) -> Result<Vec<Region>> {
+    sample_up_to(m, seed, MAX_CLUSTERS)
+}
+
+fn sample_up_to(m: &Model, seed: Seed, max: usize) -> Result<Vec<Region>> {
     let mut rng = seed.stream("nebula.clusters", &[]);
     let target = m.sfr * m.max_age * 1e6;
-    let (masses, cum, _) = m.masses.table();
+    let (masses, cum, _) = m.masses.table()?;
     let radial = match &m.distribution {
         Distribution::Disk { scale_length, hole, edge, .. } => Some(radial_table(*scale_length, *hole, *edge)),
         Distribution::Map { .. } => None,
@@ -409,6 +456,9 @@ pub fn sample_regions(m: &Model, seed: Seed) -> Vec<Region> {
         // Stop at the total mass; the last cluster is kept when that lands closer to it.
         if formed + mass > target && (formed + mass - target > target - formed) {
             break;
+        }
+        if out.len() >= max {
+            return Err(too_many_clusters(out.len() as f64 * target / formed, max));
         }
         formed += mass;
         if formed > full || out.is_empty() || m.complexes.is_none() {
@@ -454,7 +504,7 @@ pub fn sample_regions(m: &Model, seed: Seed) -> Vec<Region> {
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 fn radial_table(scale_length: f64, hole: f64, edge: f64) -> (Vec<f64>, Vec<f64>) {
@@ -552,7 +602,7 @@ pub struct Blob {
     pub cy: f64,
     pub r: f64,
     pub cavity: f64,
-    /// Log-normal width of the internal density; zero for unresolved regions.
+    /// Log-normal width of the internal density; zero draws a uniform shell.
     pub sigma: f64,
     pub seed: u32,
     scale: f64,
@@ -566,7 +616,7 @@ impl Blob {
     /// Emission measure through the region at a pixel centre, before normalization.
     fn value(&self, ix: f64, iy: f64) -> f64 {
         if self.sigma == 0.0 {
-            // Unresolved: a shell of uniform density, averaged over the pixel.
+            // A shell of uniform density in closed form, averaged over the pixel when it is small.
             let n = (4.0 / self.r).ceil().clamp(1.0, 8.0) as usize;
             let mut s = 0.0;
             for j in 0..n {
@@ -668,8 +718,9 @@ fn batches(sampler: &mut dyn Sampler, blobs: &[Blob], stamps: &[Stamp], mut f: i
 }
 
 /// Add blobs of known flux to an image. Every blob is normalized by its own sum over the pixel lattice, so its flux
-/// does not depend on the frame or the precision of the sampler.
-fn draw(blobs: &[Blob], img: &mut Image, sampler: &mut dyn Sampler) -> Result<()> {
+/// does not depend on the frame or the precision of the sampler. `captured` receives the flux of each blob that falls
+/// inside the image.
+fn draw(blobs: &[Blob], img: &mut Image, sampler: &mut dyn Sampler, mut captured: Option<&mut [f64]>) -> Result<()> {
     const ROWS: usize = 32;
     let (width, height) = (img.width, img.height);
     // Whole blobs give their sum and pixels at once; large ones need a thinned sum first.
@@ -709,6 +760,17 @@ fn draw(blobs: &[Blob], img: &mut Image, sampler: &mut dyn Sampler) -> Result<()
                 scale[s.blob] = per_unit(s.blob, v.iter().sum());
             }
         }
+        if let Some(captured) = captured.as_deref_mut() {
+            let inside = |(s, v): (&Stamp, &Vec<f64>)| {
+                let clip = |o: i64, n: usize, end: usize| (-o).clamp(0, n as i64) as usize..(end as i64 - o).clamp(0, n as i64) as usize;
+                let (xs, ys) = (clip(s.x0, s.nx, width), clip(s.y0, s.ny, height));
+                if xs.is_empty() { 0.0 } else { ys.map(|j| v[j * s.nx..][xs.clone()].iter().sum::<f64>()).sum() }
+            };
+            let sums: Vec<f64> = batch.par_iter().zip(&values).map(inside).collect();
+            for (s, sum) in batch.iter().zip(sums) {
+                captured[s.blob] += scale[s.blob] * sum;
+            }
+        }
         // Row strips in parallel, blobs in a fixed order.
         img.data.par_chunks_mut(width * ROWS).enumerate().for_each(|(k, strip)| {
             let top = (k * ROWS) as i64;
@@ -741,35 +803,52 @@ fn overlaps(f: &Frame, b: &Blob) -> bool {
     b.cx + h > 0.0 && b.cy + h > 0.0 && b.cx - h < f.width as f64 - 1.0 && b.cy - h < f.height as f64 - 1.0
 }
 
-/// Photon rate absorbed in H II regions, per pixel. `sampler` evaluates the resolved regions.
-pub fn region_image(m: &Model, regions: &[Region], f: &Frame, sampler: &mut dyn Sampler) -> Result<Image> {
-    let (resolved, small): (Vec<Blob>, Vec<Blob>) = regions
+/// Regions in the frame, split into those with drawn internal structure and uniform shells.
+fn region_blobs(m: &Model, regions: &[Region], f: &Frame) -> (Vec<Blob>, Vec<Blob>) {
+    regions
         .iter()
         .map(|r| {
             let mut b = blob(f, r.x, r.y, r.radius, r.q * (1.0 - m.diffuse_fraction));
             b.cavity = r.cavity;
             b.seed = r.seed;
             if b.r >= RESOLVED_PIXELS {
-                // A vanishing width keeps resolved regions on the three-dimensional path.
-                b.sigma = m.sigma_ln.max(1e-9);
+                b.sigma = m.sigma_ln;
             }
             b
         })
         .filter(|b| overlaps(f, b))
-        .partition(|b| b.sigma > 0.0);
+        .partition(|b| b.sigma > 0.0)
+}
+
+/// Whether [`region_image`] has any work for its sampler. Uniform shells are always drawn on the CPU.
+pub fn uses_sampler(m: &Model, regions: &[Region], f: &Frame) -> bool {
+    !region_blobs(m, regions, f).0.is_empty()
+}
+
+/// Photon rate absorbed in H II regions, per pixel. `sampler` evaluates the resolved, turbulent regions.
+pub fn region_image(m: &Model, regions: &[Region], f: &Frame, sampler: &mut dyn Sampler) -> Result<Image> {
+    let (textured, shells) = region_blobs(m, regions, f);
     let mut img = Image::zeros(f.width, f.height);
-    draw(&small, &mut img, &mut Cpu)?;
-    draw(&resolved, &mut img, sampler)?;
+    draw(&shells, &mut img, &mut Cpu, None)?;
+    draw(&textured, &mut img, sampler, None)?;
     Ok(img)
 }
 
-/// Mass formed in clusters with ages in `[from, to)` Myr, per pixel, spread over associations of a given radius.
-pub fn cluster_image(regions: &[Region], ages: (f64, f64), radius_pc: f64, f: &Frame) -> Result<Image> {
-    let blobs: Vec<Blob> =
-        regions.iter().filter(|r| r.age >= ages.0 && r.age < ages.1).map(|r| blob(f, r.x, r.y, radius_pc, r.mass)).filter(|b| overlaps(f, b)).collect();
+/// Mass formed in clusters with ages in `[from, to)` Myr, per pixel, spread over associations of a given radius, and
+/// the mean age of the mass inside the frame (zero without any).
+pub fn cluster_image(regions: &[Region], ages: (f64, f64), radius_pc: f64, f: &Frame) -> Result<(Image, f64)> {
+    let (blobs, age): (Vec<Blob>, Vec<f64>) = regions
+        .iter()
+        .filter(|r| r.age >= ages.0 && r.age < ages.1)
+        .map(|r| (blob(f, r.x, r.y, radius_pc, r.mass), r.age))
+        .filter(|(b, _)| overlaps(f, b))
+        .unzip();
     let mut img = Image::zeros(f.width, f.height);
-    draw(&blobs, &mut img, &mut Cpu)?;
-    Ok(img)
+    let mut mass = vec![0.0; blobs.len()];
+    draw(&blobs, &mut img, &mut Cpu, Some(&mut mass))?;
+    let total: f64 = mass.iter().sum();
+    let mean_age = if total > 0.0 { mass.iter().zip(&age).map(|(m, a)| m * a).sum::<f64>() / total } else { 0.0 };
+    Ok((img, mean_age))
 }
 
 /// The diffuse layer that absorbs escaping photons.
@@ -938,13 +1017,104 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn zero_padding_does_not_change_a_band() {
+        let all = lines(1e4, 8.69);
+        let curve = |w: &[f64], t: &[f64]| Bandpass::Curve { wavelength: w.to_vec(), throughput: t.to_vec() };
+        let light = |b: &Bandpass, screen: fn(f64) -> Result<f64>| band_per_photon(b, &all, 1e4, 10.0, 0.0, screen);
+        let narrow = curve(&[6564.11, 6564.61, 6565.11], &[0.0, 1.0, 0.0]);
+        let padded = curve(&[3282.305, 6564.11, 6564.61, 6565.11, 13129.22], &[0.0, 0.0, 1.0, 0.0, 0.0]);
+        // The screen is undefined in the padding, where the band transmits nothing.
+        let screen = |w: f64| if (6500.0..6600.0).contains(&w) { Ok(0.5) } else { Err(Error::domain("/x", "outside")) };
+        let (a, b) = (light(&narrow, screen).unwrap(), light(&padded, screen).unwrap());
+        assert_eq!(a, b);
+        // A triangle of half-width h holds T dlnλ = h / λ.
+        let want = 0.5 * halpha_per_photon(1e4) * HALPHA / C_ANGSTROM / (0.5 / HALPHA);
+        assert!((a.0[0] / want - 1.0).abs() < 1e-6 && a.0[1] > 0.0, "{:?}", a.0);
+        for t in [[0.0; 3], [0.0, f64::INFINITY, 0.0], [0.0, 1e-320, 0.0]] {
+            assert_eq!(light(&curve(&[6564.11, 6564.61, 6565.11], &t), |_| Ok(1.0)).unwrap_err().code, ErrorCode::InvalidParameter);
+        }
+    }
+
+    #[test]
+    fn lines_and_continuum_redshift_together() {
+        let all = lines(8e3, 8.69);
+        let at = |z: f64| {
+            let w: Vec<f64> = [5500.0, 5700.0, 6800.0, 7000.0].iter().map(|w| w * (1.0 + z)).collect();
+            band_per_photon(&Bandpass::Curve { wavelength: w, throughput: vec![0.0, 1.0, 0.8, 0.0] }, &all, 8e3, 10.0, z, |_| Ok(1.0)).unwrap().0
+        };
+        let rest = at(0.0);
+        for z in [0.01, 0.5] {
+            let [l, c] = at(z);
+            assert!((l / rest[0] / (1.0 + z) - 1.0).abs() < 1e-9 && (c / rest[1] / (1.0 + z) - 1.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn cluster_sampling_is_bounded() {
+        let mut m = model(3.0);
+        let n = sample_regions(&m, Seed(3)).unwrap().len();
+        assert_eq!(sample_up_to(&m, Seed(3), n).unwrap().len(), n);
+        assert_eq!(sample_up_to(&m, Seed(3), n - 1).unwrap_err().code, ErrorCode::ResourceLimit);
+        // Neither a vanishing minimum mass nor an overflowing table may slip past the count.
+        for (min, cutoff, slope) in [(1e-110, 2e5, 4.0), (1e-300, 1e300, 2.0), (1.0, 1e308, 1.0)] {
+            m.masses = MassFunction { min, cutoff, slope };
+            let e = expected_clusters(&m).unwrap_err();
+            assert_eq!(e.path.as_deref(), Some("/clusters/min_msun"), "{min}: {}", e.message);
+        }
+    }
+
+    fn region(x: f64, radius: f64, mass: f64, age: f64) -> Region {
+        Region { x, y: 0.0, mass, age, q: 1.0, radius, cavity: 0.0, seed: 1 }
+    }
+
+    #[test]
+    fn region_without_turbulence_is_the_analytic_shell() {
+        let mut m = model(1.0);
+        m.sigma_ln = 0.0;
+        let f = Frame { width: 141, height: 141, pixel_pc: 1.0, center: (70.0, 70.0) };
+        for cavity in [0.0, 0.5] {
+            let r = [Region { cavity, ..region(0.0, 60.0, 1.0, 1.0) }];
+            assert!(!uses_sampler(&m, &r, &f));
+            let img = region_image(&m, &r, &f, &mut Cpu).unwrap();
+            assert!((img.sum() / 0.63 - 1.0).abs() < 1e-9);
+            // Column through a unit-density shell of unit total emission.
+            let volume = 4.0 / 3.0 * std::f64::consts::PI * 60f64.powi(3) * (1.0 - cavity * cavity * cavity);
+            for x in [0usize, 12, 24, 36, 48, 57] {
+                let chord = |r: f64| 2.0 * (r * r - (x * x) as f64).max(0.0).sqrt();
+                let want = 0.63 * (chord(60.0) - chord(60.0 * cavity)) / volume;
+                let got = img.data[70 * 141 + 70 + x];
+                assert!((got / want - 1.0).abs() < 2e-3, "{cavity} at {x}: {}", got / want);
+            }
+        }
+        m.sigma_ln = 0.5;
+        assert!(uses_sampler(&m, &[region(0.0, 60.0, 1.0, 1.0)], &f));
+        assert!(!uses_sampler(&m, &[region(0.0, 1.0, 1.0, 1.0)], &f));
+    }
+
+    #[test]
+    fn cluster_age_counts_only_mass_inside_the_frame() {
+        let f = Frame { width: 40, height: 40, pixel_pc: 1.0, center: (20.0, 20.0) };
+        // The older cluster is far outside, then just outside: its bounding box touches the frame but no light falls in.
+        for x in [500.0, 30.0] {
+            let (img, age) = cluster_image(&[region(0.0, 0.0, 1e3, 1.0), region(x, 0.0, 1e5, 9.0)], (0.0, 10.0), 10.0, &f).unwrap();
+            assert_eq!(age, 1.0, "{x}");
+            assert!((img.sum() / 1e3 - 1.0).abs() < 1e-9);
+        }
+        // Centred on the last column, slightly more than half of it is inside.
+        let (img, age) = cluster_image(&[region(0.0, 0.0, 1e3, 1.0), region(19.0, 0.0, 1e3, 9.0)], (0.0, 10.0), 10.0, &f).unwrap();
+        let inside = img.sum() - 1e3;
+        assert!((500.0..600.0).contains(&inside));
+        assert!((age - (1e3 + 9.0 * inside) / (1e3 + inside)).abs() < 1e-9, "{age}");
+    }
+
+    #[test]
     fn steady_star_formation_recovers_the_halpha_calibration() {
         let n = 200_000;
         let d = 100.0 / n as f64;
         let s: f64 = (0..n).map(|i| ionizing_rate_per_msun((i as f64 + 0.5) * d) * d * 1e6).sum();
         assert!((s / photons_per_sfr() - 1.0).abs() < 1e-3);
         // A sampled galaxy scatters around it through its few most massive clusters.
-        let r = sample_regions(&model(20.0), Seed(3));
+        let r = sample_regions(&model(20.0), Seed(3)).unwrap();
         let q: f64 = r.iter().map(|r| r.q).sum();
         assert!((q / (20.0 * photons_per_sfr()) - 1.0).abs() < 0.1, "{}", q / (20.0 * photons_per_sfr()));
         let mass: f64 = r.iter().map(|r| r.mass).sum();
@@ -984,7 +1154,7 @@ pub(crate) mod tests {
         let mut m = model(3.0);
         m.max_age = 40.0;
         let unit = 0.63 * halpha_per_photon(m.te);
-        let l: Vec<f64> = sample_regions(&m, Seed(5)).iter().map(|r| r.q * unit).collect();
+        let l: Vec<f64> = sample_regions(&m, Seed(5)).unwrap().iter().map(|r| r.q * unit).collect();
         let knee = m.masses.min * ionizing_rate_per_msun(0.0) * unit;
         let (faint, bright) = (power_law_slope(&l, 0.02 * knee, 0.8 * knee), power_law_slope(&l, 1.5 * knee, 100.0 * knee));
         assert!((faint - 1.2).abs() < 0.05, "{faint}");
@@ -1007,9 +1177,9 @@ pub(crate) mod tests {
             d.sort_by(f64::total_cmp);
             d[d.len() / 2]
         };
-        assert!(step(&sample_regions(&m, Seed(4))) > 2000.0);
+        assert!(step(&sample_regions(&m, Seed(4)).unwrap()) > 2000.0);
         m.complexes = Some(Complexes { mass: (1e5, 1e5), radius: 140.0 });
-        let r = sample_regions(&m, Seed(4));
+        let r = sample_regions(&m, Seed(4)).unwrap();
         // Separation of two points of a 2-D Gaussian: median sigma * sqrt(4 ln 2).
         let want = 140.0 / 2.45 * (4.0 * 2f64.ln()).sqrt();
         assert!((step(&r) / want - 1.0).abs() < 0.05, "{} vs {want}", step(&r));
@@ -1030,7 +1200,7 @@ pub(crate) mod tests {
     #[test]
     fn images_conserve_photons_at_any_scale() {
         let m = model(0.3);
-        let r = sample_regions(&m, Seed(7));
+        let r = sample_regions(&m, Seed(7)).unwrap();
         let q: f64 = r.iter().map(|r| r.q).sum();
         let layer = DiffuseLayer { mean_free_path: 1900.0, half_thickness: 1000.0 };
         for pixel_pc in [30.0, 100.0] {
@@ -1041,7 +1211,7 @@ pub(crate) mod tests {
             assert!((near / (0.63 * q) - 1.0).abs() < 1e-6, "{pixel_pc}: {}", near / (0.63 * q));
             let far: f64 = diffuse_image(&m, &layer, &r, &f).unwrap().data.iter().sum();
             assert!((far / (0.37 * q) - 1.0).abs() < 0.01, "{pixel_pc}: {}", far / (0.37 * q));
-            let mass: f64 = cluster_image(&r, (0.0, 1e9), 10.0, &f).unwrap().data.iter().sum();
+            let mass: f64 = cluster_image(&r, (0.0, 1e9), 10.0, &f).unwrap().0.data.iter().sum();
             assert!((mass / r.iter().map(|r| r.mass).sum::<f64>() - 1.0).abs() < 1e-9);
         }
     }
@@ -1052,7 +1222,7 @@ pub(crate) mod tests {
         let arms = SpiralArms::new(2.0, 20.0, 3000.0, 0.0, 0.2, 1.0, 0.0);
         m.distribution = Distribution::Disk { scale_length: 3000.0, hole: 0.0, edge: 12000.0, scale_height: 0.0, spiral: Some(arms) };
         let (s, c) = m.position_angle.sin_cos();
-        let r = sample_regions(&m, Seed(2));
+        let r = sample_regions(&m, Seed(2)).unwrap();
         let on = r
             .iter()
             .filter(|r| {

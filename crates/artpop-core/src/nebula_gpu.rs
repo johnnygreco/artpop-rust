@@ -96,7 +96,7 @@ mod tests {
             Err(e) => panic!("{}", e.message),
         };
         let m = model(0.3);
-        let regions = sample_regions(&m, Seed(7));
+        let regions = sample_regions(&m, Seed(7)).unwrap();
         // Whole regions, and a close-up where the largest exceed the full lattice and cross the edge.
         for (n, pixel_pc) in [(900, 8.0), (700, 0.3)] {
             let big = regions.iter().max_by(|a, b| a.radius.total_cmp(&b.radius)).unwrap();

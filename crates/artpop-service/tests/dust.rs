@@ -216,7 +216,10 @@ fn los_build_makes_maps_that_drive_sources() {
     {
         let mut req = los_request();
         req["backend"] = json!("gpu");
-        assert_eq!(e.err("dust.los-build", req)["path"], "/backend");
+        assert_eq!(e.err("dust.los-build", req.clone())["path"], "/backend");
+        // Validation refuses it too.
+        let v = e.err("system.validate", json!({ "operation": "dust.los-build", "request": common::with_version(req) }));
+        assert_eq!(v["path"], "/request/backend");
     }
 }
 

@@ -18,7 +18,7 @@ For practical steps, see the [`astro-star-forming-regions`](../skills/astro-star
 
 $$Q(M, t) = q_0 M \times \begin{cases} 1 & t \le 3.5\ \mathrm{Myr} \\ (t/3.5\ \mathrm{Myr})^{-5} & t > 3.5\ \mathrm{Myr} \end{cases}$$
 
-(Tenorio-Tagle et al. 2005). The constant $q_0$ is fixed by requiring that steady star formation gives $\log \mathrm{SFR} = \log L(\mathrm{H}\alpha) - 41.27$ (Kennicutt & Evans 2012, for a Kroupa IMF). `derived.halpha_luminosity_steady_state_erg_s` reports that expectation, and `derived.halpha_luminosity_erg_s` the realization. At low star formation rates the two differ by the chance presence of massive young clusters.
+(Tenorio-Tagle et al. 2005). The constant $q_0$ is fixed by requiring that steady star formation gives $\log \mathrm{SFR} = \log L(\mathrm{H}\alpha) - 41.27$ (Kennicutt & Evans 2012, for a Kroupa IMF). `derived.case_b_halpha_luminosity_steady_state_erg_s` reports that expectation, and `derived.halpha_luminosity_erg_s` the realization. The first always uses case B recombination; the second and all other Hα luminosities follow `lines` if it replaces Hα. At low star formation rates the two differ by the chance presence of massive young clusters.
 
 ## 2. Where the photons are absorbed
 
@@ -28,7 +28,7 @@ $$R_S = \left(\frac{3 Q_0 (1-f)}{4\pi n^2 \alpha_B}\right)^{1/3},$$
 
 and expands as $R = R_S\,[1 + 7 c_i t/(4 R_S)]^{4/7}$ (Spitzer 1978). It stalls when its pressure falls to the turbulent pressure of the ambient gas, at $R = R_S (c_i/\sigma)^{4/3}$ with $\sigma$ = `ambient_dispersion_kms`. As the cluster fades, the ionized radius shrinks as $(Q/Q_0)^{1/3}$.
 
-**Structure inside regions.** Emission follows density squared. The density is log-normal with $\sigma^2_{\ln\rho} = \ln(1 + b^2\mathcal{M}^2)$, the relation the [dust model](DUST_MODEL.md) uses, for ionized gas at $\mathcal{M} \approx 1.9$ (Hill et al. 2008 find 1.4–2.4). The field is three octaves of gradient noise with Kolmogorov amplitudes. The same spectrum makes the boundary uneven, through $R \propto n^{-2/3}$. A central cavity grows to `cavity_fraction` of the radius. That fraction is a morphological choice.
+**Structure inside regions.** Emission follows density squared. The density is log-normal with $\sigma^2_{\ln\rho} = \ln(1 + b^2\mathcal{M}^2)$, the relation the [dust model](DUST_MODEL.md) uses, for ionized gas at $\mathcal{M} \approx 1.9$ (Hill et al. 2008 find 1.4–2.4). The field is three octaves of gradient noise with Kolmogorov amplitudes. The same spectrum makes the boundary uneven, through $R \propto n^{-2/3}$. A central cavity grows to `cavity_fraction` of the radius. That fraction is a morphological choice. With `mach: 0` a region is a uniform shell, drawn from its closed form.
 
 **Diffuse gas.** The fraction $f$ = `photon_fraction` escapes the regions and travels a mean free path $\lambda$ through a layer of half-thickness `half_thickness_pc`. The absorbed photons per unit area around each cluster follow $e^{-s/\lambda}/(4\pi\lambda s^2)$, projected through the inclined layer. The defaults are $f = 0.37$ and $\lambda = 1.9$ kpc (Belfiore et al. 2022, for 19 spirals) and 1 kpc (Hill et al. 2008).
 
@@ -40,13 +40,13 @@ Each absorbed photon gives one case B recombination:
 - **Nebular continuum:** free–bound, free–free and two-photon emission (Nussbaumer & Schmutz 1984), with two-photon emission quenched by collisions at high density.
 - **Metal lines:** [O II], [O III], [N II] and [S II] from the oxygen abundance, through the empirical calibrations of Curti et al. (2020), valid for 12 + log(O/H) of 7.6 to 8.9.
 
-Lines and continuum are averaged over each band as photon-counting AB magnitudes. Give measured curves in `throughputs` where a line falls near a band edge. Otherwise the band is a top hat with the catalog's effective wavelength and width. `lines` adds or replaces any line. `birth_cloud_a_v` reddens the gas line by line, and `dust` applies a `dust_map`.
+Lines and continuum are averaged over each band as photon-counting AB magnitudes. `distance` is the luminosity distance, and `velocity_kms` shifts both through the band: $f_\nu = (1+z)\,L_{\nu(1+z)}/4\pi d_L^2$. Give measured curves in `throughputs` where a line falls near a band edge. Otherwise the band is a top hat with the catalog's effective wavelength and width. `lines` adds or replaces any line. `birth_cloud_a_v` reddens the gas line by line, and `dust` applies a `dust_map`.
 
-The result is an ordinary source with smooth components, so `source.compose`, `simulate` and the image operations treat it like starlight. The clusters come back as one `spatial_grid` of initial mass per age bin. Building stars on those grids puts the ionizing stars inside their own H II regions.
+The result is an ordinary source with smooth components, so `source.compose`, `simulate` and the image operations treat it like starlight. The clusters come back as one `spatial_grid` of initial mass per age bin, with the mean age of the mass inside the frame. Building stars on those grids puts the ionizing stars inside their own H II regions.
 
 ## 4. CPU and GPU
 
-The f64 CPU path is the reference. A build with the `gpu` feature can evaluate the density structure of resolved regions in f32 (`backend`: `gpu` or `auto`). Normalization and summation stay in f64 and are shared by both paths. In the tolerance test the largest pixel difference is 3 × 10⁻⁵ of the peak and total fluxes agree to 2 × 10⁻⁷.
+The f64 CPU path is the reference. A build with the `gpu` feature can evaluate the density structure of resolved regions in f32 (`backend`: `gpu` or `auto`). Normalization and summation stay in f64 and are shared by both paths. Regions that are unresolved or have no turbulence are always drawn on the CPU, and the GPU is not opened if there are no others. The response and the stored source name the backend that ran. In the tolerance test the largest pixel difference is 3 × 10⁻⁵ of the peak and total fluxes agree to 2 × 10⁻⁷.
 
 Time to draw the H II regions of an M51-like galaxy on an RTX 3080 and a 16-thread CPU (median of 3):
 

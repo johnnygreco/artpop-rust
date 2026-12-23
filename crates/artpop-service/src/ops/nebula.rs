@@ -14,7 +14,7 @@ use artpop_core::error::{Error, ErrorCode, Result};
 use artpop_core::filters::MagSystem;
 use artpop_core::image::Image;
 use artpop_core::nebula::{self, Bandpass, DiffuseLayer, Distribution, Frame, MassFunction};
-use artpop_core::spatial::{Categorical, CategoricalMethod};
+use artpop_core::spatial::{Categorical, CategoricalMethod, checked_pixels};
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -236,6 +236,7 @@ pub struct Throughput {
 #[serde(deny_unknown_fields)]
 pub struct BuildRequest {
     pub geometry: Geometry,
+    /// Luminosity distance, also used for the pixel scale.
     pub distance: Quantity,
     /// Galaxy centre relative to the frame model centre, pixels.
     #[serde(default)]
@@ -289,20 +290,32 @@ struct Plan {
     frame: Frame,
     distance_pc: f64,
     lines: Vec<nebula::Line>,
-    bands: Vec<(String, Bandpass, f64)>,
+    bands: Vec<BandLight>,
     expected_clusters: f64,
 }
 
-/// Most clusters one build may draw.
-const MAX_CLUSTERS: f64 = 5e6;
+/// Light in one band per absorbed ionizing photon.
+struct BandLight {
+    name: String,
+    /// Luminosity density over photon rate (erg Hz^-1).
+    per_photon: f64,
+    /// Magnitude offset from AB.
+    offset: f64,
+    /// Line fraction and shares, for the response.
+    report: Value,
+}
 
 fn fraction(v: f64, p: &str) -> Result<f64> {
     if (0.0..1.0).contains(&v) { Ok(v) } else { Err(Error::invalid(p, "Must lie in [0, 1).")) }
 }
 
+/// Validate a request from metadata alone. The star formation map is not read: `build` puts it into `model.distribution`.
 fn plan(ctx: &Ctx, req: &BuildRequest) -> Result<Plan> {
+    crate::ops::dust::require_gpu_build(req.backend)?;
     let g = &req.geometry;
     g.validate("/geometry", ctx.config().limits.max_image_pixels)?;
+    // The light and the clusters are stored as grids of the frame's size.
+    let cells = checked_pixels(g.width, g.height, ctx.exec.max_grid_pixels).map_err(|e| e.at("/geometry"))?;
     let distance_pc = positive(crate::units::length_pc(&req.distance, "/distance")?, "/distance")?;
     let pixel_pc = g.pixel_scale("/geometry")? * distance_pc * std::f64::consts::PI / 648_000.0;
     if req.offset_pixels.iter().any(|v| !v.is_finite()) {
@@ -386,15 +399,7 @@ fn plan(ctx: &Ctx, req: &BuildRequest) -> Result<Plan> {
             if req.offset_pixels != [0.0, 0.0] {
                 return Err(Error::invalid("/offset_pixels", "A star formation grid already covers the frame. Omit offset_pixels."));
             }
-            let cells = Categorical::new(&crate::ops::spatial::read_grid(&l)?, CategoricalMethod::Cdf);
-            let f = frame;
-            Distribution::Map {
-                cells: Box::new(move |rng| {
-                    let i = cells.draw(rng);
-                    let (x, y) = ((i % w) as f64 + rng.uniform() - 0.5, (i / w) as f64 + rng.uniform() - 0.5);
-                    ((x - f.center.0) * f.pixel_pc, (y - f.center.1) * f.pixel_pc)
-                }),
-            }
+            Distribution::Map { cells: Box::new(|_| (0.0, 0.0)) }
         }
     };
     let model = nebula::Model {
@@ -413,14 +418,22 @@ fn plan(ctx: &Ctx, req: &BuildRequest) -> Result<Plan> {
         inclination: req.inclination_deg.to_radians(),
         position_angle: req.position_angle_deg.to_radians(),
     };
-    let expected_clusters = nebula::expected_clusters(&model);
-    if expected_clusters > MAX_CLUSTERS {
-        return Err(Error::new(
-            ErrorCode::ResourceLimit,
-            format!("About {expected_clusters:.2e} clusters would form, more than {MAX_CLUSTERS:.0e}. Raise clusters.min_msun or lower max_age_myr."),
-        )
-        .at("/clusters/min_msun"));
+    let expected_clusters = nebula::expected_clusters(&model)?;
+
+    // Every image, held once more while it is stored.
+    let images = 2 + (model.diffuse_fraction > 0.0) as u64 + c.age_bins_myr.len().saturating_sub(1) as u64;
+    let mut bytes = (cells as u64).saturating_mul(8 * images);
+    // Regions, their stamps and one batch of samples.
+    bytes = bytes.saturating_add(expected_clusters as u64 * 300 + 50_000_000);
+    if model.diffuse_fraction > 0.0 {
+        // Transforms of the diffuse layer's grid, whose size is fixed.
+        bytes = bytes.saturating_add(400_000_000);
     }
+    if matches!(req.star_formation, StarFormation::Grid { .. }) {
+        // The map's weights and the sampler built from them.
+        bytes = bytes.saturating_add(cells as u64 * 8).saturating_add(CategoricalMethod::Cdf.working_bytes(cells));
+    }
+    require_memory(ctx, bytes, "the ionized gas and cluster images")?;
 
     let mut lines = nebula::lines(s.electron_temperature_k, s.oxygen_abundance);
     for (k, l) in req.lines.iter().enumerate() {
@@ -445,10 +458,22 @@ fn plan(ctx: &Ctx, req: &BuildRequest) -> Result<Plan> {
     if let Some(k) = req.throughputs.keys().find(|k| !req.bands.contains(k)) {
         return Err(Error::invalid(&format!("/throughputs/{k}"), "This band is not in bands."));
     }
-    let mut bands: Vec<(String, Bandpass, f64)> = Vec::new();
+    if !(req.velocity_kms.is_finite() && req.velocity_kms.abs() < 3e4) {
+        return Err(Error::invalid("/velocity_kms", "Velocity must be below 30000 km/s."));
+    }
+    let redshift = req.velocity_kms / 299_792.458;
+    non_negative(req.birth_cloud_a_v, "/birth_cloud_a_v")?;
+    positive(req.r_v, "/r_v")?;
+    let screen = |w: f64| -> Result<f64> {
+        if req.birth_cloud_a_v == 0.0 {
+            return Ok(1.0);
+        }
+        Ok(10f64.powf(-0.4 * req.birth_cloud_a_v * artpop_core::dust::ccm89(w, req.r_v).map_err(|e| e.at("/birth_cloud_a_v"))?))
+    };
+    let mut bands: Vec<BandLight> = Vec::new();
     for (k, name) in req.bands.iter().enumerate() {
         let p = format!("/bands/{k}");
-        if bands.iter().any(|b| b.0 == *name) {
+        if bands.iter().any(|b| b.name == *name) {
             return Err(Error::invalid(&p, format!("Band {name} is repeated.")));
         }
         let pass = if let Some(t) = req.throughputs.get(name) {
@@ -464,27 +489,45 @@ fn plan(ctx: &Ctx, req: &BuildRequest) -> Result<Plan> {
             Bandpass::TopHat { center: f.lam_eff_angstrom, width: f.dlam_angstrom }
         };
         let offset = catalog.offset(name, MagSystem::AB, system).map_err(|e| e.at(&p))?;
-        bands.push((name.clone(), pass, offset));
+        let (kind, at) = match pass {
+            Bandpass::Curve { .. } => ("throughput", format!("/throughputs/{name}")),
+            Bandpass::TopHat { .. } => ("top_hat", p),
+        };
+        let ([l, c], each) = nebula::band_per_photon(&pass, &lines, s.electron_temperature_k, s.density_cm3, redshift, screen).map_err(|e| e.at(&at))?;
+        let share: serde_json::Map<String, Value> =
+            each.iter().filter(|e| e.1 > 0.005 * (l + c)).map(|e| (e.0.clone(), json!((1e3 * e.1 / (l + c)).round() / 1e3))).collect();
+        bands.push(BandLight {
+            name: name.clone(),
+            per_photon: l + c,
+            offset,
+            report: json!({ "line_fraction": l / (l + c), "line_shares": share, "bandpass": kind }),
+        });
     }
-    if !(req.velocity_kms.is_finite() && req.velocity_kms.abs() < 3e4) {
-        return Err(Error::invalid("/velocity_kms", "Velocity must be below 30000 km/s."));
-    }
-    non_negative(req.birth_cloud_a_v, "/birth_cloud_a_v")?;
-    positive(req.r_v, "/r_v")?;
     if let Some(d) = &req.dust {
         crate::ops::dust::check_map_shape(ctx, d, g)?;
     }
-    // Every image, held once more while it is stored, plus the diffuse layer's transform and the clusters.
-    let images = 2 + c.age_bins_myr.len().saturating_sub(1) as u64;
-    let bytes = (g.width * g.height) as u64 * 8 * (images + 1) + 400_000_000 + (expected_clusters as u64) * 200;
-    require_memory(ctx, bytes, "the ionized gas and cluster images")?;
     Ok(Plan { model, layer, frame, distance_pc, lines, bands, expected_clusters })
 }
 
-/// Draw the H II regions on the requested backend; returns the image and the backend used.
+/// Sampler of sky offsets (pc) from the star formation map.
+fn read_map(ctx: &Ctx, grid: &ArtifactInput, f: Frame) -> Result<Distribution> {
+    let l = ctx.store().load(&grid.artifact_id, "/star_formation/grid/artifact_id", &["spatial_grid"])?;
+    let cells = Categorical::new(&crate::ops::spatial::read_grid(&l)?, CategoricalMethod::Cdf);
+    let w = f.width;
+    Ok(Distribution::Map {
+        cells: Box::new(move |rng| {
+            let i = cells.draw(rng);
+            let (x, y) = ((i % w) as f64 + rng.uniform() - 0.5, (i / w) as f64 + rng.uniform() - 0.5);
+            ((x - f.center.0) * f.pixel_pc, (y - f.center.1) * f.pixel_pc)
+        }),
+    })
+}
+
+/// Draw the H II regions on the requested backend; returns the image and the backend used. The GPU is opened only when
+/// it has regions to draw.
 fn region_image(ctx: &Ctx, p: &Plan, regions: &[nebula::Region], backend: Backend) -> Result<(Image, Value)> {
     #[cfg(feature = "gpu")]
-    if backend != Backend::Cpu {
+    if backend != Backend::Cpu && nebula::uses_sampler(&p.model, regions, &p.frame) {
         let drawn =
             artpop_core::nebula_gpu::Gpu::new().and_then(|mut g| Ok((nebula::region_image(&p.model, regions, &p.frame, &mut g)?, g.adapter().to_string())));
         match drawn {
@@ -494,10 +537,7 @@ fn region_image(ctx: &Ctx, p: &Plan, regions: &[nebula::Region], backend: Backen
         }
     }
     #[cfg(not(feature = "gpu"))]
-    {
-        crate::ops::dust::require_gpu_build(backend)?;
-        let _ = ctx;
-    }
+    let _ = (ctx, backend);
     Ok((
         nebula::region_image(&p.model, regions, &p.frame, &mut nebula::Cpu)?,
         json!({ "kind": "cpu", "precision": "f64", "threads": rayon::current_num_threads() }),
@@ -527,43 +567,27 @@ fn put_grid(ctx: &Ctx, img: Image, quantity: &str) -> Result<crate::store::Artif
 pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
     let mut timings = crate::ops::Timings::start();
     let seed = ctx.seed()?;
-    let p = plan(ctx, &req)?;
+    let mut p = plan(ctx, &req)?;
+    if let StarFormation::Grid { grid } = &req.star_formation {
+        p.model.distribution = read_map(ctx, grid, p.frame)?;
+    }
+    let p = p;
     let m = &p.model;
-    let mut regions = nebula::sample_regions(m, seed);
+    let mut regions = nebula::sample_regions(m, seed)?;
     timings.lap("sample_clusters");
 
-    let te = m.te;
-    let redshift = req.velocity_kms / 299_792.458;
-    let screen = |w: f64| -> Result<f64> {
-        if req.birth_cloud_a_v == 0.0 {
-            return Ok(1.0);
-        }
-        Ok(10f64.powf(-0.4 * req.birth_cloud_a_v * artpop_core::dust::ccm89(w, req.r_v).map_err(|e| e.at("/birth_cloud_a_v"))?))
-    };
     let four_pi_d2 = 4.0 * std::f64::consts::PI * (p.distance_pc * nebula::PC_CM).powi(2);
-    let mut per_photon = Vec::new();
-    let mut spectrum = serde_json::Map::new();
-    for (name, pass, offset) in &p.bands {
-        let ([l, c], each) = nebula::band_per_photon(pass, &p.lines, te, m.density, redshift, screen)?;
-        per_photon.push((name.clone(), l + c, *offset));
-        let share: serde_json::Map<String, Value> =
-            each.iter().filter(|e| e.1 > 0.005 * (l + c)).map(|e| (e.0.clone(), json!((1e3 * e.1 / (l + c)).round() / 1e3))).collect();
-        spectrum.insert(
-            name.clone(),
-            json!({ "line_fraction": l / (l + c), "line_shares": share, "bandpass": if matches!(pass, Bandpass::Curve { .. }) { "throughput" } else { "top_hat" } }),
-        );
-    }
     let mags = |q: f64| -> IndexMap<String, Option<f64>> {
-        per_photon
+        p.bands
             .iter()
-            .map(|(b, f, offset)| {
-                let flux = q * f / four_pi_d2;
-                (b.clone(), (flux > 0.0).then(|| -2.5 * flux.log10() - artpop_core::imager::AB_ZERO + offset))
+            .map(|b| {
+                let flux = q * b.per_photon / four_pi_d2;
+                (b.name.clone(), (flux > 0.0).then(|| -2.5 * flux.log10() - artpop_core::imager::AB_ZERO + b.offset))
             })
             .collect()
     };
 
-    let band_names: Vec<String> = p.bands.iter().map(|b| b.0.clone()).collect();
+    let band_names: Vec<String> = p.bands.iter().map(|b| b.name.clone()).collect();
     let dust = req.dust.as_ref().map(|d| crate::ops::dust::resolve(ctx, d, &band_names, &req.geometry, seed)).transpose()?.map(|(r, _)| r);
     let mut out = OpOutput::default();
     let mut smooth = Vec::new();
@@ -573,7 +597,8 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
     if let StarFormation::Grid { grid } = &req.star_formation {
         inputs.push(grid.artifact_id.clone());
     }
-    let halpha = nebula::halpha_per_photon(te);
+    // Intrinsic H-alpha energy per photon of the lines actually drawn, which `lines` may have replaced.
+    let halpha = nebula::hbeta_per_photon(m.te) * p.lines.iter().find(|l| l.name == "Halpha").map_or(0.0, |l| l.over_hbeta);
     let mut add = |label: &str, img: Image| -> Result<()> {
         let q = img.sum();
         if q <= 0.0 {
@@ -610,14 +635,11 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
 
     let mut clusters = Vec::new();
     for w in req.clusters.age_bins_myr.windows(2) {
-        let inside = |r: &&nebula::Region| r.age >= w[0] && r.age < w[1];
-        let img = nebula::cluster_image(&regions, (w[0], w[1]), req.clusters.association_radius_pc, &p.frame)?;
+        let (img, mean_age) = nebula::cluster_image(&regions, (w[0], w[1]), req.clusters.association_radius_pc, &p.frame)?;
         let mass = img.sum();
         if mass <= 0.0 {
             continue;
         }
-        let formed: f64 = regions.iter().filter(inside).map(|r| r.mass).sum();
-        let mean_age = regions.iter().filter(inside).map(|r| r.mass * r.age).sum::<f64>() / formed;
         let r = put_grid(ctx, img, "initial cluster mass, Msun")?;
         clusters.push(json!({
             "age_myr": [w[0], w[1]],
@@ -652,11 +674,16 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
         "clusters": count,
         "ionizing_photons_per_s": emitted,
         "halpha_luminosity_erg_s": emitted * halpha,
-        "halpha_luminosity_steady_state_erg_s": m.sfr * nebula::photons_per_sfr() * halpha,
-        "sound_speed_kms": nebula::sound_speed(te),
+        // The calibration of the star formation rate, whatever `lines` says.
+        "case_b_halpha_luminosity_steady_state_erg_s": m.sfr * nebula::photons_per_sfr() * nebula::halpha_per_photon(m.te),
+        "sound_speed_kms": nebula::sound_speed(m.te),
         "sigma_ln_density": m.sigma_ln,
     });
-    let request = serde_json::to_value(&req).unwrap_or_default();
+    // Record what drew the image, not `auto`. Adapter names and thread counts stay in the response.
+    let mut request = serde_json::to_value(&req).unwrap_or_default();
+    request["backend"] = backend["kind"].clone();
+    let backend_meta = json!({ "kind": backend["kind"], "precision": backend["precision"] });
+    let spectrum: serde_json::Map<String, Value> = p.bands.iter().map(|b| (b.name.clone(), b.report.clone())).collect();
     let lines: Value = p.lines.iter().map(|l| (l.name.clone(), json!(l.over_hbeta))).collect::<serde_json::Map<_, _>>().into();
     let source = SourceData {
         geometry: req.geometry.clone(),
@@ -671,7 +698,7 @@ pub fn build(ctx: &Ctx, req: BuildRequest) -> Result<OpOutput> {
         labels: None,
         smooth,
         components,
-        provenance: json!({ "kind": "nebula", "request": request, "derived": derived }),
+        provenance: json!({ "kind": "nebula", "request": request, "derived": derived, "backend": backend_meta }),
     };
     let r = crate::ops::source::put_source(ctx, source, inputs)?;
     timings.lap("store");
