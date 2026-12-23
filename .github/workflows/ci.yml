@@ -103,6 +103,17 @@ jobs:
       - name: Workspace tests
         run: cargo test --locked --workspace
 
+      - name: Install a software Vulkan driver for the GPU tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+
+      # Linux renders with a software Vulkan driver and macOS with Metal. Without an adapter only the shader and tiling checks run.
+      - name: GPU feature tests
+        if: runner.os != 'Windows'
+        run: |
+          cargo test --locked --release --features gpu -p artpop-core --lib gpu -- --nocapture
+          cargo test --locked --features gpu -p artpop-service --lib --test smooth_backend -- --nocapture
+
       - name: Benchmark harness unit tests
         if: runner.os != 'Windows'
         run: python3 -m unittest discover -s tools -p 'test_*.py' -v

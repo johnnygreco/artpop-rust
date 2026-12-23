@@ -5,9 +5,7 @@
 use crate::dust_los::{DustShape, LosModel, RowRaw, StarComponent, Vertical};
 use crate::error::Result;
 use crate::gpu::{Kernel, NOISE_WGSL, gpu_err};
-use wgpu::util::DeviceExt;
 
-const SRC: &str = include_str!("dust_los.wgsl");
 const H_LEVELS: usize = 32;
 const H_STARS: usize = 96;
 const H_DUST: usize = 128;
@@ -15,6 +13,11 @@ const DUST_STRIDE: usize = 20;
 const H_OCT: usize = H_DUST + 8 * DUST_STRIDE;
 const H_WOCT: usize = H_OCT + 80;
 const LEN: usize = H_WOCT + 80;
+
+/// The complete shader, as compiled at run time.
+pub(crate) fn source() -> String {
+    format!("{}\n{NOISE_WGSL}", include_str!("dust_los.wgsl"))
+}
 
 fn finite(v: f64) -> f32 {
     if v.is_finite() { v as f32 } else { 1e30 }
@@ -141,19 +144,11 @@ pub fn integrate_rows_gpu(m: &LosModel, r0: usize, r1: usize) -> Result<(Vec<Row
 }
 
 async fn run(m: &LosModel, params: &[f32], r0: usize, r1: usize) -> Result<(Vec<RowRaw>, String)> {
-    let kernel = Kernel::new("dust los", &format!("{SRC}\n{NOISE_WGSL}")).await?;
+    let kernel = Kernel::new("dust los", &source()).await?;
     let (device, queue, lim) = (&kernel.device, &kernel.queue, &kernel.limits);
-    let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("params"),
-        contents: bytemuck::cast_slice(params),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let cbuf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("chunk"),
-        size: 16,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let (pbuf, cbuf) = Kernel::scoped(device, || {
+        Ok((kernel.upload("params", params, wgpu::BufferUsages::STORAGE), kernel.upload("chunk", &[0u32; 4], wgpu::BufferUsages::UNIFORM)))
+    })?;
     let (ns, nl, w) = (m.stars.len(), m.levels.len(), m.width);
     let stride = ns * nl + ns + 1;
     let row_bytes = (w * stride * 4) as u64;

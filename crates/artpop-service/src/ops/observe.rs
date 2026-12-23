@@ -144,7 +144,7 @@ fn render(
     let mut smooth = Vec::new();
     if let Some(units) = smooth_units {
         if selection.is_all() {
-            let backend = SmoothBackend::new(backend, "/smooth_backend")?;
+            let backend = SmoothBackend::new(backend);
             smooth = render_smooth(&backend, ctx.store(), s, band, None, units, &mut img)?;
             backend.warn(ctx);
         } else if !s.smooth.is_empty() {
@@ -204,7 +204,7 @@ fn render_recipe(
         if has_points && ctx.operation == "observe.artificial" { psf.map_or(0.0, |p| point_edge_signal(&img, &p.kernel, &p.metadata, None)) } else { 0.0 };
     let mut smooth = Vec::new();
     if let Some(units) = smooth_units {
-        let backend = SmoothBackend::new(backend, "/smooth_backend")?;
+        let backend = SmoothBackend::new(backend);
         smooth = render_smooth_components(&backend, ctx.store(), &rs.smooth, &rs.geometry, band, None, units, &mut img)?;
         backend.warn(ctx);
     }
@@ -219,7 +219,7 @@ fn render_recipe(
 }
 
 pub fn ideal(ctx: &Ctx, mut req: IdealRequest) -> Result<OpOutput> {
-    req.smooth_backend.check("/smooth_backend")?;
+    req.smooth_backend.preflight("/smooth_backend")?;
     super::psf::bind_reference(&mut req.psf, &req.bandpass).map_err(|e| e.under("/psf"))?;
     let t0 = std::time::Instant::now();
     let mut extra_arts = Vec::new();
@@ -485,7 +485,7 @@ fn observation_instrument(ctx: &Ctx, req: &ArtificialRequest, magnitude_system: 
 }
 
 pub fn artificial(ctx: &Ctx, mut req: ArtificialRequest) -> Result<OpOutput> {
-    req.smooth_backend.check("/smooth_backend")?;
+    req.smooth_backend.preflight("/smooth_backend")?;
     super::psf::bind_reference(&mut req.psf, &req.bandpass).map_err(|e| e.under("/psf"))?;
     let t0 = std::time::Instant::now();
     let mut extra_arts = Vec::new();

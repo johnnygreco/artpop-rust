@@ -824,6 +824,13 @@ fn eval_disk_local(xm: f64, ym: f64, amplitude: f64, scale_radius: f64, inv_hr: 
     }
 }
 
+/// Whether an offset from the model center (pixels) is zero up to rounding. The arms of a spiral meet at its center, so
+/// the light there depends on an azimuth that rounding would otherwise pick. Every path uses azimuth 0 instead.
+#[inline(always)]
+fn at_center(dx: f64, dy: f64) -> bool {
+    dx.abs() < 1e-9 && dy.abs() < 1e-9
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn eval_spiral_uv(
@@ -1020,8 +1027,7 @@ impl PreparedModel {
             } => {
                 let dx = x - x0;
                 let dy = y - y0;
-                let u = dx.mul_add(c_r, dy * s_r);
-                let v = dx.mul_add(neg_s_b, dy * c_b);
+                let (u, v) = if at_center(dx, dy) { (0.0, 0.0) } else { (dx.mul_add(c_r, dy * s_r), dx.mul_add(neg_s_b, dy * c_b)) };
                 eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, inv_arm_start2, flocculence)
             }
             PreparedKind::Sum => self.children.iter().map(|c| c.eval(x, y)).sum(),
@@ -1506,8 +1512,7 @@ impl PreparedModel {
                 let v0 = dy * c_b + (x0_f - x0) * neg_s_b;
                 for (j, dst) in out.iter_mut().enumerate() {
                     let jf = j as f64;
-                    let u = jf.mul_add(c_r, u0);
-                    let v = jf.mul_add(neg_s_b, v0);
+                    let (u, v) = if at_center(x0_f + jf - x0, dy) { (0.0, 0.0) } else { (jf.mul_add(c_r, u0), jf.mul_add(neg_s_b, v0)) };
                     let val = eval_spiral_uv(u, v, amplitude, arms, winding, arm_contrast, inv_taper2, clumpiness, outer_radius, inv_arm_start2, flocculence);
                     *dst += val;
                     sum += val;
@@ -2610,6 +2615,39 @@ mod tests {
                 }
                 let rel = ((got - want) / want).abs();
                 assert!(rel < 1e-6, "hr={hr_t} hz={hz_t} inc={inc_t} vp={vp:?} ({xm},{ym}): got={got} want={want} rel={rel}");
+            }
+        }
+    }
+
+    #[test]
+    fn spiral_center_does_not_depend_on_the_row_start() {
+        for (x0, y0) in [(50.0, 50.0), (1234.0, 7.0), (50.0 + 1e-14, 50.0)] {
+            for theta in [0.0, 0.4, 2.0, 4.0] {
+                let m = Model::Spiral {
+                    x0,
+                    y0,
+                    amplitude: 1.0,
+                    scale_radius: 15.0,
+                    arms: 3,
+                    pitch_deg: 12.0,
+                    arm_contrast: 0.9,
+                    ellip: 0.3,
+                    theta,
+                    inner_taper: 0.0,
+                    clumpiness: 0.0,
+                    outer_radius: 0.0,
+                    arm_start_radius: 0.0,
+                    flocculence: 0.0,
+                }
+                .prepare()
+                .unwrap();
+                let x = x0.round() as usize;
+                assert!((m.eval(x as f64, y0) - 1.9).abs() < 1e-12);
+                for start in [0, 1, 13, x - 1, x] {
+                    let mut row = vec![0.0; x + 5 - start];
+                    m.add_row_range(y0, start, &mut row);
+                    assert!((row[x - start] - 1.9).abs() < 1e-12, "x0={x0} theta={theta} start={start}: {}", row[x - start]);
+                }
             }
         }
     }

@@ -65,7 +65,63 @@ fn gpu_requests_fail_cleanly_without_the_feature() {
         req[field] = json!("gpu");
         assert_eq!(e.err(op, req.clone())["path"], format!("/{field}"), "{op}");
         req["schema_version"] = json!("1");
-        assert_eq!(e.err("system.validate", json!({ "operation": op, "request": req }))["path"], format!("/request/{field}"), "{op}");
+        for check in ["system.validate", "system.estimate"] {
+            assert_eq!(e.err(check, json!({ "operation": op, "request": req }))["path"], format!("/request/{field}"), "{check} {op}");
+        }
+    }
+}
+
+/// A rejected backend stops a simulation before it stores its population and source.
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn rejected_backend_leaves_the_store_unchanged() {
+    let e = Env::new("smooth-backend-side-effects");
+    let iso = e.fixture_isochrone();
+    let mut req = json!({
+        "population": {
+            "isochrone": { "artifact_id": iso },
+            "normalization": { "kind": "total_mag", "band": "LSST_i", "value": 15.0 },
+            "distance": { "value": 16.5, "unit": "Mpc" },
+            "resolved": false
+        },
+        "source": { "spatial_model": disk(60.0), "geometry": { "width": W, "height": H, "pixel_scale_arcsec": 0.2 }, "smooth_light": true },
+        "observations": [{ "bandpass": "LSST_i" }],
+        "render": { "kind": "ideal" },
+        "outputs": { "retain": ["source"] },
+        "smooth_backend": "gpu",
+        "execution": seed("0000000000000b03")
+    });
+    let stored = || e.ok("artifact.list", json!({}))["result"].clone();
+    let before = stored();
+    assert_eq!(e.err("simulate", req.clone())["path"], "/smooth_backend");
+    assert_eq!(stored(), before);
+    // The same request is valid otherwise, and does store its source.
+    req["smooth_backend"] = json!("cpu");
+    e.ok("simulate", req);
+    assert_ne!(stored(), before);
+}
+
+/// Grids that the GPU kernel does not implement keep the CPU's metadata and identifiers, with or without an adapter.
+#[cfg(feature = "gpu")]
+#[test]
+fn cpu_only_grids_are_not_reported_as_gpu() {
+    let e = Env::new("smooth-backend-cpu-grid");
+    let constant = json!({ "kind": "constant", "amplitude": 1.0 });
+    let blob = json!({ "kind": "gaussian", "x_pixel": 2, "y_pixel": 2, "amplitude": 2.0, "sigma_pixels": 1.3 });
+    let sum = json!({ "kind": "sum", "terms": [constant, blob] });
+    let grid = |model: &Value, backend: &str| e.ok("spatial.grid-build", json!({ "width": 4, "height": 5, "model": model, "backend": backend }));
+    for model in [&constant, &blob, &sum] {
+        let cpu = grid(model, "cpu");
+        for backend in ["gpu", "auto"] {
+            let g = grid(model, backend);
+            assert_eq!(id(&g, "spatial_grid_artifact_id"), id(&cpu, "spatial_grid_artifact_id"));
+            assert!(g["result"].get("backend").is_none());
+        }
+    }
+    if artpop_core::spatial::gpu::adapter().is_ok() {
+        let disk = json!({ "kind": "disk", "x_pixel": 2, "y_pixel": 2, "amplitude": 1, "scale_radius_pixels": 11, "scale_height_pixels": 2, "inclination_deg": 80, "position_angle_rad": 0.4 });
+        let mixed = grid(&json!({ "kind": "sum", "terms": [disk, constant] }), "gpu");
+        assert_eq!(mixed["result"]["backend"], json!({ "kind": "mixed", "precision": "f32", "gpu_terms": 1, "cpu_terms": 1 }));
     }
 }
 

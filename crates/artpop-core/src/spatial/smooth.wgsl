@@ -10,10 +10,27 @@ struct Chunk {
     rows: u32,
 }
 
-// Layout written by `pack` in gpu.rs.
+// Written by `pack` in gpu.rs; change both together.
+//
+//  slot   Sersic           spiral                disk (point evaluation)       disk (pixel integral)
+//  0      model kind (KIND_*)
+//  1, 2   cosine and sine of the position angle
+//  3, 4   inverse scales along the major and minor axes (disk: 1/scale_radius, 1/scale_height)
+//  5-8    first and last x, then y, of the pixels that need 2x2 quadrature, relative to the center pixel
+//  9      1 for an exponential vertical profile, 0 for sech^2 (disks only)
+//  10     -b_n             arms                  LOW: 1/cos i, HIGH: 1/sin i   scale radius r
+//  11     1/(2n)           winding               LOW: shift, HIGH: slope       projected scale height h
+//  12     -                arm contrast          norm over amplitude           slope
+//  13     -                1/inner_taper^2       -                             height factor
+//  14     -                clumpiness            -                             -
+//  15     -                outer radius          -                             -
+//  16     -                1/arm_start^2         -                             -
+//  17     -                flocculence           -                             -
 @group(0) @binding(0) var<storage, read> p: array<f32>;
 @group(0) @binding(1) var<uniform> chunk: Chunk;
-@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+// Model coordinates (major, minor) of the pixels at multiples of 16 from the center pixel that are nearest to the chunk's pixels.
+@group(0) @binding(2) var<storage, read> blocks: array<vec2<f32>>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
 const KIND_SERSIC = 0;
 const KIND_SPIRAL = 1;
@@ -42,27 +59,30 @@ struct Panels {
     n: i32,
 }
 
+// Sorted break points; unused entries hold FAR.
 fn panels(lo: f32, hi: f32) -> Panels {
-    var q: Panels;
-    q.at[0] = lo;
-    q.at[1] = hi;
-    q.n = 2;
-    return q;
+    return Panels(array<f32, 10>(lo, hi, FAR, FAR, FAR, FAR, FAR, FAR, FAR, FAR), 2);
 }
 
-// Insert a break point, keeping the list sorted.
+// Insert a break point, keeping the list sorted. Written without a loop or a computed index on the left-hand side,
+// which the DX12 compiler rejects.
 fn cut(q: ptr<function, Panels>, c: f32) {
-    let last = (*q).n - 1;
-    if !(c > (*q).at[0] && c < (*q).at[last]) || (*q).n >= 10 {
+    if !(c > (*q).at[0] && c < (*q).at[(*q).n - 1]) || (*q).n >= 10 {
         return;
     }
-    var j = last;
-    (*q).at[j + 1] = (*q).at[j];
-    while j > 0 && (*q).at[j - 1] > c {
-        (*q).at[j] = (*q).at[j - 1];
-        j--;
-    }
-    (*q).at[j] = c;
+    let a = (*q).at;
+    (*q).at = array<f32, 10>(
+        a[0],
+        min(a[1], max(c, a[0])),
+        min(a[2], max(c, a[1])),
+        min(a[3], max(c, a[2])),
+        min(a[4], max(c, a[3])),
+        min(a[5], max(c, a[4])),
+        min(a[6], max(c, a[5])),
+        min(a[7], max(c, a[6])),
+        min(a[8], max(c, a[7])),
+        min(a[9], max(c, a[8])),
+    );
     (*q).n++;
 }
 
@@ -130,7 +150,7 @@ fn x_bessel_k1(x: f32) -> f32 {
 }
 
 fn is_exponential() -> bool {
-    return p[14] != 0.0;
+    return p[9] != 0.0;
 }
 
 fn vertical(u: f32) -> f32 {
@@ -170,26 +190,26 @@ fn vertical_integral(b0: f32, d: f32) -> f32 {
 }
 
 fn sersic(xm: f32, ym: f32) -> f32 {
-    let u = xm * p[7];
-    let v = ym * p[8];
+    let u = xm * p[3];
+    let v = ym * p[4];
     let z2 = u * u + v * v;
     var z = 0.0;
     if z2 > 0.0 {
-        z = pow(z2, p[16]);
+        z = pow(z2, p[11]);
     }
-    return exp(p[15] * (z - 1.0));
+    return exp(p[10] * (z - 1.0));
 }
 
 fn spiral(xm: f32, ym: f32) -> f32 {
-    let arms = p[15];
-    let winding = p[16];
-    let inv_taper2 = p[18];
-    let clumpiness = p[19];
-    let outer = p[20];
-    let inv_start2 = p[21];
-    let floc = p[22];
-    let u = xm * p[7];
-    let v = ym * p[8];
+    let arms = p[10];
+    let winding = p[11];
+    let inv_taper2 = p[13];
+    let clumpiness = p[14];
+    let outer = p[15];
+    let inv_start2 = p[16];
+    let floc = p[17];
+    let u = xm * p[3];
+    let v = ym * p[4];
     let r2 = u * u + v * v;
     let r = sqrt(r2);
     if outer > 0.0 && r >= outer {
@@ -199,7 +219,7 @@ fn spiral(xm: f32, ym: f32) -> f32 {
     let log_r = log(1.0 + 4.0 * r);
     let c1 = cosine(arms * (phi - winding * log_r));
     let c2 = 2.0 * c1 * c1 - 1.0;
-    var contrast = p[17];
+    var contrast = p[12];
     if inv_start2 > 0.0 {
         contrast *= one_minus_exp(r2 * inv_start2);
     }
@@ -231,9 +251,9 @@ fn spiral(xm: f32, ym: f32) -> f32 {
 
 // Disk below the thickness at which the radial integral becomes the smoother one: integrate over height.
 fn disk_low(xm: f32, ym: f32) -> f32 {
-    let inv_hr = p[7];
-    let shift = p[16];
-    let y0 = abs(ym) * p[15];
+    let inv_hr = p[3];
+    let shift = p[11];
+    let y0 = abs(ym) * p[10];
     let star = y0 / shift;
     let width = max(2.0 / (inv_hr * shift), 0.25);
     var q = panels(0.0, select(18.0, 30.0, is_exponential()));
@@ -255,17 +275,17 @@ fn disk_low(xm: f32, ym: f32) -> f32 {
         }
         sum += part * half;
     }
-    return p[17] * sum;
+    return p[12] * sum;
 }
 
 // Thicker or steeper disks: integrate over the radial coordinate along the sight line.
 fn disk_high(xm: f32, ym: f32) -> f32 {
-    let slope = p[16];
-    let xr = abs(xm) * p[7];
+    let slope = p[11];
+    let xr = abs(xm) * p[3];
     if xr > 45.0 {
         return 0.0;
     }
-    let z = ym * p[8] * p[15];
+    let z = ym * p[4] * p[10];
     let v_max = sqrt(32.0 * (32.0 + 2.0 * xr));
     let w_r = min(2.0 + sqrt(xr), v_max);
     var q = panels(-v_max, v_max);
@@ -289,7 +309,7 @@ fn disk_high(xm: f32, ym: f32) -> f32 {
         }
         sum += part * half;
     }
-    return p[17] * sum;
+    return p[12] * sum;
 }
 
 fn profile(kind: i32, xm: f32, ym: f32) -> f32 {
@@ -301,10 +321,10 @@ fn profile(kind: i32, xm: f32, ym: f32) -> f32 {
             return spiral(xm, ym);
         }
         case KIND_FACE_ON: {
-            return exp(-sqrt(xm * xm + ym * ym) * p[7]);
+            return exp(-sqrt(xm * xm + ym * ym) * p[3]);
         }
         case KIND_EDGE_ON: {
-            return p[17] * x_bessel_k1(abs(xm) * p[7]) * vertical(ym * p[8]);
+            return p[12] * x_bessel_k1(abs(xm) * p[3]) * vertical(ym * p[4]);
         }
         case KIND_LOW: {
             return disk_low(xm, ym);
@@ -327,13 +347,13 @@ fn chord_bounds(offset: f32, slope: f32) -> vec2<f32> {
 
 // Light of a thin disk between minor coordinates `lo` and `lo + d` (scale heights) at major coordinate `ur` (scale radii).
 fn thin_chord(kind: i32, ur: f32, lo: f32, d: f32) -> f32 {
-    let r = p[15];
+    let r = p[10];
     if kind == KIND_THIN_EDGE_ON {
         return r * x_bessel_k1(abs(ur)) * vertical_integral(lo, d);
     }
-    let slope = p[17];
-    let z0 = lo * p[18];
-    let dz = d * p[18];
+    let slope = p[12];
+    let z0 = lo * p[13];
+    let dz = d * p[13];
     var q = panels(-32.0, 32.0);
     cut(&q, -12.0);
     cut(&q, -3.0);
@@ -359,10 +379,10 @@ fn thin_chord(kind: i32, ur: f32, lo: f32, d: f32) -> f32 {
 // Exact pixel integral of a thin disk (`projected_pixel`). Lengths along the major axis are relative to the pixel
 // center `xm`, which keeps subpixel precision far from the galaxy center.
 fn thin_pixel(kind: i32, xm: f32, ym: f32) -> f32 {
-    let c = p[1] + p[2];
-    let s = p[3] + p[4];
-    let r = p[15];
-    let h = p[16];
+    let c = p[1];
+    let s = p[2];
+    let r = p[10];
+    let h = p[11];
     let reach = 0.5 * (abs(c) + abs(s));
     let lo = max(-reach, -32.0 * r - xm);
     let hi = min(reach, 32.0 * r - xm);
@@ -413,20 +433,29 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let kind = i32(p[0]);
-    let ix = f32(chunk.x + i32(id.x));
-    let iy = f32(chunk.y + i32(id.y));
-    // The high parts of the direction cosines have 10 fractional bits, so these products and their cancelling
-    // difference are exact for offsets up to 8192 pixels.
-    let xm = (ix * p[1] + iy * p[3]) + ((ix * p[2] + iy * p[4]) - p[5]);
-    let ym = (iy * p[1] - ix * p[3]) + ((iy * p[2] - ix * p[4]) - p[6]);
+    let x = chunk.x + i32(id.x);
+    let y = chunk.y + i32(id.y);
+    // The host rotates block centers in f64. Only offsets of at most 8 pixels are rotated here, so f32 rounding stays
+    // far below a pixel however far the galaxy center is, even when the compiler reorders the arithmetic.
+    let bx = (x + 8) >> 4u;
+    let by = (y + 8) >> 4u;
+    let bx0 = (chunk.x + 8) >> 4u;
+    let stride = ((chunk.x + i32(chunk.width) + 7) >> 4u) - bx0 + 1;
+    let block = blocks[(by - ((chunk.y + 8) >> 4u)) * stride + bx - bx0];
+    let lx = f32(x - 16 * bx);
+    let ly = f32(y - 16 * by);
+    let xm = block.x + (lx * p[1] + ly * p[2]);
+    let ym = block.y + (ly * p[1] - lx * p[2]);
+    let ix = f32(x);
+    let iy = f32(y);
     var value = 0.0;
     if kind >= KIND_THIN_EDGE_ON {
         value = thin_pixel(kind, xm, ym);
-    } else if ix >= p[9] && ix <= p[10] && iy >= p[11] && iy <= p[12] {
+    } else if ix >= p[5] && ix <= p[6] && iy >= p[7] && iy <= p[8] {
         // Two-point Gauss quadrature per axis near the center.
         let g = 0.288675134594813;
-        let c = p[1] + p[2];
-        let s = p[3] + p[4];
+        let c = p[1];
+        let s = p[2];
         for (var k = 0; k < 4; k++) {
             let dx = select(-g, g, (k & 1) == 1);
             let dy = select(-g, g, k >= 2);

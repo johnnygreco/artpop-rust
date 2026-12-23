@@ -92,17 +92,25 @@ pub struct GridBuildRequest {
     pub backend: Backend,
 }
 
-/// Evaluate a model grid; returns whether the GPU did it.
-fn model_grid(ctx: &Ctx, model: &Model, req: &GridBuildRequest) -> Result<(WeightGrid, bool)> {
+/// Evaluate a model grid; also describes the backend when the GPU evaluated any of it.
+fn model_grid(ctx: &Ctx, model: &Model, req: &GridBuildRequest) -> Result<(WeightGrid, Option<Value>)> {
     #[cfg(feature = "gpu")]
-    if req.backend == Backend::Gpu || (req.backend == Backend::Auto && spatial::gpu::grid_worthwhile(model, req.width * req.height)) {
+    if let (gpu @ 1.., cpu) = spatial::gpu::grid_terms(model)?
+        && (req.backend == Backend::Gpu || (req.backend == Backend::Auto && spatial::gpu::grid_worthwhile(model, req.width * req.height)))
+    {
         match spatial::gpu::weight_grid(model, req.width, req.height, ctx.exec.max_grid_pixels) {
-            Ok(g) => return Ok((g, true)),
+            Ok(g) => {
+                let backend = match cpu {
+                    0 => json!({ "kind": "gpu", "precision": "f32" }),
+                    _ => json!({ "kind": "mixed", "precision": "f32", "gpu_terms": gpu, "cpu_terms": cpu }),
+                };
+                return Ok((g, Some(backend)));
+            }
             Err(e) if req.backend == Backend::Auto => ctx.warn("GPU_UNAVAILABLE", format!("GPU model evaluation failed, using the CPU: {}", e.message)),
             Err(e) => return Err(e),
         }
     }
-    Ok((WeightGrid::from_model(model, req.width, req.height, ctx.exec.max_grid_pixels)?, false))
+    Ok((WeightGrid::from_model(model, req.width, req.height, ctx.exec.max_grid_pixels)?, None))
 }
 
 pub fn load_grid_from_store(store: &crate::store::Store, id: &str, pointer: &str) -> Result<(WeightGrid, Value)> {
@@ -140,7 +148,7 @@ pub fn grid_build(ctx: &Ctx, req: GridBuildRequest) -> Result<OpOutput> {
     }
     spatial::checked_pixels(req.width, req.height, ctx.exec.max_grid_pixels)?;
     req.backend.check("/backend")?;
-    let mut on_gpu = false;
+    let mut backend = None;
     let grid = if let Some(rows) = &req.weights_yx {
         if rows.len() != req.height || rows.iter().any(|r| r.len() != req.width) {
             return Err(Error::new(ErrorCode::ShapeMismatch, format!("weights_yx must have {} rows of {} values.", req.height, req.width)).at("/weights_yx"));
@@ -157,8 +165,8 @@ pub fn grid_build(ctx: &Ctx, req: GridBuildRequest) -> Result<OpOutput> {
         }
         WeightGrid::from_weights(img.width, img.height, img.data)?
     } else {
-        let (g, gpu) = model_grid(ctx, req.model.as_ref().unwrap(), &req).map_err(|e| e.under("/model"))?;
-        on_gpu = gpu;
+        let (g, b) = model_grid(ctx, req.model.as_ref().unwrap(), &req).map_err(|e| e.under("/model"))?;
+        backend = b;
         g
     };
     let img = Image::new(grid.width, grid.height, grid.weights.clone())?;
@@ -171,16 +179,15 @@ pub fn grid_build(ctx: &Ctx, req: GridBuildRequest) -> Result<OpOutput> {
         "layout": "row-major weights[y][x]",
         "model": req.model,
     });
-    let backend = json!({ "kind": "gpu", "precision": "f32" });
-    if on_gpu {
-        meta["backend"] = backend.clone();
+    if let Some(b) = &backend {
+        meta["backend"] = b.clone();
     }
     let inputs = req.weights_image.iter().map(|a| a.artifact_id.clone()).collect();
     let shape = vec![img.height, img.width];
     let r = ctx.put("spatial_grid", meta, vec![Member::f64_owned("weights", img.data, shape, None)], inputs)?;
     let mut result = json!({ "spatial_grid_artifact_id": r.artifact_id, "width": grid.width, "height": grid.height, "total_weight": grid.total, "positive_cells": grid.positive_cells, "bytes": grid.weights.len() * 8 });
-    if on_gpu {
-        result["backend"] = backend;
+    if let Some(b) = backend {
+        result["backend"] = b;
     }
     Ok(OpOutput::new(result).with(r))
 }

@@ -301,6 +301,7 @@ impl SimulationRequest {
 
     fn plan(mut self, ctx: &Ctx) -> Result<Plan> {
         self.bind_filters()?;
+        self.smooth_backend.preflight("/smooth_backend")?;
         let Self { population, source, catalog, source_artifact_id, field, psf, instrument, observations, render, smooth_backend, outputs, telescope } = self;
         let input = match (population, source, catalog, source_artifact_id) {
             (Some(pop), Some(source), None, None) => {
@@ -1382,7 +1383,7 @@ fn execute_plan(ctx: &Ctx, mut req: Plan, camera: Camera) -> Result<OpOutput> {
         sky: f64,
         read_noise: f64,
     }
-    let backend = SmoothBackend::new(req.smooth_backend, "/smooth_backend")?;
+    let backend = SmoothBackend::new(req.smooth_backend);
     let band_outputs: Result<Vec<BandOutput>> = req
         .observations
         .par_iter()

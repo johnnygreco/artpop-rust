@@ -298,17 +298,25 @@ pub struct SmoothBackend {
     requested: Backend,
     /// Why `auto` fell back to the CPU, reported once per request.
     fallback: std::sync::Mutex<Option<String>>,
+    /// Rows per block and the first block whose GPU evaluation fails, for tests.
+    #[cfg(all(test, feature = "gpu"))]
+    fault: Option<(usize, usize)>,
 }
 
 impl SmoothBackend {
     /// The canonical f64 path.
     pub fn cpu() -> SmoothBackend {
-        SmoothBackend { requested: Backend::Cpu, fallback: std::sync::Mutex::new(None) }
+        SmoothBackend::new(Backend::Cpu)
     }
 
-    pub fn new(requested: Backend, pointer: &str) -> Result<SmoothBackend> {
-        requested.check(pointer)?;
-        Ok(SmoothBackend { requested, fallback: std::sync::Mutex::new(None) })
+    /// Check `requested` with [`Backend::check`] or [`Backend::preflight`] first.
+    pub fn new(requested: Backend) -> SmoothBackend {
+        SmoothBackend {
+            requested,
+            fallback: std::sync::Mutex::new(None),
+            #[cfg(all(test, feature = "gpu"))]
+            fault: None,
+        }
     }
 
     /// An error for `gpu`; a note for `auto`, which continues on the CPU.
@@ -626,13 +634,18 @@ pub fn render_smooth_components(
     #[cfg(feature = "gpu")]
     let on_gpu = {
         use artpop_core::spatial::gpu::{self, GpuModel};
+        // Tests that inject a failure use the GPU for any size.
+        #[cfg(test)]
+        let forced = backend.fault.is_some();
+        #[cfg(not(test))]
+        let forced = false;
         let mut on_gpu: Vec<Option<GpuModel>> = Vec::new();
         for it in &items {
             let pixels = (it.x1 - it.x0) * (it.y1 - it.y0);
             let model = match &it.kind {
                 ItemKind::Analytic { model, integrate }
                     if (backend.requested == Backend::Gpu && gpu::supports(model))
-                        || (backend.requested == Backend::Auto && gpu::worthwhile(model, *integrate, pixels)) =>
+                        || (backend.requested == Backend::Auto && ((forced && gpu::supports(model)) || gpu::worthwhile(model, *integrate, pixels))) =>
                 {
                     Some(GpuModel::new(model, *integrate))
                 }
@@ -657,16 +670,25 @@ pub fn render_smooth_components(
         // Hold at most 64 MiB of GPU results (or one strip of rows) at a time.
         let n = on_gpu.iter().flatten().count();
         let block_rows = ((16 << 20) / (width * n) / STRIP_ROWS).max(1) * STRIP_ROWS;
+        #[cfg(test)]
+        let block_rows = backend.fault.map_or(block_rows, |f| f.0);
+        let mut gpu_rows = vec![0usize; items.len()];
         for (b, block) in image.data.chunks_mut(width * block_rows).enumerate() {
             let y0 = b * block_rows;
             let y1 = y0 + block.len() / width;
             let mut rows: Vec<Option<GpuRows>> = Vec::with_capacity(items.len());
-            for (it, model) in items.iter().zip(&mut on_gpu) {
+            for ((it, model), done) in items.iter().zip(&mut on_gpu).zip(&mut gpu_rows) {
                 let ys = it.y0.clamp(y0, y1)..it.y1.clamp(y0, y1);
-                rows.push(match model.as_mut().filter(|_| !ys.is_empty()).map(|g| (g.amplitude(), g.eval(it.x0..it.x1, ys.clone()))) {
+                let values = model.as_mut().filter(|_| !ys.is_empty()).map(|g| (g.amplitude(), g.eval(it.x0..it.x1, ys.clone())));
+                #[cfg(test)]
+                let values = match backend.fault {
+                    Some((_, first)) if b >= first => values.map(|(a, _)| (a, Err(Error::new(ErrorCode::ResourceLimit, "Injected failure.")))),
+                    _ => values,
+                };
+                rows.push(match values {
                     None => None,
                     Some((scale, Ok(values))) => {
-                        diag[it.diag_idx]["backend"] = json!({ "kind": "gpu", "precision": "f32" });
+                        *done += ys.len();
                         Some(GpuRows { y0: ys.start, scale, values })
                     }
                     Some((_, Err(e))) => {
@@ -678,6 +700,13 @@ pub fn render_smooth_components(
                 });
             }
             add_totals(add_strips(y0, block, &rows));
+        }
+        for (it, rows) in items.iter().zip(gpu_rows).filter(|(_, rows)| *rows > 0) {
+            let cpu = it.y1 - it.y0 - rows;
+            diag[it.diag_idx]["backend"] = match cpu {
+                0 => json!({ "kind": "gpu", "precision": "f32" }),
+                _ => json!({ "kind": "mixed", "precision": "f32", "gpu_rows": rows, "cpu_rows": cpu }),
+            };
         }
     } else {
         add_totals(add_strips(0, &mut image.data, &[]));
@@ -726,7 +755,8 @@ pub fn smooth(ctx: &Ctx, req: SmoothRequest) -> Result<OpOutput> {
         ),
         None => (SmoothUnits::Flux { zpt: req.zpt }, format!("flux (zpt={})", req.zpt)),
     };
-    let backend = SmoothBackend::new(req.backend, "/backend")?;
+    req.backend.check("/backend")?;
+    let backend = SmoothBackend::new(req.backend);
     let diag = render_smooth(&backend, ctx.store(), &s, &req.bandpass, req.components.as_deref(), &units, &mut img)?;
     backend.warn(ctx);
     if diag.is_empty() {
@@ -1927,4 +1957,78 @@ pub fn plot(ctx: &Ctx, req: PlotRequest) -> Result<OpOutput> {
         data_ref.as_str().map(|s| vec![s.to_string()]).unwrap_or_default(),
     )?;
     Ok(OpOutput::new(json!({ "plot_artifact_id": r.artifact_id, "kind": desc })).with(r))
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod tests {
+    use super::*;
+    use crate::codec::SmoothComponent;
+    use artpop_core::spatial::{Model, VerticalProfile};
+
+    /// `auto` that loses the device after its first block reports a mixed component; before it, plain CPU light.
+    #[test]
+    fn auto_reports_the_backend_that_ran_when_the_gpu_fails() {
+        if artpop_core::spatial::gpu::adapter().is_err() {
+            return;
+        }
+        let (width, height) = (96, 256);
+        let store = crate::store::Store::new(std::env::temp_dir().join("artpop-unused-store"));
+        let geometry = Geometry { width, height, pixel_scale_arcsec: Some(1.0), coordinates: Coordinates::PixelCentersV1 };
+        let component = SmoothComponent {
+            component_id: 0,
+            label: "disk".into(),
+            profile: SmoothProfile::Disk {
+                scale_radius_arcsec: 400.0,
+                scale_height_arcsec: 90.0,
+                inclination_deg: 60.0,
+                theta_rad: 0.4,
+                vertical_profile: VerticalProfile::Sech2,
+            },
+            integrate_pixels: true,
+            shape: Model::Disk {
+                x0: 48.2,
+                y0: 127.6,
+                amplitude: 1.0,
+                scale_radius: 400.0,
+                scale_height: 90.0,
+                inclination_deg: 60.0,
+                theta: 0.4,
+                vertical_profile: VerticalProfile::Sech2,
+            },
+            apparent_mag: [("i".to_string(), Some(12.0))].into_iter().collect(),
+            dust: None,
+        };
+        let render = |requested: Backend, fault| {
+            let backend = SmoothBackend { fault, ..SmoothBackend::new(requested) };
+            let mut image = Image::new(width, height, vec![0.0; width * height]).unwrap();
+            let diag = render_smooth_components(
+                &backend,
+                &store,
+                std::slice::from_ref(&component),
+                &geometry,
+                "i",
+                None,
+                &SmoothUnits::Flux { zpt: 27.0 },
+                &mut image,
+            );
+            (diag, image.data, backend.fallback.into_inner().unwrap())
+        };
+        let (cpu, cpu_image, _) = render(Backend::Cpu, None);
+        let cpu = cpu.unwrap();
+        let (gpu, gpu_image, note) = render(Backend::Gpu, Some((64, usize::MAX)));
+        assert_eq!((gpu.unwrap()[0]["backend"]["kind"].as_str(), note), (Some("gpu"), None));
+        let (mixed, image, note) = render(Backend::Auto, Some((64, 1)));
+        let mixed = mixed.unwrap();
+        assert_eq!(mixed[0]["backend"], json!({ "kind": "mixed", "precision": "f32", "gpu_rows": 64, "cpu_rows": 192 }));
+        assert_eq!(note.as_deref(), Some("Injected failure."));
+        assert_eq!(image[..64 * width], gpu_image[..64 * width]);
+        assert_eq!(image[64 * width..], cpu_image[64 * width..]);
+        let sum: f64 = image.iter().sum();
+        assert!((mixed[0]["captured_in_frame"].as_f64().unwrap() / sum - 1.0).abs() < 1e-12);
+        // Nothing ran on the GPU: the CPU's image and metadata.
+        let (none, image, note) = render(Backend::Auto, Some((64, 0)));
+        assert_eq!((none.unwrap(), image), (cpu, cpu_image));
+        assert!(note.is_some());
+        assert_eq!(render(Backend::Gpu, Some((64, 1))).0.unwrap_err().message, "Injected failure.");
+    }
 }

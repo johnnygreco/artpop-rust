@@ -5,9 +5,7 @@
 use crate::error::Result;
 use crate::gpu::{Kernel, NOISE_WGSL};
 use crate::nebula::{Blob, DEPTH_STEPS, NOISE_RMS, REACH, Sampler, Stamp};
-use wgpu::util::DeviceExt;
 
-const SRC: &str = include_str!("nebula.wgsl");
 /// Invocations per dispatch row; a multiple of the workgroup size within the default limits.
 const ROW: u32 = 64 * 1024;
 
@@ -26,14 +24,20 @@ struct GpuStamp {
     pad: [u32; 3],
 }
 
+/// The complete shader, as compiled at run time.
+pub(crate) fn source() -> String {
+    format!(
+        "const REACH: f32 = {REACH:?};\nconst NOISE_RMS: f32 = {NOISE_RMS:?};\nconst DEPTH_STEPS: i32 = {DEPTH_STEPS};\n{}\n{NOISE_WGSL}",
+        include_str!("nebula.wgsl")
+    )
+}
+
 pub struct Gpu(Kernel);
 
 impl Gpu {
     /// Open the fastest adapter and compile the kernel.
     pub fn new() -> Result<Gpu> {
-        let source =
-            format!("const REACH: f32 = {REACH:?};\nconst NOISE_RMS: f32 = {NOISE_RMS:?};\nconst DEPTH_STEPS: i32 = {DEPTH_STEPS};\n{SRC}\n{NOISE_WGSL}");
-        pollster::block_on(Kernel::new("nebula", &source)).map(Gpu)
+        pollster::block_on(Kernel::new("nebula", &source())).map(Gpu)
     }
 
     /// Adapter name and API.
@@ -68,12 +72,15 @@ impl Sampler for Gpu {
         if start == 0 {
             return Ok(vec![vec![]; stamps.len()]);
         }
-        let device = &self.0.device;
-        let init = |contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage });
-        let list = init(bytemuck::cast_slice(&packed), wgpu::BufferUsages::STORAGE);
-        let batch = init(bytemuck::cast_slice(&[stamps.len() as u32, start, ROW, 0]), wgpu::BufferUsages::UNIFORM);
+        let kernel = &self.0;
+        let (list, batch) = Kernel::scoped(&kernel.device, || {
+            Ok((
+                kernel.upload("stamps", &packed, wgpu::BufferUsages::STORAGE),
+                kernel.upload("batch", &[stamps.len() as u32, start, ROW, 0], wgpu::BufferUsages::UNIFORM),
+            ))
+        })?;
         let groups = (start.min(ROW).div_ceil(64), start.div_ceil(ROW));
-        self.0.run(&[&list, &batch], start as u64 * 4, groups, |data| {
+        kernel.run(&[&list, &batch], start as u64 * 4, groups, |data| {
             packed.iter().zip(stamps).map(|(g, s)| data[g.start as usize..][..s.len()].iter().map(|v| *v as f64).collect()).collect()
         })
     }
