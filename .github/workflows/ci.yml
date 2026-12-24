@@ -23,6 +23,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  coauthors:
+    name: Check commit co-authors
+    if: ${{ !inputs.macos_only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python3 tools/check_coauthors.py
+
   queue-macos:
     name: Request optional macOS checks
     if: >-
