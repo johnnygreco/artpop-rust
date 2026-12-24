@@ -510,6 +510,15 @@ fn build() -> Vec<OperationDef> {
             "heavy",
             "Integrate 3-D stellar and dust models (rings, disks, turbulence) along every sight line into per-component dust maps and light images."
         ),
+        op!(
+            "nebula.build",
+            nebula::BuildRequest,
+            nebula::build,
+            PRODUCE,
+            true,
+            "heavy",
+            "Build star-forming region emission (H II regions and diffuse ionized gas) from a star formation rate, gas density and oxygen abundance, with grids of the ionizing clusters."
+        ),
         op!("dust.inspect", dust::InspectRequest, dust::inspect, QUERY, false, "light", "Summarize a dust map: levels, dusty rows, mean A_V and transmission."),
         op!(
             "spatial.sample",

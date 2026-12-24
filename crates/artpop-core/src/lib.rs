@@ -17,6 +17,8 @@ pub mod dust_los_gpu;
 pub mod error;
 pub mod fastmath;
 pub mod filters;
+#[cfg(feature = "gpu")]
+mod gpu;
 pub mod image;
 pub mod imager;
 pub mod imf;
@@ -24,6 +26,9 @@ pub mod interp;
 pub mod isochrone;
 pub mod mem;
 pub mod mist;
+pub mod nebula;
+#[cfg(feature = "gpu")]
+pub mod nebula_gpu;
 pub mod population;
 pub mod psf;
 pub mod rng;

@@ -27,5 +27,5 @@ tar = "0.4"
 libc = "0.2"
 
 [features]
-# Optional GPU line-of-sight dust pass (off by default; the CPU path is canonical).
+# Optional GPU dust and H II region kernels (off by default; the CPU path is canonical).
 gpu = ["artpop-core/gpu"]

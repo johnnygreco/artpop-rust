@@ -11,6 +11,7 @@ pub mod imager;
 pub mod imf;
 pub mod isochrone;
 pub mod jobs;
+pub mod nebula;
 pub mod observe;
 pub mod population;
 pub mod psf;
