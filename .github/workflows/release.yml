@@ -309,7 +309,7 @@ jobs:
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
             # Preserve checksums from the other platform build, including on retries.
-            gh release download "${TAG}" -p SHA256SUMS.txt -o previous.txt
+            gh release download "${TAG}" -p SHA256SUMS.txt --output previous.txt
             awk '!seen[$2]++' release-artifacts/SHA256SUMS.txt previous.txt | sort -k2 > SHA256SUMS.txt
             rm release-artifacts/SHA256SUMS.txt
             gh release upload "${TAG}" release-artifacts/* --clobber
