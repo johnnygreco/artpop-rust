@@ -1,6 +1,7 @@
 //! Spatial model evaluation, probability-grid construction, and sampling.
 
 use crate::codec::{image_member, positions_bundle, read_image};
+use crate::ops::dust::Backend;
 use crate::ops::source::{SpatialModelSpec, sample_spatial};
 use crate::store::Member;
 use crate::types::{ArtifactInput, Geometry, Quantity};
@@ -86,6 +87,30 @@ pub struct GridBuildRequest {
     /// Default categorical sampler stored with the grid.
     #[serde(default = "cdf")]
     pub sampler: CategoricalMethod,
+    /// Where a Sérsic, spiral or disk `model` is evaluated: `cpu` (canonical f64), `gpu` (f32) or `auto`.
+    #[serde(default, skip_serializing_if = "Backend::is_cpu")]
+    pub backend: Backend,
+}
+
+/// Evaluate a model grid; also describes the backend when the GPU evaluated any of it.
+fn model_grid(ctx: &Ctx, model: &Model, req: &GridBuildRequest) -> Result<(WeightGrid, Option<Value>)> {
+    #[cfg(feature = "gpu")]
+    if let (gpu @ 1.., cpu) = spatial::gpu::grid_terms(model)?
+        && (req.backend == Backend::Gpu || (req.backend == Backend::Auto && spatial::gpu::grid_worthwhile(model, req.width * req.height)))
+    {
+        match spatial::gpu::weight_grid(model, req.width, req.height, ctx.exec.max_grid_pixels) {
+            Ok(g) => {
+                let backend = match cpu {
+                    0 => json!({ "kind": "gpu", "precision": "f32" }),
+                    _ => json!({ "kind": "mixed", "precision": "f32", "gpu_terms": gpu, "cpu_terms": cpu }),
+                };
+                return Ok((g, Some(backend)));
+            }
+            Err(e) if req.backend == Backend::Auto => ctx.warn("GPU_UNAVAILABLE", format!("GPU model evaluation failed, using the CPU: {}", e.message)),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((WeightGrid::from_model(model, req.width, req.height, ctx.exec.max_grid_pixels)?, None))
 }
 
 pub fn load_grid_from_store(store: &crate::store::Store, id: &str, pointer: &str) -> Result<(WeightGrid, Value)> {
@@ -122,6 +147,8 @@ pub fn grid_build(ctx: &Ctx, req: GridBuildRequest) -> Result<OpOutput> {
         return Err(Error::invalid("", "Give exactly one of weights_yx, weights_image, or model."));
     }
     spatial::checked_pixels(req.width, req.height, ctx.exec.max_grid_pixels)?;
+    req.backend.check("/backend")?;
+    let mut backend = None;
     let grid = if let Some(rows) = &req.weights_yx {
         if rows.len() != req.height || rows.iter().any(|r| r.len() != req.width) {
             return Err(Error::new(ErrorCode::ShapeMismatch, format!("weights_yx must have {} rows of {} values.", req.height, req.width)).at("/weights_yx"));
@@ -138,10 +165,12 @@ pub fn grid_build(ctx: &Ctx, req: GridBuildRequest) -> Result<OpOutput> {
         }
         WeightGrid::from_weights(img.width, img.height, img.data)?
     } else {
-        WeightGrid::from_model(req.model.as_ref().unwrap(), req.width, req.height, ctx.exec.max_grid_pixels).map_err(|e| e.under("/model"))?
+        let (g, b) = model_grid(ctx, req.model.as_ref().unwrap(), &req).map_err(|e| e.under("/model"))?;
+        backend = b;
+        g
     };
     let img = Image::new(grid.width, grid.height, grid.weights.clone())?;
-    let meta = json!({
+    let mut meta = json!({
         "width": grid.width,
         "height": grid.height,
         "total_weight": grid.total,
@@ -150,10 +179,17 @@ pub fn grid_build(ctx: &Ctx, req: GridBuildRequest) -> Result<OpOutput> {
         "layout": "row-major weights[y][x]",
         "model": req.model,
     });
+    if let Some(b) = &backend {
+        meta["backend"] = b.clone();
+    }
     let inputs = req.weights_image.iter().map(|a| a.artifact_id.clone()).collect();
     let shape = vec![img.height, img.width];
     let r = ctx.put("spatial_grid", meta, vec![Member::f64_owned("weights", img.data, shape, None)], inputs)?;
-    Ok(OpOutput::new(json!({ "spatial_grid_artifact_id": r.artifact_id, "width": grid.width, "height": grid.height, "total_weight": grid.total, "positive_cells": grid.positive_cells, "bytes": grid.weights.len() * 8 })).with(r))
+    let mut result = json!({ "spatial_grid_artifact_id": r.artifact_id, "width": grid.width, "height": grid.height, "total_weight": grid.total, "positive_cells": grid.positive_cells, "bytes": grid.weights.len() * 8 });
+    if let Some(b) = backend {
+        result["backend"] = b;
+    }
+    Ok(OpOutput::new(result).with(r))
 }
 
 fn error_outside() -> OutsidePolicy {

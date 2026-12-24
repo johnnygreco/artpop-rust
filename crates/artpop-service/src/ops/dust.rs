@@ -564,6 +564,41 @@ pub enum Backend {
     Auto,
 }
 
+impl Backend {
+    pub(crate) fn is_cpu(&self) -> bool {
+        *self == Backend::Cpu
+    }
+
+    /// Reject an explicit `gpu` at `pointer` in builds without the feature.
+    pub(crate) fn check(self, pointer: &str) -> Result<()> {
+        if self == Backend::Gpu && cfg!(not(feature = "gpu")) {
+            return Err(Error::invalid(pointer, "This build has no GPU support; rebuild artpop-rust with `--features gpu` or use backend cpu/auto."));
+        }
+        Ok(())
+    }
+
+    /// [`Backend::check`], and that an explicit `gpu` finds a working device. Run it while planning, before anything is stored.
+    pub(crate) fn preflight(self, pointer: &str) -> Result<()> {
+        self.check(pointer)?;
+        #[cfg(feature = "gpu")]
+        if self == Backend::Gpu {
+            artpop_core::spatial::gpu::adapter().map_err(|e| e.at(pointer))?;
+        }
+        Ok(())
+    }
+
+    /// Check the backend fields of a resolved request for `system.validate` and `system.estimate`.
+    pub(crate) fn check_request(request: &serde_json::Value) -> Result<()> {
+        if request["backend"] == "gpu" {
+            Backend::Gpu.check("/request/backend")?;
+        }
+        if request["smooth_backend"] == "gpu" {
+            Backend::Gpu.preflight("/request/smooth_backend")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LosBuildRequest {
@@ -805,14 +840,6 @@ pub fn los_model(req: &LosBuildRequest) -> Result<(artpop_core::dust_los::LosMod
     Ok((m, derived))
 }
 
-/// Refuse `gpu` in a build without GPU support. Part of planning, so validation and execution agree.
-pub(super) fn require_gpu_build(backend: Backend) -> Result<()> {
-    if cfg!(not(feature = "gpu")) && backend == Backend::Gpu {
-        return Err(Error::invalid("/backend", "This build has no GPU support; rebuild artpop-rust with `--features gpu` or use backend cpu/auto."));
-    }
-    Ok(())
-}
-
 /// Run the line-of-sight pass on the requested backend; returns the raw rows and the backend used.
 fn integrate(
     ctx: &Ctx,
@@ -847,7 +874,7 @@ pub struct LosPlan {
 /// Checks shared by `dust.los-build` and `system.validate`: the request converts to a valid model and the build fits
 /// in `execution.max_memory_bytes` with raw rows processed in batches.
 pub fn los_preflight(ctx: &Ctx, req: &LosBuildRequest) -> Result<(artpop_core::dust_los::LosModel, serde_json::Value, LosPlan)> {
-    require_gpu_build(req.backend)?;
+    req.backend.check("/backend")?;
     req.geometry.validate("/geometry", ctx.config().limits.max_image_pixels)?;
     if req.stars.is_empty() {
         return Err(Error::invalid("/stars", "Give at least one stellar component."));

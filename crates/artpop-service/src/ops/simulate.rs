@@ -11,7 +11,8 @@ use crate::codec::{SourceData, SourceLoad, read_source_columns};
 use crate::ops::Timings;
 use crate::ops::artifact::{export_fits_slice_in_memory, stream_recipe_population_csv, write_atomic};
 use crate::ops::catalog::{self, CatalogRequest};
-use crate::ops::image::{RgbOverrideFields, RgbPreset, SmoothUnits, collect_rgb_warnings, render_smooth_components, resolve_rgb_options};
+use crate::ops::dust::Backend;
+use crate::ops::image::{RgbOverrideFields, RgbPreset, SmoothBackend, SmoothUnits, collect_rgb_warnings, render_smooth_components, resolve_rgb_options};
 use crate::ops::imager::InstrumentSpec;
 use crate::ops::population::{BuildRequest as PopulationRequest, MagFrame, build_recipe_population_opt, put_recipe_population};
 pub use crate::ops::psf::PsfSpec;
@@ -231,6 +232,9 @@ pub struct SimulationRequest {
     /// Telescope presets default to an artificial exposure and a zero-padded boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render: Option<RenderSpec>,
+    /// Where Sérsic, spiral and disk smooth light is evaluated: `cpu` (canonical f64), `gpu` (f32) or `auto`.
+    #[serde(default, skip_serializing_if = "Backend::is_cpu")]
+    pub smooth_backend: Backend,
     #[serde(default)]
     pub outputs: OutputsSpec,
 }
@@ -249,6 +253,7 @@ struct Plan {
     instrument: Option<InstrumentSpec>,
     observations: Vec<ObservationSpec>,
     render: RenderSpec,
+    smooth_backend: Backend,
     outputs: OutputsSpec,
 }
 
@@ -296,7 +301,8 @@ impl SimulationRequest {
 
     fn plan(mut self, ctx: &Ctx) -> Result<Plan> {
         self.bind_filters()?;
-        let Self { population, source, catalog, source_artifact_id, field, psf, instrument, observations, render, outputs, telescope } = self;
+        self.smooth_backend.preflight("/smooth_backend")?;
+        let Self { population, source, catalog, source_artifact_id, field, psf, instrument, observations, render, smooth_backend, outputs, telescope } = self;
         let input = match (population, source, catalog, source_artifact_id) {
             (Some(pop), Some(source), None, None) => {
                 if matches!(source.spatial_model, SpatialModelSpec::Positions { .. }) {
@@ -320,7 +326,7 @@ impl SimulationRequest {
             }
         }
         let render = resolve_render(render, telescope.is_some())?;
-        Ok(Plan { field, input, psf, instrument, observations, render, outputs, telescope })
+        Ok(Plan { field, input, psf, instrument, observations, render, smooth_backend, outputs, telescope })
     }
 }
 
@@ -1377,6 +1383,7 @@ fn execute_plan(ctx: &Ctx, mut req: Plan, camera: Camera) -> Result<OpOutput> {
         sky: f64,
         read_noise: f64,
     }
+    let backend = SmoothBackend::new(req.smooth_backend);
     let band_outputs: Result<Vec<BandOutput>> = req
         .observations
         .par_iter()
@@ -1408,7 +1415,7 @@ fn execute_plan(ctx: &Ctx, mut req: Plan, camera: Camera) -> Result<OpOutput> {
                 RenderKind::Ideal => SmoothUnits::Flux { zpt: output_zpt },
                 RenderKind::Artificial => SmoothUnits::Counts { instrument: inst_built.as_ref().unwrap(), exposure_s: obs.exposure_s.unwrap(), zpt: output_zpt },
             };
-            let smooth = render_smooth_components(store, smooth_components, geometry, &obs.bandpass, None, &units, &mut img).map_err(|e| e.under(&p))?;
+            let smooth = render_smooth_components(&backend, store, smooth_components, geometry, &obs.bandpass, None, &units, &mut img).map_err(|e| e.under(&p))?;
             target_signal += super::field::smooth_flux(&smooth);
             let selected_signal = st.selected_signal + inline_flux[i].0 + smooth.iter().filter_map(|v|v["intrinsic_total"].as_f64()).sum::<f64>();
             if let Some(f) = &field {
@@ -1656,6 +1663,7 @@ fn execute_plan(ctx: &Ctx, mut req: Plan, camera: Camera) -> Result<OpOutput> {
             Ok(BandOutput { entry, artifacts: band_arts, rgb: rgb_plane, edge, sky, read_noise: rn2.sqrt() })
         })
         .collect();
+    backend.warn(ctx);
 
     let mut observations = Vec::with_capacity(req.observations.len());
     let mut rgb_planes: Vec<Option<(String, Image, Option<f64>)>> = Vec::with_capacity(req.observations.len());

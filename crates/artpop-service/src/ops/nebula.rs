@@ -311,7 +311,7 @@ fn fraction(v: f64, p: &str) -> Result<f64> {
 
 /// Validate a request from metadata alone. The star formation map is not read: `build` puts it into `model.distribution`.
 fn plan(ctx: &Ctx, req: &BuildRequest) -> Result<Plan> {
-    crate::ops::dust::require_gpu_build(req.backend)?;
+    req.backend.check("/backend")?;
     let g = &req.geometry;
     g.validate("/geometry", ctx.config().limits.max_image_pixels)?;
     // The light and the clusters are stored as grids of the frame's size.

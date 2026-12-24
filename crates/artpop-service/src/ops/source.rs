@@ -103,6 +103,8 @@ pub enum SpatialModelSpec {
         vertical_profile: spatial::VerticalProfile,
     },
     /// Exponential logarithmic-spiral disk (physical length or angle for `scale_radius`; supports both discrete sampling and smooth unresolved light).
+    /// The exact center has azimuth 0. Versions up to 0.0.9 left it to rounding, so a spiral centered on a pixel can get
+    /// a new artifact ID and different sampled star positions for the same seed.
     Spiral {
         scale_radius: Quantity,
         /// Number of spiral arms (default `2`).

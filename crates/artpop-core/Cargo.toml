@@ -25,5 +25,5 @@ bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
 libc = "0.2"
 
 [features]
-# Optional GPU kernels for dust and H II regions (wgpu: Vulkan, Metal, DX12). Off by default; the CPU path is canonical.
+# Optional GPU kernels for dust, H II regions and smooth light (wgpu: Vulkan, Metal, DX12). Off by default; the CPU path is canonical.
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]

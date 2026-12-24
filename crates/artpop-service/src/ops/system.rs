@@ -406,6 +406,7 @@ pub fn validate(ctx: &Ctx, mut req: ValidateRequest) -> Result<OpOutput> {
     // tables, never samples a population, renders an image or writes artifacts.
     let nested =
         Ctx { svc: ctx.svc, exec: exec.clone(), operation: d.id, warnings: Default::default(), seed_used: Default::default(), data_ids: Default::default() };
+    super::dust::Backend::check_request(&resolved)?;
     let mut plan = Value::Null;
     match d.id {
         "telescope.fetch" => {
@@ -577,6 +578,7 @@ pub fn estimate(ctx: &Ctx, mut req: EstimateRequest) -> Result<OpOutput> {
     }
     let (obj, exec) = ctx.svc.prepare(req.request).map_err(|e| e.under("/request"))?;
     let resolved = (d.validate)(Value::Object(obj)).map_err(|e| e.under("/request"))?;
+    super::dust::Backend::check_request(&resolved)?;
     let mut est = json!({ "operation": d.id, "cost": d.cost, "stochastic": d.stochastic });
     let nested =
         Ctx { svc: ctx.svc, exec: exec.clone(), operation: d.id, warnings: Default::default(), seed_used: Default::default(), data_ids: Default::default() };

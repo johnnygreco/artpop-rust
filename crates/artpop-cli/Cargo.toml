@@ -23,5 +23,5 @@ rmcp = { version = "3.5", default-features = false, features = ["client", "trans
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process"] }
 
 [features]
-# Optional GPU dust and H II region kernels (off by default; the CPU path is canonical).
+# Optional GPU dust, H II region and smooth-light kernels (off by default; the CPU path is canonical).
 gpu = ["artpop-service/gpu"]

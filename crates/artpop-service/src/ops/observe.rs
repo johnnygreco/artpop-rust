@@ -9,7 +9,8 @@
 
 use crate::codec::{SourceLoad, image_member_owned, read_image, read_source_columns};
 use crate::ops::Timings;
-use crate::ops::image::{SmoothUnits, render_smooth, render_smooth_components};
+use crate::ops::dust::Backend;
+use crate::ops::image::{SmoothBackend, SmoothUnits, render_smooth, render_smooth_components};
 use crate::ops::imager::InstrumentSpec;
 use crate::ops::psf::{PsfSpec, ResolvedPsf, resolve_psf_spec};
 use crate::ops::source::source_mask;
@@ -61,6 +62,9 @@ pub struct IdealRequest {
     pub selection: Selection,
     #[serde(default = "yes")]
     pub include_smooth: bool,
+    /// Where Sérsic, spiral and disk smooth light is evaluated: `cpu` (canonical f64), `gpu` (f32) or `auto`.
+    #[serde(default, skip_serializing_if = "Backend::is_cpu")]
+    pub smooth_backend: Backend,
 }
 
 /// Estimate the brightest individual PSF cutoff *before* adding diffuse
@@ -116,6 +120,7 @@ fn render(
     selection: &Selection,
     convention: Option<Coordinates>,
     smooth_units: Option<&SmoothUnits>,
+    backend: Backend,
     band: &str,
     psf: Option<&ResolvedPsf>,
     boundary: Boundary,
@@ -139,7 +144,9 @@ fn render(
     let mut smooth = Vec::new();
     if let Some(units) = smooth_units {
         if selection.is_all() {
-            smooth = render_smooth(ctx.store(), s, band, None, units, &mut img)?;
+            let backend = SmoothBackend::new(backend);
+            smooth = render_smooth(&backend, ctx.store(), s, band, None, units, &mut img)?;
+            backend.warn(ctx);
         } else if !s.smooth.is_empty() {
             ctx.warn("SMOOTH_EXCLUDED", "Smooth (unresolved) light is excluded for star selections.");
         }
@@ -165,6 +172,7 @@ fn render_recipe(
     weight_scale: f64,
     convention: Option<Coordinates>,
     smooth_units: Option<&SmoothUnits>,
+    backend: Backend,
     psf: Option<&ResolvedPsf>,
     boundary: Boundary,
     method: Method,
@@ -196,7 +204,9 @@ fn render_recipe(
         if has_points && ctx.operation == "observe.artificial" { psf.map_or(0.0, |p| point_edge_signal(&img, &p.kernel, &p.metadata, None)) } else { 0.0 };
     let mut smooth = Vec::new();
     if let Some(units) = smooth_units {
-        smooth = render_smooth_components(ctx.store(), &rs.smooth, &rs.geometry, band, None, units, &mut img)?;
+        let backend = SmoothBackend::new(backend);
+        smooth = render_smooth_components(&backend, ctx.store(), &rs.smooth, &rs.geometry, band, None, units, &mut img)?;
+        backend.warn(ctx);
     }
     timings.lap("smooth");
     let mut inputs = vec![source_id.to_string()];
@@ -209,6 +219,7 @@ fn render_recipe(
 }
 
 pub fn ideal(ctx: &Ctx, mut req: IdealRequest) -> Result<OpOutput> {
+    req.smooth_backend.preflight("/smooth_backend")?;
     super::psf::bind_reference(&mut req.psf, &req.bandpass).map_err(|e| e.under("/psf"))?;
     let t0 = std::time::Instant::now();
     let mut extra_arts = Vec::new();
@@ -232,6 +243,7 @@ pub fn ideal(ctx: &Ctx, mut req: IdealRequest) -> Result<OpOutput> {
             10f64.powf(0.4 * req.output_zpt),
             req.histogram_convention,
             req.include_smooth.then_some(&units),
+            req.smooth_backend,
             resolved_psf.as_ref(),
             req.boundary,
             req.convolution_method,
@@ -268,6 +280,7 @@ pub fn ideal(ctx: &Ctx, mut req: IdealRequest) -> Result<OpOutput> {
         &req.selection,
         req.histogram_convention,
         req.include_smooth.then_some(&units),
+        req.smooth_backend,
         &req.bandpass,
         resolved_psf.as_ref(),
         req.boundary,
@@ -329,6 +342,9 @@ pub struct ArtificialRequest {
     pub selection: Selection,
     #[serde(default = "yes")]
     pub include_smooth: bool,
+    /// Where Sérsic, spiral and disk smooth light is evaluated: `cpu` (canonical f64), `gpu` (f32) or `auto`.
+    #[serde(default, skip_serializing_if = "Backend::is_cpu")]
+    pub smooth_backend: Backend,
     /// Also store ArtPop's `raw_counts + read_noise^2` estimator (may be negative).
     #[serde(default)]
     pub include_observed_variance: bool,
@@ -469,6 +485,7 @@ fn observation_instrument(ctx: &Ctx, req: &ArtificialRequest, magnitude_system: 
 }
 
 pub fn artificial(ctx: &Ctx, mut req: ArtificialRequest) -> Result<OpOutput> {
+    req.smooth_backend.preflight("/smooth_backend")?;
     super::psf::bind_reference(&mut req.psf, &req.bandpass).map_err(|e| e.under("/psf"))?;
     let t0 = std::time::Instant::now();
     let mut extra_arts = Vec::new();
@@ -497,6 +514,7 @@ pub fn artificial(ctx: &Ctx, mut req: ArtificialRequest) -> Result<OpOutput> {
             scale,
             req.histogram_convention,
             req.include_smooth.then_some(&units),
+            req.smooth_backend,
             resolved_psf.as_ref(),
             req.boundary,
             req.convolution_method,
@@ -528,6 +546,7 @@ pub fn artificial(ctx: &Ctx, mut req: ArtificialRequest) -> Result<OpOutput> {
         &req.selection,
         req.histogram_convention,
         req.include_smooth.then_some(&units),
+        req.smooth_backend,
         &req.bandpass,
         resolved_psf.as_ref(),
         req.boundary,

@@ -96,8 +96,23 @@ jobs:
       - name: Clippy (all targets, warnings denied)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Clippy with the optional GPU feature (no GPU needed)
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --workspace --all-targets --features artpop-cli/gpu -- -D warnings
+
       - name: Workspace tests
         run: cargo test --locked --workspace
+
+      - name: Install a software Vulkan driver for the GPU tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+
+      # Linux renders with a software Vulkan driver and macOS with Metal. Without an adapter only the shader and tiling checks run.
+      - name: GPU feature tests
+        if: runner.os != 'Windows'
+        run: |
+          cargo test --locked --release --features gpu -p artpop-core --lib gpu -- --nocapture
+          cargo test --locked --features gpu -p artpop-service --lib --test smooth_backend -- --nocapture
 
       - name: Benchmark harness unit tests
         if: runner.os != 'Windows'
