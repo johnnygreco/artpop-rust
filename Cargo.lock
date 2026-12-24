@@ -81,7 +81,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "artpop-cli"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "artpop-core",
  "artpop-io",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "artpop-core"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "bytemuck",
  "libc",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "artpop-io"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "artpop-core",
  "fitsio",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "artpop-mcp"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "artpop-core",
  "artpop-service",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "artpop-service"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "artpop-core",
  "artpop-io",
