@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## Commit attribution
+
+Reserve `Co-authored-by` trailers for human contributors. Omit AI coding agents and preserve human credits. Run `python3 tools/check_coauthors.py` to check the history reachable from `HEAD`.
+
 ## Checks
 
 Use Python 3.11. The [CI workflow](.github/workflows/ci.yml) pins the upstream ArtPop checkout for parity tests and checks the packages.
