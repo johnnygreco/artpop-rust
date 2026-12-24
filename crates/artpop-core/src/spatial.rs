@@ -160,7 +160,9 @@ pub enum Model {
         #[serde(rename = "sigma_pixels")]
         sigma: f64,
     },
-    /// Exponential logarithmic-spiral disk (pixel units, `theta` counterclockwise in radians).
+    /// Exponential logarithmic-spiral disk (pixel units, `theta` counterclockwise in radians). The exact center has
+    /// azimuth 0. Versions up to 0.0.9 left it to rounding, so a spiral centered on a pixel can get a new artifact ID
+    /// and different sampled star positions for the same seed.
     Spiral {
         #[serde(rename = "x_pixel")]
         x0: f64,
